@@ -1,6 +1,39 @@
 # Agent Jobs
 
-This J1 draft exercises job declarations, admission and recovery on macOS with a simulated scheduler. It renders LaunchAgent property lists and stores registrations in a disposable workspace. It never calls launchctl. The runner executes the declared program locally, so use only trusted synthetic fixtures.
+ajob previews macOS LaunchAgents and Linux systemd user services and timers. Confirmation changes only a simulated scheduler inventory inside the workspace. It never calls `launchctl` or `systemctl`. The runner does execute local programs, so use trusted synthetic fixtures.
+
+## Preview a Linux user timer
+
+Start with an empty simulated inventory as in the explicit job example below. A schema 2 declaration in `.ajob/jobs.toml` can use the following fields.
+
+```toml
+schema = 2
+[[jobs]]
+id = "report"
+title = "Report"
+heavy = true
+timeoutSeconds = 90
+program = { command = "scripts/report", secretEnv = { TOKEN = "example/report#TOKEN" } }
+schedule = { cron = "15 9,18 * * 1-5", timeZone = "Asia/Seoul" }
+logs = { dir = "logs" }
+```
+
+```sh
+ajob --workspace "$demo" --scheduler systemd install --id report
+ajob --workspace "$demo" next report --after 1767225600 --count 3
+```
+
+- Use `--scheduler systemd` consistently for plans, confirmations, execution and health checks. The default is `launchd`. Each simulated Linux registration pairs `<label>.service` in `contents` with `<label>.timer` in `timer`. Confirmation covers both files, including the workspace guard. Disabled jobs stay excluded.
+- Choose either `hour` and `minute` with optional `daysOfWeek`, or a five-field numeric cron expression. Fields are minute, hour, day of month, month and weekday. Use lists, inclusive ranges, wildcards and steps on ranges or wildcards. Sunday is 0 or 7 in cron.
+- Following Cronie, ajob treats a day field starting with `*`, including a step such as `*/2`, as unrestricted when combining the two day fields. If either is unrestricted, the date must match both fields. If neither is unrestricted, either field can match. For example, `0 0 */2 * 1` runs at midnight on Mondays that fall on odd days of the month.
+- `timeZone` accepts an IANA name. Omission uses host local time. LaunchAgent rendering requires the original local calendar format and rejects cron or explicit zones. The `next` command returns 1 to 100 calendar timestamps in Unix seconds strictly after the given instant. It excludes interval and load triggers. Receipts and recovery use the same calendar. A skipped local minute has no occurrence and a repeated minute uses its first occurrence.
+
+## Execution limits
+
+- A heavy job passes through `dot admit --json --wait 0s` once. On deferral, `run`, `exec` and `tick` exit 1 without resolving secrets or starting the deferred payload. Check the receipt's `processOutcome` to distinguish a deferral (`deferred`, code 75) from a payload that ran and returned an error (`exited`, even for code 75). An automatic fire is not retried after deferral. You can run the job manually. Deferring a manual request leaves a pending calendar fire due. Subsequent interval occurrences are separate requests.
+- The admitted supervisor checks the declaration, registrations and one-use ticket before spawning. A positive `timeoutSeconds` starts with the payload command, including any secret wrapper, after admission. On timeout ajob terminates its dedicated Unix process group, waits for the direct child and records `timed_out`. Descendants that create a new session or leave the group are outside that guarantee.
+- `program.secretEnv` maps variable names to secret IDs or `ID#KEY` references. The runner passes references to `asuite secrets exec --env VAR=ID[#KEY] -- command` inside admission. Plans list key names only. Do not put credentials in literal `program.env` values, command arguments or declarations. Child output can contain secrets and stays in the private job logs.
+- The test suite uses isolated `dot` and `asuite` substitutes and requires Python 3 at `/usr/bin/python3` for the process-group fixture. It does not contact providers or activate timers.
 
 ## Install
 
@@ -25,7 +58,7 @@ The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/cat
 - Confirmation retires the selected main and guard registrations, disables both legacy flags, writes `.ajob/jobs.toml` and carries over the last success and installation baseline before enabling replacements. The private journal records the original files. Keep it with the workspace for ownership checks and rollback.
 - Confirmed import and rollback take Maru's run, manual request, state and receipt locks in job ID order. A busy lock stops the change immediately. Wait for the writer to finish, then preview again. ajob rechecks the fingerprint under these locks and holds them through publication and recovery. Writers that bypass the locks or replace their files are outside this guarantee.
 - An automatic request cannot replay an interrupted fire. Use `run` for an explicit retry once the launcher and child are both confirmed gone. Missing or uncertain process identity blocks the retry. A later successful run settles the interruption. If the child identity is missing, wait for the launcher to finish. If the launcher exits without recording the child identity, ajob cannot clear this hold. Both execution and rollback remain blocked. Keep the receipt and review the process list, job logs and any external effects with the workspace owner.
-- Receipts distinguish `disabled`, `skipped_active`, `deduplicated` and `interrupted` from executed jobs. Any process exit records `exited` and its exit code. Log, spawn and wait errors record `failed`. Verification is separate from exit status.
+- Receipts distinguish `disabled`, `skipped_active`, `deduplicated` and `interrupted` from executed jobs. Ordinary process exits record `exited` and the native exit code if available. Log, spawn and wait errors record `failed`. Verification is separate from exit status.
 
 ## Check the workspace
 

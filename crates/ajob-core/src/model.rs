@@ -35,6 +35,9 @@ pub struct Unit {
     #[serde(default)]
     pub disabled: bool,
     pub contents: String,
+    // The service and timer share one registration, fingerprint and rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<String>,
     // Normalized job observed by the scheduler adapter for legacy units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<Job>,
@@ -53,6 +56,7 @@ impl Unit {
             id: id.into(),
             label,
             contents,
+            timer: None,
             owner: Owner::Ajob,
             guard: job.is_none(),
             active: true,
@@ -133,7 +137,7 @@ impl Workspace {
         // in the journal even when the source disappears.
         let mut legacy = Jobs::default();
         if let Some(text) = &files.maru {
-            match serde_json::from_str::<Jobs>(text) {
+            match Jobs::legacy(text) {
                 Ok(parsed) if parsed.validate().is_ok() => legacy = parsed,
                 _ => invalid_legacy = true,
             }
@@ -243,6 +247,10 @@ pub struct Job {
     // Explicit ownership needed to take over a separately registered schedule.
     pub external_label: Option<String>,
     pub external_guard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 }
 
 fn enabled() -> bool {
@@ -257,6 +265,12 @@ pub struct Program {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(
+        default,
+        rename = "secretEnv",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub secret_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,8 +282,12 @@ pub struct Logs {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Schedule {
-    pub hour: u8,
-    pub minute: u8,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     #[serde(default)]
     pub days_of_week: Vec<u8>,
     #[serde(default)]
@@ -297,6 +315,27 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 impl Jobs {
+    // Preserve the legacy deny_unknown_fields boundary, even for nulls and
+    // empty tables. Parse the original text to retain duplicate-key checks.
+    fn legacy(text: &str) -> Result<Self> {
+        let raw: serde_json::Value = serde_json::from_str(text)?;
+        for job in raw["jobs"].as_array().into_iter().flatten() {
+            for field in [
+                "/heavy",
+                "/timeoutSeconds",
+                "/program/secretEnv",
+                "/schedule/cron",
+                "/schedule/timeZone",
+            ] {
+                ensure!(
+                    job.pointer(field).is_none(),
+                    "unsupported legacy declaration"
+                );
+            }
+        }
+        Ok(serde_json::from_str(text)?)
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<&Job> {
         self.jobs.iter().find(|j| j.id == id)
     }
@@ -319,14 +358,13 @@ impl Jobs {
                 "external guard requires an explicit owner"
             );
             let s = &j.schedule;
-            let mut days = BTreeSet::new();
+            s.calendar()
+                .map_err(|_| anyhow::anyhow!("invalid schedule for {}", j.id))?;
             ensure!(
-                s.hour < 24
-                    && s.minute < 60
-                    && s.days_of_week.iter().all(|d| *d <= 6 && days.insert(d)),
-                "invalid calendar for {}",
-                j.id
+                j.timeout_seconds != Some(0),
+                "timeoutSeconds must be positive"
             );
+            crate::child::validate_secrets(&j.program)?;
             ensure!(
                 s.recovery_mode != Mode::MissedFire || s.recovery_interval_seconds > 0,
                 "missedFire requires a positive interval"

@@ -208,8 +208,15 @@ impl Workspace {
                     plan.excluded.insert(id, reason);
                 }
                 Ok(job) => {
-                    plan.environment_keys
-                        .insert(id.clone(), job.program.env.keys().cloned().collect());
+                    plan.environment_keys.insert(
+                        id.clone(),
+                        job.program
+                            .env
+                            .keys()
+                            .chain(job.program.secret_env.keys())
+                            .cloned()
+                            .collect(),
+                    );
                     let mut replacement = job.clone();
                     if plan.action == Action::Import {
                         replacement.enabled = true;
@@ -304,6 +311,9 @@ impl Workspace {
             .collect();
         for unit in &mut plan.units {
             unit.contents = format!("redacted sha256 {}", digest(&unit.contents)?);
+            if let Some(timer) = &mut unit.timer {
+                *timer = format!("redacted sha256 {}", digest(timer)?);
+            }
             if let Some(job) = unit.observed.take() {
                 plan.environment_keys
                     .insert(unit.id.clone(), job.program.env.into_keys().collect());

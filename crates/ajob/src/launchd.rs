@@ -53,7 +53,13 @@ impl Renderer for LaunchAgent {
             if s.recovery_mode == Mode::Repeat && s.recovery_interval_seconds > 0 {
                 plist.start_interval = Some(s.recovery_interval_seconds);
             }
-            let (hour, minute) = (s.hour, s.minute);
+            anyhow::ensure!(
+                s.cron.is_none() && s.time_zone.is_none(),
+                "launchd requires a local hour and minute. Use --scheduler systemd for cron or timeZone"
+            );
+            let (Some(hour), Some(minute)) = (s.hour, s.minute) else {
+                anyhow::bail!("missing launchd calendar");
+            };
             if s.days_of_week.is_empty() {
                 plist.start_calendar_interval.push(Calendar {
                     hour,

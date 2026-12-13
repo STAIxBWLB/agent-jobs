@@ -1,6 +1,7 @@
+mod admission;
 use crate::{Workspace, digest, identity::Identity, model::*};
+pub use admission::supervise;
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,6 +19,8 @@ pub(crate) struct RunState {
     pub install_baseline_at: Option<u64>,
     pub last_success_at: Option<u64>,
     pub last_success_fire_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_deferred_fire_at: Option<u64>,
     pub last_exit_code: Option<i32>,
     pub last_run_at: Option<u64>,
 }
@@ -59,28 +62,6 @@ pub(crate) fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-impl Schedule {
-    // Select a single local fire across a DST fold and skip nonexistent times.
-    fn fire(&self, epoch: u64) -> Option<u64> {
-        let now = Local.timestamp_opt(epoch as i64, 0).single()?;
-        (0..=14).find_map(|offset| {
-            let day = now
-                .date_naive()
-                .checked_sub_days(chrono::Days::new(offset))?;
-            if !self.days_of_week.is_empty()
-                && !self
-                    .days_of_week
-                    .contains(&(day.weekday().num_days_from_sunday() as u8))
-            {
-                return None;
-            }
-            let time = day.and_hms_opt(self.hour.into(), self.minute.into(), 0)?;
-            let fire = Local.from_local_datetime(&time).earliest()?;
-            (fire <= now).then_some(fire.timestamp() as u64)
-        })
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,11 +155,14 @@ impl Workspace {
     fn record(&self, id: &str, receipt: &mut Receipt) -> Result<()> {
         let mut states = self.states()?;
         let state = states.entry(id.into()).or_default();
+        if receipt.process_outcome == Outcome::Deferred && receipt.source != Source::Manual {
+            state.last_deferred_fire_at = receipt.scheduled_fire_at;
+        }
         state.last_run_at = receipt.finished_at;
         // Maru records a signal exit as -1 in state. The receipt keeps the
         // native exit code absent, including when reconciling a lost write.
         state.last_exit_code = match (receipt.process_outcome, receipt.exit_code) {
-            (Outcome::Exited, None) => Some(-1),
+            (Outcome::Exited | Outcome::TimedOut, None) => Some(-1),
             (_, code) => code,
         };
         if receipt.exit_code == Some(0) {
@@ -260,12 +244,15 @@ impl Workspace {
 pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) -> Result<Receipt> {
     let lock = Workspace::lock(root)?;
     let root = lock.root().to_path_buf();
-    let (job, r) = lock.admit(renderer, id, source)?;
+    let (job, r, ticket) = lock.admit(renderer, id, source)?;
     drop(lock);
     if r.process_outcome != Outcome::Admitted {
         return Ok(r);
     }
 
+    if let Some(ticket) = ticket {
+        return admission::launch(&root, id, r, ticket);
+    }
     run_admitted(&root, &job, r, |receipt| {
         Workspace::lock(&root)?.publish(id, receipt)
     })
@@ -281,19 +268,31 @@ fn run_admitted(
     let mut running = Ok(());
     let result = match crate::child::spawn(root, job) {
         Err(err) => Err(err),
-        Ok(mut child) => {
+        Ok(child) => {
             r.child = Identity::read(child.id());
             r.started_at = Some(now());
             r.process_outcome = Outcome::Running;
-            running = publish(&mut r).context("cannot publish running receipt");
-            child.wait()
+            // A concurrent workspace operation can delay receipt publication.
+            // The deadline must still run while we wait for the lock.
+            if job.timeout_seconds.is_some() {
+                std::thread::scope(|scope| {
+                    let waiter =
+                        scope.spawn(move || crate::child::wait(child, job.timeout_seconds));
+                    running = publish(&mut r).context("cannot publish running receipt");
+                    waiter.join().expect("child waiter panicked")
+                })
+            } else {
+                running = publish(&mut r).context("cannot publish running receipt");
+                crate::child::wait(child, None)
+            }
         }
     };
     match result {
-        Ok(exit) => {
+        Ok(Some(exit)) => {
             r.process_outcome = Outcome::Exited;
             r.exit_code = exit.code();
         }
+        Ok(None) => r.process_outcome = Outcome::TimedOut,
         Err(_) => r.process_outcome = Outcome::Failed,
     }
     r.finished_at = Some(now());
@@ -333,7 +332,9 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
             continue;
         };
         if states.get(&job.id).is_some_and(|s| {
-            s.covers(fire) || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
+            s.covers(fire)
+                || s.last_deferred_fire_at == Some(fire)
+                || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
         }) {
             continue;
         }
@@ -370,6 +371,8 @@ pub enum Outcome {
     Running,
     Exited,
     Failed,
+    Deferred,
+    TimedOut,
     Interrupted,
     SkippedActive,
     Deduplicated,
@@ -446,7 +449,10 @@ impl Receipt {
 
     pub fn executed(&self) -> bool {
         self.finished_at.is_some()
-            && matches!(self.process_outcome, Outcome::Exited | Outcome::Failed)
+            && matches!(
+                self.process_outcome,
+                Outcome::Exited | Outcome::Failed | Outcome::TimedOut
+            )
     }
 }
 
@@ -461,7 +467,12 @@ impl Ledger {
 }
 
 impl Workspace {
-    fn admit(&self, renderer: &impl Renderer, id: &str, source: Source) -> Result<(Job, Receipt)> {
+    fn admit(
+        &self,
+        renderer: &impl Renderer,
+        id: &str,
+        source: Source,
+    ) -> Result<(Job, Receipt, Option<admission::Ticket>)> {
         self.check_recovery()?;
         let mut state = self.snapshot()?;
         let job = state.jobs.get(id).context("unknown job")?.clone();
@@ -482,7 +493,10 @@ impl Workspace {
         let rows = state.ledger.0.entry(id.into()).or_default();
         let mut reconciled = false;
         for prior in rows.iter_mut() {
-            if prior.executed() && !prior.ledger_recorded {
+            if (prior.executed() || prior.process_outcome == Outcome::Deferred)
+                && prior.finished_at.is_some()
+                && !prior.ledger_recorded
+            {
                 self.record(id, prior)?;
                 reconciled = true;
             }
@@ -499,9 +513,14 @@ impl Workspace {
         for index in evictions.into_iter().rev() {
             rows.remove(index);
         }
+        let ticket = if job.heavy == Some(true) && r.process_outcome == Outcome::Admitted {
+            Some(admission::issue(&mut r, &state.scheduler, id)?)
+        } else {
+            None
+        };
         rows.push(r.clone());
         self.save(LEDGER, &state.ledger)?;
-        Ok((job, r))
+        Ok((job, r, ticket))
     }
 
     fn check_admission(&self, job: &Job, rows: &[Receipt], r: &mut Receipt) -> Result<()> {
@@ -530,20 +549,21 @@ impl Workspace {
                 "job no longer uses missedFire"
             );
         }
-        if job.schedule.recovery_mode == Mode::MissedFire {
+        let missed = job.schedule.recovery_mode == Mode::MissedFire;
+        // Each positive Repeat interval is a separate occurrence even when it
+        // shares the previous calendar timestamp. Never retry a deferred calendar fire.
+        if (missed || (job.heavy == Some(true) && job.schedule.recovery_interval_seconds == 0))
+            && let Some(previous) = self.states()?.get(&job.id)
+        {
             let fire = r.scheduled_fire_at.context("no scheduled fire")?;
-            if let Some(previous) = self.states()?.get(&job.id) {
-                if previous.covers(fire) {
-                    r.skip(Outcome::Deduplicated, None);
-                } else if r.source == Source::Recovery {
-                    ensure!(
-                        !previous.recovery_waiting(
-                            r.admitted_at,
-                            job.schedule.recovery_interval_seconds
-                        ),
-                        "recovery interval has not elapsed"
-                    );
-                }
+            if previous.last_deferred_fire_at == Some(fire) || (missed && previous.covers(fire)) {
+                r.skip(Outcome::Deduplicated, None);
+            } else if r.source == Source::Recovery {
+                ensure!(
+                    !previous
+                        .recovery_waiting(r.admitted_at, job.schedule.recovery_interval_seconds),
+                    "recovery interval has not elapsed"
+                );
             }
         }
         Ok(())
@@ -644,6 +664,7 @@ mod tests {
             last_success_fire_at: Some(40),
             last_success_at: Some(60),
             last_run_at: Some(100),
+            last_deferred_fire_at: None,
             last_exit_code: Some(1),
         };
         state.merge_legacy(RunState {
@@ -651,6 +672,7 @@ mod tests {
             last_success_fire_at: Some(35),
             last_success_at: Some(90),
             last_run_at: Some(90),
+            last_deferred_fire_at: None,
             last_exit_code: Some(0),
         });
         assert_eq!(state.last_success_fire_at, Some(40));

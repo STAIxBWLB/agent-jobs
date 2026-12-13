@@ -185,7 +185,13 @@ impl Evidence {
             if rows.len() > HISTORY_LIMIT
                 || rows.iter().enumerate().any(|(i, r)| {
                     r.finished_at.is_none()
-                        || matches!(r.process_outcome, Outcome::Admitted | Outcome::Running)
+                        || matches!(
+                            r.process_outcome,
+                            Outcome::Admitted
+                                | Outcome::Running
+                                | Outcome::TimedOut
+                                | Outcome::Deferred
+                        )
                         || (r.process_outcome == Outcome::Interrupted
                             && last_success.is_none_or(|at| at <= i))
                         || (r.executed() && !r.ledger_recorded)
