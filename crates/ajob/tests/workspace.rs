@@ -21,6 +21,7 @@ impl Fixture {
         let f = Self(tempfile::tempdir().unwrap());
         fs::create_dir_all(f.root().join(".maru/jobs-state")).unwrap();
         fs::create_dir(f.root().join(".ajob")).unwrap();
+        fs::create_dir(f.root().join("home")).unwrap();
         f.write(MARU, include_str!("../../../tests/fixtures/jobs.json"));
         let job = &f.json(MARU)["jobs"][0];
         let hash = format!(
@@ -67,6 +68,8 @@ impl Fixture {
             .arg("--workspace")
             .arg(self.root())
             .args(args)
+            .env("HOME", self.root().canonicalize().unwrap().join("home"))
+            .env("WORKSPACE_CONFIG", "inherited")
             .env("MARU_SCHEDULED_JOB_ID", "inherited")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -685,4 +688,188 @@ fn failed_recovery_waits_for_the_declared_interval() {
     assert!(!next.status.success());
     assert_eq!(output(next)[0]["exitCode"], 1);
     assert_eq!(f.json(RECEIPTS)["explicit"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn child_resolves_commands_arguments_environment_and_log_directory() {
+    use std::os::unix::fs::symlink;
+
+    for (command, link) in [("~/bin/shell", "home/bin/shell"), ("shell", "shell")] {
+        let f = standalone(command);
+        fs::create_dir(f.root().join("home/bin")).unwrap();
+        symlink("/bin/sh", f.root().join(link)).unwrap();
+        f.write(
+            "script",
+            r#"
+printf '%s\n' "$HOME" "$WORKSPACE_CONFIG" "$PATHS" "$LITERAL" "$@" > observed
+echo output
+"#,
+        );
+        let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
+        let job = &mut jobs.jobs[0];
+        job.logs.dir = "~/logs/demo".into();
+        job.program.env.extend([
+            ("PATHS".into(), "~:~/bin::~//tools:/bin".into()),
+            (
+                "LITERAL".into(),
+                "12:30:https://example.test/path:~user".into(),
+            ),
+            ("WORKSPACE_CONFIG".into(), "declared".into()),
+        ]);
+        job.program.args = [
+            "script",
+            "~",
+            "~//docs",
+            "run",
+            "a/b",
+            ".config",
+            "--flag=x/y",
+            "https://example.test/a",
+            "~user",
+            "/absolute",
+        ]
+        .map(String::from)
+        .into();
+        f.write(JOBS, &toml::to_string(&jobs).unwrap());
+        f.apply(&["install"]);
+        f.call(&["run", "explicit"]);
+        let root = f.root().canonicalize().unwrap();
+        let root = root.display();
+        let home = format!("{root}/home");
+        assert_eq!(
+            f.read("observed"),
+            format!(
+                "{home}\n{root}/workspace.config.yaml\n{home}:{home}/bin::{home}/tools:/bin\n12:30:https://example.test/path:~user\n{home}\n{home}/docs\nrun\n{root}/a/b\n{root}/.config\n--flag=x/y\nhttps://example.test/a\n~user\n/absolute\n"
+            )
+        );
+        assert_eq!(f.read("home/logs/demo/stdout.log"), "output\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn child_logs_are_private_append_only_and_separate_from_receipts_and_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = standalone("/bin/sh");
+    let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
+    jobs.jobs[0].program.args = vec!["-c".into(), "echo out-$TOKEN; echo err-$TOKEN >&2".into()];
+    jobs.jobs[0]
+        .program
+        .env
+        .insert("TOKEN".into(), SECRET.into());
+    f.write(JOBS, &toml::to_string(&jobs).unwrap());
+    f.apply(&["install"]);
+    f.call(&["run", "explicit"]);
+    // Existing permissive output files must be private before the next append.
+    fs::set_permissions(
+        f.root().join("logs/stderr.log"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    f.call(&["exec", "explicit"]);
+    for (file, stream) in [("logs/stdout.log", "out"), ("logs/stderr.log", "err")] {
+        let mode = fs::metadata(f.root().join(file))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(f.read(file), format!("{stream}-{SECRET}\n").repeat(2));
+    }
+    f.call(&["status"]);
+    f.reject(&["doctor"]);
+    assert!(!f.read(RECEIPTS).contains(SECRET));
+    assert!(!f.read(".ajob/state.json").contains(SECRET));
+}
+
+#[cfg(unix)]
+#[test]
+fn child_log_open_failure_records_failure_before_spawn() {
+    use std::os::unix::fs::symlink;
+    for file in ["stdout.log", "stderr.log", "directory", "hardlink"] {
+        let f = external();
+        f.apply(&["install"]);
+        f.write("target-file", SECRET);
+        if file == "directory" {
+            f.write("logs", "file in the way");
+        } else {
+            fs::create_dir(f.root().join("logs")).unwrap();
+            let target = f.root().join("target-file");
+            if file == "hardlink" {
+                fs::hard_link(target, f.root().join("logs/stdout.log")).unwrap();
+            } else {
+                symlink(target, f.root().join("logs").join(file)).unwrap();
+            }
+        }
+        let out = f.command(&["run", "sample"]).output().unwrap();
+        assert!(!out.status.success());
+        let row = output(out);
+        assert_eq!(row["processOutcome"], "failed");
+        assert_eq!(row["ledgerRecorded"], true);
+        assert!(row["startedAt"].is_null() && row["child"].is_null() && row["exitCode"].is_null());
+        assert_eq!(row, f.json(RECEIPTS)["sample"][0]);
+        assert!(!f.root().join("counter").exists());
+        assert_eq!(f.read("target-file"), SECRET);
+    }
+}
+
+fn seeded_history(f: &Fixture, count: usize) -> Vec<Value> {
+    let sample = f.call(&["run", "explicit"]);
+    (0..count)
+        .map(|i| {
+            let mut row = sample.clone();
+            row["runId"] = json!(format!("run-{i}"));
+            row["requestId"] = json!(format!("request-{i}"));
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn history_evicts_only_the_oldest_recorded_rows_of_the_admitted_job() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    let mut rows = seeded_history(&f, 102);
+    rows[0]["ledgerRecorded"] = json!(false);
+    let other = rows[10..].to_vec();
+    f.put(RECEIPTS, json!({"other":other,"explicit":rows}));
+    let new = f.call(&["run", "explicit"]);
+    let ledger = f.json(RECEIPTS);
+    assert_eq!(ledger["other"], json!(other));
+    let kept = ledger["explicit"].as_array().unwrap();
+    assert_eq!(kept.len(), 100);
+    assert_eq!(kept[0]["runId"], "run-0");
+    assert_eq!(kept[0]["ledgerRecorded"], true);
+    assert_eq!(kept[1]["runId"], "run-4");
+    assert_eq!(kept[99], new);
+    let new = f.call(&["run", "explicit"]);
+    let ledger = f.json(RECEIPTS);
+    assert_eq!(ledger["explicit"].as_array().unwrap().len(), 100);
+    assert_eq!(ledger["explicit"][0]["runId"], "run-4");
+    assert_eq!(ledger["explicit"][99], new);
+}
+
+#[test]
+fn history_full_of_protected_rows_refuses_admission_without_writing() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    let mut rows = seeded_history(&f, 100);
+    for row in &mut rows {
+        row["ledgerRecorded"] = json!(false);
+    }
+    for unfinished in [false, true] {
+        if unfinished {
+            for row in &mut rows {
+                row["processOutcome"] = json!("running");
+                row["finishedAt"] = Value::Null;
+                row["exitCode"] = Value::Null;
+            }
+        }
+        f.put(RECEIPTS, json!({"explicit":rows}));
+        let before = f.read(RECEIPTS);
+        let state = f.read(".ajob/state.json");
+        f.reject(&["run", "explicit"]);
+        assert_eq!(f.read(RECEIPTS), before);
+        assert_eq!(f.read(".ajob/state.json"), state);
+    }
 }

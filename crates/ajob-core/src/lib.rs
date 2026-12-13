@@ -1,4 +1,5 @@
 //! Workspace admission and reversible job migration. No platform or UI dependencies.
+mod child;
 mod health;
 mod identity;
 mod legacy;

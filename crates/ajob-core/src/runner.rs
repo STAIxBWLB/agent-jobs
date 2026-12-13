@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const HISTORY_LIMIT: usize = 100;
 pub(crate) const STATE: &str = ".ajob/state.json";
 pub(crate) type States = BTreeMap<String, RunState>;
 
@@ -167,23 +167,26 @@ impl Workspace {
     }
 }
 
-fn spawn(workspace: &Path, job: &Job) -> std::io::Result<std::process::Child> {
-    let mut command = Command::new(&job.program.command);
-    command
-        .current_dir(workspace)
-        .args(&job.program.args)
-        .envs(&job.program.env)
-        .env_remove("MARU_SCHEDULED_JOB_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if job.agent_id.is_some() || job.legacy_schedule_id.is_some() {
-        command.env("MARU_SCHEDULED_JOB_ID", &job.id);
-    }
-    command.spawn()
-}
-
 impl Ledger {
+    // Rows are appended in admission order. Select only settled rows before
+    // reconciliation, then evict them in the same write as the new admission.
+    fn evictions(&self, id: &str) -> Result<Vec<usize>> {
+        let rows = self.rows(id);
+        let needed = rows.len().saturating_sub(HISTORY_LIMIT - 1);
+        let indices: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.executed() && row.ledger_recorded)
+            .map(|(index, _)| index)
+            .take(needed)
+            .collect();
+        ensure!(
+            indices.len() == needed,
+            "receipt history full, reconcile unfinished runs"
+        );
+        Ok(indices)
+    }
+
     fn update(&mut self, id: &str, r: &Receipt) -> Result<()> {
         let row = self
             .0
@@ -229,7 +232,7 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
     drop(lock);
 
     // Other jobs and status queries must remain available during execution.
-    let result = match spawn(&root, &job) {
+    let result = match crate::child::spawn(&root, &job) {
         Err(err) => Err(err),
         Ok(mut child) => {
             r.child = Identity::read(child.id());
@@ -310,7 +313,8 @@ impl Receipt {
     }
 
     pub fn executed(&self) -> bool {
-        matches!(self.process_outcome, Outcome::Exited | Outcome::Failed)
+        self.finished_at.is_some()
+            && matches!(self.process_outcome, Outcome::Exited | Outcome::Failed)
     }
 }
 
@@ -337,6 +341,7 @@ impl Workspace {
             "unit drift, review doctor"
         );
         let r = Receipt::new(&job, source)?;
+        let evictions = state.ledger.evictions(id)?;
         let rows = state.ledger.0.entry(id.into()).or_default();
         let mut reconciled = false;
         for prior in rows.iter_mut() {
@@ -370,7 +375,11 @@ impl Workspace {
                 );
             }
         }
-        state.ledger.0.entry(id.into()).or_default().push(r.clone());
+        let rows = state.ledger.0.entry(id.into()).or_default();
+        for index in evictions.into_iter().rev() {
+            rows.remove(index);
+        }
+        rows.push(r.clone());
         self.save(LEDGER, &state.ledger)?;
         Ok((job, r))
     }
