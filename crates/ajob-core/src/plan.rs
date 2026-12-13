@@ -344,15 +344,36 @@ impl Workspace {
             return Ok(BTreeMap::new());
         };
         let ledger = self.ledger()?;
-        Ok(migration
-            .ids()
-            .filter_map(|id| {
-                let best = ledger
-                    .scheduled_success(id)
-                    .max(change.carried.get(id).copied())?;
-                Some((id.clone(), best))
-            })
-            .collect())
+        let states = self.states()?;
+        let mut carried = BTreeMap::new();
+        for id in migration.ids() {
+            let best = ledger
+                .scheduled_success(id)
+                .max(change.carried.get(id).copied());
+            // Local state can outlive its receipt after ledger eviction. Without
+            // the receipt ajob cannot tell a scheduled run from a manual one.
+            let recorded = states.get(id).and_then(|s| {
+                let (fire, at) = s.last_success_fire_at.zip(s.last_success_at)?;
+                (at >= fire).then_some(Carried { fire, at })
+            });
+            if let Some(pair) = recorded.filter(|pair| best.is_none_or(|b| b < *pair)) {
+                let explained = ledger.rows(id).iter().any(|r| {
+                    r.ok()
+                        && r.finished_at == Some(pair.at)
+                        && r.scheduled_fire_at == Some(pair.fire)
+                });
+                if !explained && migration.would_carry(id, pair)? {
+                    bail!(
+                        "Rollback blocked for {id}. ajob recorded a success for scheduled fire {} but its receipt is no longer in the ledger, so ajob cannot prove a scheduled run completed it. Rolling back now could let Maru repeat that fire. Retry rollback after the next scheduled run of {id} records a new receipt.",
+                        pair.fire
+                    );
+                }
+            }
+            if let Some(best) = best {
+                carried.insert(id.clone(), best);
+            }
+        }
+        Ok(carried)
     }
 
     fn rollback(&self, history: &mut Vec<Change>) -> Result<()> {

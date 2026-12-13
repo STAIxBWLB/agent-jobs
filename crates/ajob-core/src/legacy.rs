@@ -448,6 +448,14 @@ impl Migration {
         Ok(out)
     }
 
+    /// Whether this success would change the restored legacy state for `id`.
+    pub fn would_carry(&self, id: &str, carried: Carried) -> anyhow::Result<bool> {
+        match self.states.get(id) {
+            Some(update) => Ok(update.carry(id, Some(carried))?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     pub fn ids(&self) -> impl Iterator<Item = &String> {
         self.states.keys()
     }

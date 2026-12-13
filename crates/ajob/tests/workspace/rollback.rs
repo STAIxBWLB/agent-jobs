@@ -385,3 +385,26 @@ fn rollback_without_a_new_scheduled_success_restores_original_bytes() {
     ]);
     assert_eq!(f.read(STATE), original);
 }
+
+#[test]
+fn rollback_refuses_a_success_whose_receipt_was_evicted() {
+    let f = Fixture::new();
+    f.put(
+        STATE,
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
+    );
+    f.apply(IMPORT);
+    assert_eq!(f.call(&["tick"])[0]["exitCode"], 0);
+    // Simulate history eviction: the local state keeps the pair, the ledger
+    // no longer holds the scheduled receipt that produced it.
+    f.put(RECEIPTS, json!({}));
+    let before = f.durable();
+    let out = f.command(&["rollback"]).output().unwrap();
+    assert!(!out.status.success());
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        message.contains("receipt is no longer in the ledger"),
+        "{message}"
+    );
+    assert_eq!(f.durable(), before);
+}
