@@ -1,0 +1,292 @@
+use super::*;
+
+#[test]
+fn rollback_at_every_publication_boundary() {
+    let f = external();
+    let original = f.read(MARU);
+    let units = f.json(SCHEDULER)["units"].clone();
+    f.put(
+        STATE,
+        json!({"installBaselineAt":123,"lastSuccessFireAt":100,"lastSuccessAt":120}),
+    );
+    let old_state = f.read(STATE);
+    f.apply(&["install"]);
+    let journal = ".ajob/recovery.json";
+    let mut history = f.json(journal);
+    history[0]["applied"] = json!(false);
+    let change = &history[0];
+    let after = &change["after"];
+    // Recreate each durable prefix of the external schedule install, including after activation
+    // and before the applied marker. Rollback must itself be repeatable.
+    for step in 0..=3 {
+        f.put(journal, history.clone());
+        if step >= 1 {
+            f.write(SCHEDULER, change["retired"].as_str().unwrap());
+        }
+        if step >= 2 {
+            f.write(
+                ".ajob/state.json",
+                change["initial_state"].as_str().unwrap(),
+            );
+        }
+        if step >= 3 {
+            f.write(SCHEDULER, after.as_str().unwrap());
+        }
+        let main_count = f.json(SCHEDULER)["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|u| u["guard"] != true)
+            .count();
+        assert!(main_count <= 1);
+        f.reject(&["exec", "sample"]);
+        assert_eq!(f.apply(&["rollback"])["applied"], true);
+        assert_eq!(f.read(MARU), original);
+        assert_eq!(f.read(STATE), old_state);
+        assert_eq!(
+            serde_json::from_value::<Vec<ajob_core::Unit>>(f.json(SCHEDULER)["units"].clone())
+                .unwrap(),
+            serde_json::from_value::<Vec<ajob_core::Unit>>(units.clone()).unwrap()
+        );
+        assert!(f.root().join(JOBS).exists());
+        assert_eq!(f.apply(&["rollback"])["applied"], false);
+    }
+}
+
+#[test]
+fn failed_activation_restores_the_exact_previous_units() {
+    let f = external();
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("sample");
+    f.put(SCHEDULER, scheduler);
+    let original = f.read(MARU);
+    let preview = f.call(&["install"]);
+    f.reject(&[
+        "install",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.read(MARU), original);
+    assert!(f.root().join(JOBS).exists());
+    assert!(!f.root().join(STATE).exists());
+    assert_eq!(f.json(SCHEDULER)["units"].as_array().unwrap().len(), 2);
+    assert_eq!(f.apply(&["rollback"])["applied"], false);
+}
+
+#[test]
+fn import_failure_restores_missing_state_and_old_declarations() {
+    let f = Fixture::new();
+    let old = f.read(MARU);
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("sample");
+    f.put(SCHEDULER, scheduler.clone());
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["sample"]));
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.read(MARU), old);
+    assert!(!f.root().join(STATE).exists());
+    assert!(!f.root().join(JOBS).exists());
+    assert!(!f.root().join(".ajob/state.json").exists());
+    assert_eq!(
+        f.json(SCHEDULER)["units"][0]["label"],
+        scheduler["units"][0]["label"]
+    );
+    assert_eq!(
+        f.json(SCHEDULER)["units"][1]["label"],
+        scheduler["units"][1]["label"]
+    );
+    assert_eq!(f.apply(&["rollback"])["applied"], false);
+}
+
+#[test]
+fn reimport_does_not_repeat_a_fire_completed_before_rollback() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let first = f.call(&["tick"]);
+    assert_eq!(first[0]["exitCode"], 0);
+    let success = f.json(".ajob/state.json")["sample"].clone();
+    f.apply(&["rollback"]);
+    assert!(!f.root().join(STATE).exists());
+    f.apply(IMPORT);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert_eq!(f.read("counter"), "ran\n");
+    assert_eq!(f.json(".ajob/state.json")["sample"], success);
+
+    // A later Maru fire must also win over older local evidence.
+    f.apply(&["rollback"]);
+    f.put(
+        STATE,
+        json!({"lastSuccessAt":4000000000u64, "lastSuccessFireAt":3999999999u64}),
+    );
+    f.apply(IMPORT);
+    let merged = f.json(".ajob/state.json")["sample"].clone();
+    assert_eq!(merged["lastSuccessAt"], 4000000000u64);
+    assert_eq!(merged["lastSuccessFireAt"], 3999999999u64);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert_eq!(f.read("counter"), "ran\n");
+}
+
+#[test]
+fn rollback_after_interruption_and_failed_retry_keeps_replay_protection() {
+    let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["program"]["args"] =
+        json!(["-c", "echo ran >> counter; sleep 0.2; exit 23"]);
+    f.put(MARU, manifest.clone());
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        unit["observed"] = manifest["jobs"][0].clone();
+    }
+    f.put(SCHEDULER, scheduler.clone());
+    f.apply(IMPORT);
+
+    // Simulate the launcher disappearing before it published the exit.
+    let mut lost = output(f.command(&["exec", "sample"]).output().unwrap());
+    assert_eq!(lost["exitCode"], 23);
+    lost["processOutcome"] = json!("running");
+    lost["finishedAt"] = Value::Null;
+    lost["exitCode"] = Value::Null;
+    lost["ledgerRecorded"] = json!(false);
+    f.put(RECEIPTS, json!({"sample":[lost]}));
+    f.put(".ajob/state.json", json!({"sample":{}}));
+    let retry = output(f.command(&["run", "sample"]).output().unwrap());
+    assert_eq!(retry["exitCode"], 23);
+    let history = f.json(RECEIPTS);
+    let prior = &history["sample"][0];
+    assert_eq!(prior["processOutcome"], "interrupted");
+    assert!(prior["finishedAt"].is_number());
+    assert_eq!(prior["ledgerRecorded"], false);
+    f.reject(&["doctor"]);
+
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+    assert_eq!(f.json(MARU), manifest);
+    assert!(!f.root().join(JOBS).exists());
+    assert_eq!(
+        serde_json::from_value::<Vec<ajob_core::Unit>>(f.json(SCHEDULER)["units"].clone()).unwrap(),
+        serde_json::from_value::<Vec<ajob_core::Unit>>(scheduler["units"].clone()).unwrap()
+    );
+    assert_eq!(f.json(RECEIPTS), history);
+    assert_eq!(f.apply(IMPORT)["applied"], true);
+    let denied = outcome(&f, &["exec", "sample"], "interrupted");
+    assert_eq!(denied["coalescedInto"], prior["runId"]);
+    assert_eq!(f.read("counter"), "ran\nran\n");
+}
+
+#[test]
+fn rollback_reports_legacy_evidence_holds_without_changing_ownership() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let preview = f.call(&["rollback"]);
+    let fingerprint = preview["fingerprint"].as_str().unwrap();
+    let ownership =
+        || [MARU, STATE, JOBS, SCHEDULER, ".ajob/recovery.json"].map(|file| f.read(file));
+    let before = ownership();
+    fs::create_dir(f.root().join(".maru/jobs-state/sample.manual-requests")).unwrap();
+    for (file, reason) in [
+        (
+            ".maru/jobs-state/sample.manual-requests/request",
+            "queued manual requests",
+        ),
+        (
+            ".maru/jobs-state/sample.receipts.json",
+            "unreadable legacy receipts",
+        ),
+    ] {
+        f.write(file, SECRET);
+        for args in [&["rollback"][..], &["rollback", "--confirm", fingerprint]] {
+            let out = f.command(args).output().unwrap();
+            assert!(!out.status.success());
+            check_redaction(&out);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("sample") && error.contains(reason),
+                "{error}"
+            );
+            assert!(!error.contains("declarations changed"));
+        }
+        assert_eq!(f.read(file), SECRET);
+        assert_eq!(ownership(), before);
+        fs::remove_file(f.root().join(file)).unwrap();
+    }
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+}
+
+#[test]
+fn busy_legacy_lock_stops_rollback_without_changes() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let preview = f.call(&["rollback"]);
+    let confirm = [
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    for kind in ["run", "state", "receipts", "manual-requests"] {
+        let lock = format!("sample.{kind}");
+        let before = f.durable();
+        let holder = f.hold(&[&lock]);
+        f.reject(&confirm);
+        assert_eq!(f.durable(), before, "{kind} lock held");
+        drop(holder);
+    }
+    assert_eq!(f.call(&confirm)["applied"], true);
+}
+
+#[test]
+fn two_jobs_in_either_lock_order_never_leave_partial_ownership() {
+    let f = two_jobs();
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["other", "sample"]));
+    let confirm = [
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    let before = f.durable();
+    // The writer acquires locks in either order, including opposite to the plan.
+    for locks in [["other.state", "sample.run"], ["sample.run", "other.state"]] {
+        let holder = f.hold(&locks);
+        f.reject(&confirm);
+        assert_eq!(f.durable(), before, "{locks:?} held");
+        drop(holder);
+    }
+    // Contention on the final job must release the first job's locks too.
+    let holder = f.hold(&["sample.receipts"]);
+    f.reject(&confirm);
+    assert_eq!(f.durable(), before);
+    drop(holder);
+    drop(f.hold(&["sample.run", "sample.state", "other.run", "other.state"]));
+    // Injected activation failure still restores both jobs under the locks.
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("other");
+    f.put(SCHEDULER, scheduler);
+    let before = f.durable();
+    let preview = f.call(IMPORT);
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    // Recovery rewrites the scheduler and an empty journal in canonical form.
+    let units = |text: &Option<String>| {
+        let v: Value = serde_json::from_str(text.as_deref().unwrap()).unwrap();
+        serde_json::from_value::<Vec<ajob_core::Unit>>(v["units"].clone()).unwrap()
+    };
+    let after = f.durable();
+    assert_eq!(after.len(), before.len());
+    for ((name, now), (_, was)) in after.iter().zip(&before) {
+        match name.as_str() {
+            SCHEDULER => assert_eq!(units(now), units(was)),
+            ".ajob/recovery.json" => assert_eq!(now.as_deref(), Some("[]")),
+            _ => assert_eq!(now, was, "{name}"),
+        }
+    }
+    assert_eq!(f.apply(&["rollback"])["applied"], false);
+}

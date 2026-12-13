@@ -1,0 +1,20 @@
+[package]
+name = "ajob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ajob-core = { path = "../ajob-core" }
+clap = { version = "4", features = ["derive"] }
+plist = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+sha2 = "0.10"
+toml = "0.9"

@@ -1,0 +1,402 @@
+use crate::{
+    Workspace, digest,
+    legacy::Migration,
+    model::*,
+    runner::{RunState, STATE, States, now},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const RECOVERY: &str = ".ajob/recovery.json";
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Import,
+    Install,
+    Start,
+    Rollback,
+}
+
+#[derive(Serialize)]
+pub struct Plan {
+    pub action: Action,
+    pub selected: Vec<String>,
+    pub excluded: BTreeMap<String, &'static str>,
+    pub units: Vec<Unit>,
+    pub retire: Vec<String>,
+    pub environment_keys: BTreeMap<String, Vec<String>>,
+    pub fingerprint: String,
+    pub applied: bool,
+    pub declaration_hash: Option<String>,
+}
+
+// A migration also journals both legacy flags and the projected declarations.
+#[derive(Serialize, Deserialize)]
+struct Change {
+    declarations: String,
+    #[serde(default)]
+    migration: Option<Migration>,
+    before: String,
+    retired: String,
+    after: String,
+    selected: Vec<String>,
+    applied: bool,
+    fingerprint: String,
+    agent: bool,
+    prior_state: Option<String>,
+    initial_state: String,
+}
+
+impl Workspace {
+    fn history(&self) -> Result<Vec<Change>> {
+        Ok(self
+            .read(RECOVERY)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn imported_ids(&self) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .history()?
+            .into_iter()
+            .filter(|change| change.migration.is_some())
+            .flat_map(|change| change.selected)
+            .collect())
+    }
+
+    pub(crate) fn check_recovery(&self) -> Result<()> {
+        ensure!(
+            self.history()?.last().is_none_or(|c| c.applied),
+            "unfinished change, review rollback first"
+        );
+        Ok(())
+    }
+
+    pub fn change(
+        &self,
+        renderer: &impl Renderer,
+        action: Action,
+        ids: &[String],
+        confirm: Option<&str>,
+        agent: bool,
+    ) -> Result<Plan> {
+        let mut history = self.history()?;
+        let (mut state, mut plan) = self.assess(renderer, action, ids, agent, &history)?;
+        let Some(confirm) = confirm else {
+            return Ok(plan);
+        };
+        ensure!(
+            confirm == plan.fingerprint,
+            "stale confirmation, preview again"
+        );
+        if plan.selected.is_empty() {
+            return Ok(plan);
+        }
+        // Legacy writers coordinate through per-job locks, not the workspace lock.
+        // Take them only for a confirmed ownership change, so preview and stale
+        // confirmations create no lock files. Revalidate while protected and hold
+        // them through publication and any immediate recovery.
+        let legacy_ids: Vec<String> = match action {
+            Action::Import => plan.selected.clone(),
+            Action::Rollback => history
+                .last()
+                .filter(|c| c.migration.is_some())
+                .map(|c| c.selected.clone())
+                .unwrap_or_default(),
+            _ => vec![],
+        };
+        let _legacy = self.legacy_locks(&legacy_ids)?;
+        if !legacy_ids.is_empty() {
+            history = self.history()?;
+            let (fresh_state, fresh) = self.assess(renderer, action, ids, agent, &history)?;
+            ensure!(
+                fresh.fingerprint == plan.fingerprint,
+                "legacy evidence changed after preview, preview again"
+            );
+            (state, plan) = (fresh_state, fresh);
+        }
+        if action == Action::Rollback {
+            self.rollback(&mut history)?;
+        } else {
+            let change = state.prepare(&plan, agent, self.read(STATE)?)?;
+            history.push(change);
+            self.save(RECOVERY, &history)?;
+            if let Err(error) = self.activate(&state.scheduler, history.last().unwrap()) {
+                self.rollback(&mut history)
+                    .context("activation failed, review rollback")?;
+                return Err(error).context("activation failed, restored previous state");
+            }
+            history.last_mut().unwrap().applied = true;
+            self.save(RECOVERY, &history)?;
+        }
+        plan.applied = true;
+        Ok(plan)
+    }
+
+    fn assess(
+        &self,
+        renderer: &impl Renderer,
+        action: Action,
+        ids: &[String],
+        agent: bool,
+        history: &[Change],
+    ) -> Result<(Snapshot, Plan)> {
+        let mut plan = Plan {
+            action,
+            declaration_hash: None,
+            selected: vec![],
+            excluded: BTreeMap::new(),
+            units: vec![],
+            environment_keys: BTreeMap::new(),
+            retire: vec![],
+            fingerprint: String::new(),
+            applied: false,
+        };
+        let state = self.snapshot()?;
+        ensure!(
+            action != Action::Import || !state.invalid_legacy,
+            "invalid or unreadable schema 2 manifest"
+        );
+        if action == Action::Rollback {
+            if let Some(change) = history.last() {
+                self.review_restore(&state, change, &mut plan)?;
+            }
+        } else {
+            self.check_recovery()?;
+            self.preview(renderer, &state, ids, &mut plan)?;
+        }
+        plan.fingerprint = digest(&(
+            self.root(),
+            &plan,
+            ids,
+            &state.files,
+            &state.evidence,
+            self.read(crate::runner::STATE)?,
+            self.read(LEDGER)?,
+            self.read(RECOVERY)?,
+            agent,
+        ))?;
+        Ok((state, plan))
+    }
+
+    fn preview(
+        &self,
+        renderer: &impl Renderer,
+        state: &Snapshot,
+        ids: &[String],
+        plan: &mut Plan,
+    ) -> Result<()> {
+        let guard = renderer.render(self.root(), None)?;
+        let existing = state.scheduler.for_id("guard");
+        let guard_missing = existing.is_empty();
+        let guard_drift = !guard_missing && !state.guard_ok(&guard);
+        let mut all = state.ids();
+        all.extend(ids.iter().cloned());
+        for id in all {
+            let decision = if !ids.is_empty() && !ids.contains(&id) {
+                Err("not selected")
+            } else if guard_drift {
+                Err("workspace guard differs")
+            } else {
+                state.candidate(self.root(), &id, plan.action)
+            };
+            match decision {
+                Err(reason) => {
+                    plan.excluded.insert(id, reason);
+                }
+                Ok(job) => {
+                    plan.environment_keys
+                        .insert(id.clone(), job.program.env.keys().cloned().collect());
+                    let mut replacement = job.clone();
+                    if plan.action == Action::Import {
+                        replacement.enabled = true;
+                    }
+                    let unit = renderer.render(self.root(), Some(&replacement))?;
+                    let prior = state.scheduler.for_id(&id);
+                    if prior == [&unit] && !guard_missing {
+                        plan.excluded.insert(id, "already active");
+                        continue;
+                    }
+                    if prior.iter().any(|u| u.owner == Owner::Ajob && *u != &unit) {
+                        plan.excluded.insert(
+                            id,
+                            "replacement differs. If edited, restore the installed declaration, roll back, then edit and reinstall.",
+                        );
+                        continue;
+                    }
+                    plan.retire.extend(
+                        prior
+                            .iter()
+                            .filter(|u| u.owner != Owner::Ajob)
+                            .map(|u| u.label.clone()),
+                    );
+                    plan.units.push(unit);
+                    plan.selected.push(id);
+                }
+            }
+        }
+        if plan.action == Action::Import && !plan.selected.is_empty() {
+            let text = state.projected_jobs(&plan.selected)?;
+            plan.declaration_hash = Some(digest(&text)?);
+        }
+        if guard_missing && !plan.selected.is_empty() {
+            plan.units.push(guard);
+        }
+        Ok(())
+    }
+
+    fn activate(&self, scheduler: &Scheduler, change: &Change) -> Result<()> {
+        self.write(SCHEDULER, change.retired.as_bytes())?;
+        if let Some(migration) = &change.migration {
+            migration.publish(self)?;
+        }
+        self.write(STATE, change.initial_state.as_bytes())?;
+        if scheduler
+            .fail_activation
+            .as_ref()
+            .is_some_and(|id| change.selected.contains(id) || id == "guard")
+        {
+            bail!("simulated scheduler refused activation");
+        }
+        self.write(SCHEDULER, change.after.as_bytes())
+    }
+
+    fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
+        ensure!(
+            match &change.migration {
+                Some(migration) => migration.matches(state, change.applied)?,
+                None => change.declarations == state.declarations_hash()?,
+            },
+            "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
+        );
+        let original: Scheduler = serde_json::from_str(&change.before)?;
+        let retired: Scheduler = serde_json::from_str(&change.retired)?;
+        let expected: Scheduler = serde_json::from_str(&change.after)?;
+        ensure!(
+            state.scheduler.units == expected.units
+                || (!change.applied
+                    && (state.scheduler.units == original.units
+                        || state.scheduler.units == retired.units)),
+            "registrations changed, reconcile before rollback"
+        );
+        for id in &change.selected {
+            if let Some(row) = state.ledger.change_blocker(id) {
+                let guidance = row.missing_child_guidance().unwrap_or(
+                    "Check the active run and job logs. Retry rollback once the run has settled.",
+                );
+                bail!("Rollback blocked for {id}. {guidance}");
+            }
+        }
+        plan.selected.clone_from(&change.selected);
+        plan.retire = expected
+            .units
+            .iter()
+            .filter(|u| !original.units.contains(u))
+            .map(|u| u.label.clone())
+            .collect();
+        plan.units = original
+            .units
+            .into_iter()
+            .filter(|u| !expected.units.contains(u))
+            .collect();
+        for unit in &mut plan.units {
+            unit.contents = format!("redacted sha256 {}", digest(&unit.contents)?);
+            if let Some(job) = unit.observed.take() {
+                plan.environment_keys
+                    .insert(unit.id.clone(), job.program.env.into_keys().collect());
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback(&self, history: &mut Vec<Change>) -> Result<()> {
+        let change = history.last_mut().unwrap();
+        change.applied = false;
+        self.save(RECOVERY, history)?;
+        let change = history.pop().unwrap();
+        let mut current: Scheduler =
+            serde_json::from_str(&self.read(SCHEDULER)?.context("scheduler missing")?)?;
+        let original: Scheduler = serde_json::from_str(&change.before)?;
+        current
+            .units
+            .retain(|u| u.owner != Owner::Ajob || original.units.contains(u));
+        self.save(SCHEDULER, &current)?;
+        if self.read(STATE)?.as_ref() == Some(&change.initial_state) {
+            self.restore(STATE, change.prior_state.as_deref())?;
+        }
+        if let Some(migration) = &change.migration {
+            migration.restore(self)?;
+        }
+        current.units = original.units;
+        self.save(SCHEDULER, &current)?;
+        self.save(RECOVERY, history)
+    }
+}
+
+impl Snapshot {
+    fn declarations_hash(&self) -> Result<String> {
+        digest(&(&self.files.jobs, &self.files.maru))
+    }
+
+    fn prepare(&mut self, plan: &Plan, agent: bool, prior_state: Option<String>) -> Result<Change> {
+        let mut states: States = prior_state
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let migration = if plan.action == Action::Import {
+            Some(self.migration(&plan.selected)?)
+        } else {
+            None
+        };
+        for id in &plan.selected {
+            if migration.is_some() {
+                let seed = self.evidence[id]
+                    .checked_state()
+                    .map_err(anyhow::Error::msg)?
+                    .run;
+                match states.get_mut(id) {
+                    Some(current) => current.merge_legacy(seed),
+                    None => {
+                        states.insert(id.clone(), seed);
+                    }
+                }
+            } else {
+                states.entry(id.clone()).or_insert_with(|| RunState {
+                    install_baseline_at: Some(now()),
+                    ..RunState::default()
+                });
+            }
+        }
+        self.scheduler
+            .units
+            .retain(|u| !plan.retire.contains(&u.label));
+        let retired = serde_json::to_string_pretty(&self.scheduler)?;
+        for unit in &plan.units {
+            if !self.scheduler.units.contains(unit) {
+                self.scheduler.units.push(unit.clone());
+            }
+        }
+        self.scheduler.validate()?;
+        let after = serde_json::to_string_pretty(&self.scheduler)?;
+        Ok(Change {
+            before: self.files.scheduler.clone(),
+            declarations: self.declarations_hash()?,
+            migration,
+            retired,
+            after,
+            prior_state,
+            initial_state: serde_json::to_string_pretty(&states)?,
+            selected: plan.selected.clone(),
+            applied: false,
+            fingerprint: plan.fingerprint.clone(),
+            agent,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
