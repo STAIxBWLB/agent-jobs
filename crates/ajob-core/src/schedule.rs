@@ -164,8 +164,10 @@ impl Calendar {
             return out;
         };
         let mut day = now.date_naive();
-        // Even Feb 29 can be eight years apart around a skipped leap year.
-        let mut remaining = 366 * 9;
+        // Gregorian dates and weekdays repeat every 400 years. Include the
+        // starting day and its counterpart a full cycle away for each run.
+        const SEARCH_DAYS: u32 = 146_097 + 1;
+        let mut remaining = SEARCH_DAYS;
         while remaining > 0 {
             if self.matches(day) {
                 let mut times = self
@@ -186,6 +188,10 @@ impl Calendar {
                         continue;
                     };
                     let Ok(at) = u64::try_from(instant.timestamp()) else {
+                        // A backward search has reached the Unix epoch.
+                        if !forward {
+                            return out;
+                        }
                         continue;
                     };
                     if (at > epoch) == forward {
@@ -193,7 +199,7 @@ impl Calendar {
                         if out.len() == count {
                             return out;
                         }
-                        remaining = 366 * 9;
+                        remaining = SEARCH_DAYS;
                     }
                 }
             }
@@ -234,6 +240,29 @@ mod tests {
         );
         assert_eq!(fold.fire(1793514600), Some(1793511000));
         assert_eq!(fold.next_runs(1793511000, 1).unwrap(), [1793601000]);
+    }
+
+    #[test]
+    fn sparse_leap_days_match_in_both_directions() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "cron": "0 0 29 2 */2", "timeZone": "UTC"
+        }))
+        .unwrap();
+        assert_eq!(schedule.fire(0), None);
+        // Even-numbered weekdays skip the leap days between 2032 and 2048.
+        // The non-leap century year 2100 makes the second gap 28 years.
+        for (previous, next) in [
+            (1961625600, 2466547200), // 2032 to 2048
+            (3728851200, 4612377600), // 2088 to 2116
+        ] {
+            assert_eq!(
+                schedule.next_runs(previous - 1, 2).unwrap(),
+                [previous, next]
+            );
+            assert_eq!(schedule.next_runs(previous, 1).unwrap(), [next]);
+            assert_eq!(schedule.fire(next - 1), Some(previous));
+            assert_eq!(schedule.fire(next), Some(next));
+        }
     }
 
     #[test]
