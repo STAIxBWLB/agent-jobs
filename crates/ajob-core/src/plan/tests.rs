@@ -128,3 +128,140 @@ fn interrupted_import_recovers_after_every_durable_publication() {
         assert!(workspace.history().unwrap().is_empty());
     }
 }
+
+/// Independent copy of the legacy runner's `last_success_covers_fire` rule.
+fn legacy_covers(state: &serde_json::Value, fire: u64) -> bool {
+    let baseline = state["installBaselineAt"]
+        .as_u64()
+        .is_some_and(|at| at >= fire);
+    let success = match (
+        state["lastSuccessAt"].as_u64(),
+        state["lastSuccessFireAt"].as_u64(),
+    ) {
+        (Some(at), Some(success_fire)) => at >= success_fire && success_fire >= fire,
+        _ => false,
+    };
+    baseline || success
+}
+
+#[test]
+fn interrupted_rollback_still_carries_a_completed_fire() {
+    let mut index = 1;
+    loop {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".maru/jobs-state")).unwrap();
+        fs::create_dir(root.join(".ajob")).unwrap();
+        let mut legacy: Jobs =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json")).unwrap();
+        legacy.jobs[0].program.args = vec!["-c".into(), "true".into()];
+        legacy.jobs[0].program.env.clear();
+        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let mut scheduler = Scheduler::default();
+        for prefix in ["", "guard."] {
+            scheduler.units.push(Unit {
+                id: "sample".into(),
+                owner: Owner::Maru,
+                active: true,
+                disabled: false,
+                label: format!("com.maru.job.{prefix}sample.{}", &hash[..8]),
+                guard: !prefix.is_empty(),
+                contents: "legacy".into(),
+                observed: Some(legacy.jobs[0].clone()),
+                declaration_hash: None,
+            });
+        }
+        let manifest = serde_json::to_vec(&legacy).unwrap();
+        let initial =
+            r#"{"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10,"unknownField":[1]}"#;
+        fs::write(root.join(MARU), &manifest).unwrap();
+        fs::write(root.join(legacy_path("sample")), initial).unwrap();
+        fs::write(
+            root.join(SCHEDULER),
+            serde_json::to_vec(&scheduler).unwrap(),
+        )
+        .unwrap();
+        {
+            let workspace = Workspace::lock(&root).unwrap();
+            let preview = workspace
+                .change(&Simulated, Action::Import, &[], None, false)
+                .unwrap();
+            workspace
+                .change(
+                    &Simulated,
+                    Action::Import,
+                    &[],
+                    Some(&preview.fingerprint),
+                    false,
+                )
+                .unwrap();
+        }
+        let ran = crate::tick(&root, &Simulated).unwrap();
+        assert_eq!(ran.len(), 1);
+        let workspace = Workspace::lock(&root).unwrap();
+        let fire = workspace
+            .ledger()
+            .unwrap()
+            .scheduled_success("sample")
+            .unwrap()
+            .fire;
+        assert!(!legacy_covers(
+            &serde_json::from_str(initial).unwrap(),
+            fire
+        ));
+        let preview = workspace
+            .change(&Simulated, Action::Rollback, &[], None, false)
+            .unwrap();
+        assert_eq!(preview.carried_success["sample"], fire);
+        workspace.interrupt_after.set(index);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            workspace
+                .change(
+                    &Simulated,
+                    Action::Rollback,
+                    &[],
+                    Some(&preview.fingerprint),
+                    false,
+                )
+                .unwrap();
+        }));
+        drop(workspace);
+        let workspace = Workspace::lock(&root).unwrap();
+        if crash.is_err() {
+            let interrupted = workspace.snapshot().unwrap();
+            let units = interrupted.scheduler.for_id("sample");
+            assert!(units.iter().filter(|u| !u.guard && u.active).count() <= 1);
+            let preview = workspace
+                .change(&Simulated, Action::Rollback, &[], None, false)
+                .unwrap();
+            workspace
+                .change(
+                    &Simulated,
+                    Action::Rollback,
+                    &[],
+                    Some(&preview.fingerprint),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            workspace.snapshot().unwrap().scheduler.units,
+            scheduler.units
+        );
+        assert_eq!(fs::read(root.join(MARU)).unwrap(), manifest);
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join(legacy_path("sample"))).unwrap())
+                .unwrap();
+        assert_eq!(restored["agentEnabled"], true);
+        assert_eq!(restored["unknownField"], serde_json::json!([1]));
+        assert!(legacy_covers(&restored, fire), "boundary {index}");
+        assert!(!legacy_covers(&restored, fire + 7 * 86400));
+        assert!(!root.join(JOBS).exists());
+        assert!(workspace.history().unwrap().is_empty());
+        if crash.is_ok() {
+            break;
+        }
+        index += 1;
+    }
+    assert!(index > 3, "every rollback write was interrupted once");
+}

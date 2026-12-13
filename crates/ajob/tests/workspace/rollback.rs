@@ -111,7 +111,11 @@ fn reimport_does_not_repeat_a_fire_completed_before_rollback() {
     assert_eq!(first[0]["exitCode"], 0);
     let success = f.json(".ajob/state.json")["sample"].clone();
     f.apply(&["rollback"]);
-    assert!(!f.root().join(STATE).exists());
+    // The missing legacy state now records only the completed fire.
+    assert_eq!(
+        f.json(STATE),
+        json!({"lastSuccessAt":success["lastSuccessAt"],"lastSuccessFireAt":success["lastSuccessFireAt"]})
+    );
     f.apply(IMPORT);
     assert_eq!(f.call(&["tick"]), json!([]));
     assert_eq!(f.read("counter"), "ran\n");
@@ -289,4 +293,95 @@ fn two_jobs_in_either_lock_order_never_leave_partial_ownership() {
         }
     }
     assert_eq!(f.apply(&["rollback"])["applied"], false);
+}
+
+/// Independent copy of the legacy runner's `last_success_covers_fire` rule.
+fn legacy_covers(state: &Value, fire: u64) -> bool {
+    let baseline = state["installBaselineAt"]
+        .as_u64()
+        .is_some_and(|at| at >= fire);
+    let success = match (
+        state["lastSuccessAt"].as_u64(),
+        state["lastSuccessFireAt"].as_u64(),
+    ) {
+        (Some(at), Some(success_fire)) => at >= success_fire && success_fire >= fire,
+        _ => false,
+    };
+    baseline || success
+}
+
+#[test]
+fn rollback_keeps_the_legacy_runner_from_replaying_a_completed_fire() {
+    let f = Fixture::new();
+    f.put(
+        STATE,
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10,"unknown":"kept"}),
+    );
+    let original = f.read(STATE);
+    f.apply(IMPORT);
+    let stale = f.call(&["rollback"]);
+    assert!(stale["carried_success"].is_null());
+    // ajob completes the current scheduled fire after import.
+    assert_eq!(f.call(&["tick"])[0]["exitCode"], 0);
+    let rows = f.json(RECEIPTS)["sample"].clone();
+    let fire = rows[0]["scheduledFireAt"].as_u64().unwrap();
+    // Restoring the original bytes would let the legacy runner replay it.
+    assert!(!legacy_covers(
+        &serde_json::from_str(&original).unwrap(),
+        fire
+    ));
+    // The new success invalidates the earlier rollback confirmation.
+    let before = f.durable();
+    f.reject(&[
+        "rollback",
+        "--confirm",
+        stale["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.durable(), before);
+    let preview = f.call(&["rollback"]);
+    assert_eq!(preview["carried_success"]["sample"], fire);
+    let confirm = [
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    assert_eq!(f.call(&confirm)["applied"], true);
+    let restored = f.json(STATE);
+    assert!(legacy_covers(&restored, fire), "same fire is skipped");
+    assert!(
+        !legacy_covers(&restored, fire + 7 * 86400),
+        "next weekly fire is admitted"
+    );
+    assert_eq!(restored["agentEnabled"], true);
+    assert_eq!(restored["unknown"], "kept");
+    assert_eq!(f.json(MARU)["jobs"][0].get("enabled"), None);
+    assert!(
+        f.json(SCHEDULER)["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["owner"] == "maru")
+    );
+    assert!(!f.root().join(JOBS).exists());
+}
+
+#[test]
+fn rollback_without_a_new_scheduled_success_restores_original_bytes() {
+    let f = Fixture::new();
+    f.put(
+        STATE,
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
+    );
+    let original = f.read(STATE);
+    f.apply(IMPORT);
+    // A manual success alone does not prove the scheduled fire ran.
+    assert_eq!(f.call(&["run", "sample"])["exitCode"], 0);
+    let preview = f.call(&["rollback"]);
+    assert!(preview["carried_success"].is_null());
+    f.call(&[
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.read(STATE), original);
 }

@@ -1,6 +1,6 @@
 use crate::{
     Workspace, digest,
-    legacy::Migration,
+    legacy::{Carried, Migration},
     model::*,
     runner::{RunState, STATE, States, now},
 };
@@ -30,6 +30,10 @@ pub struct Plan {
     pub fingerprint: String,
     pub applied: bool,
     pub declaration_hash: Option<String>,
+    /// Rollback only: the scheduled fire ajob completed that the restored
+    /// legacy state records, so the legacy runner skips that same fire.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub carried_success: BTreeMap<String, u64>,
 }
 
 // A migration also journals both legacy flags and the projected declarations.
@@ -47,6 +51,10 @@ struct Change {
     agent: bool,
     prior_state: Option<String>,
     initial_state: String,
+    // Journaled before rollback writes, so recovery keeps the evidence even
+    // after the local state file has been restored.
+    #[serde(default)]
+    carried: BTreeMap<String, Carried>,
 }
 
 impl Workspace {
@@ -154,6 +162,7 @@ impl Workspace {
             retire: vec![],
             fingerprint: String::new(),
             applied: false,
+            carried_success: BTreeMap::new(),
         };
         let state = self.snapshot()?;
         ensure!(
@@ -274,7 +283,7 @@ impl Workspace {
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
         ensure!(
             match &change.migration {
-                Some(migration) => migration.matches(state, change.applied)?,
+                Some(migration) => migration.matches(state, change.applied, &change.carried)?,
                 None => change.declarations == state.declarations_hash()?,
             },
             "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
@@ -295,6 +304,12 @@ impl Workspace {
                     "Check the active run and job logs. Retry rollback once the run has settled.",
                 );
                 bail!("Rollback blocked for {id}. {guidance}");
+            }
+        }
+        if let Some(migration) = &change.migration {
+            let carried = self.carry(change)?;
+            for id in migration.carries(&carried)? {
+                plan.carried_success.insert(id.clone(), carried[&id].fire);
             }
         }
         plan.selected.clone_from(&change.selected);
@@ -322,8 +337,31 @@ impl Workspace {
         Ok(())
     }
 
+    // Newest provable scheduled success per migrated job, from the local
+    // ledger or an earlier interrupted rollback of this change.
+    fn carry(&self, change: &Change) -> Result<BTreeMap<String, Carried>> {
+        let Some(migration) = &change.migration else {
+            return Ok(BTreeMap::new());
+        };
+        let ledger = self.ledger()?;
+        Ok(migration
+            .ids()
+            .filter_map(|id| {
+                let best = ledger
+                    .scheduled_success(id)
+                    .max(change.carried.get(id).copied())?;
+                Some((id.clone(), best))
+            })
+            .collect())
+    }
+
     fn rollback(&self, history: &mut Vec<Change>) -> Result<()> {
+        let carried = self.carry(history.last().unwrap())?;
         let change = history.last_mut().unwrap();
+        if let Some(migration) = &change.migration {
+            migration.carries(&carried)?;
+        }
+        change.carried = carried;
         change.applied = false;
         self.save(RECOVERY, history)?;
         let change = history.pop().unwrap();
@@ -338,7 +376,7 @@ impl Workspace {
             self.restore(STATE, change.prior_state.as_deref())?;
         }
         if let Some(migration) = &change.migration {
-            migration.restore(self)?;
+            migration.restore(self, &change.carried)?;
         }
         current.units = original.units;
         self.save(SCHEDULER, &current)?;
@@ -400,6 +438,7 @@ impl Snapshot {
             after,
             prior_state,
             initial_state: serde_json::to_string_pretty(&states)?,
+            carried: BTreeMap::new(),
             selected: plan.selected.clone(),
             applied: false,
             fingerprint: plan.fingerprint.clone(),

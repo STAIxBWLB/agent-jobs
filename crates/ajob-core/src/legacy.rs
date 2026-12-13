@@ -1,7 +1,7 @@
 use crate::{
     Action, Workspace,
     model::*,
-    runner::{HISTORY_LIMIT, Outcome, Receipt, RunState},
+    runner::{HISTORY_LIMIT, Ledger, Outcome, Receipt, RunState, Source},
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
@@ -381,7 +381,13 @@ impl Snapshot {
 }
 
 impl Migration {
-    pub fn matches(&self, snapshot: &Snapshot, applied: bool) -> anyhow::Result<bool> {
+    /// An interrupted rollback may already have written the carried state.
+    pub fn matches(
+        &self,
+        snapshot: &Snapshot,
+        applied: bool,
+        carried: &BTreeMap<String, Carried>,
+    ) -> anyhow::Result<bool> {
         if !self.manifest.matches(&snapshot.files.maru, applied)
             || !self.jobs.matches(&snapshot.files.jobs, applied)
         {
@@ -396,7 +402,9 @@ impl Migration {
                     "Rollback blocked for {id} ({reason}). Review Maru job state before retrying."
                 );
             }
-            if !update.matches(&evidence.state, applied) {
+            if !update.matches(&evidence.state, applied)
+                && (applied || evidence.state != update.carry(id, carried.get(id).copied())?)
+            {
                 return Ok(false);
             }
         }
@@ -411,12 +419,168 @@ impl Migration {
         workspace.write(JOBS, self.jobs.after.as_bytes())
     }
 
-    pub fn restore(&self, workspace: &Workspace) -> anyhow::Result<()> {
+    /// Restore the original files. A carried success replaces only the legacy
+    /// success pair in the original state and keeps every other field.
+    pub fn restore(
+        &self,
+        workspace: &Workspace,
+        carried: &BTreeMap<String, Carried>,
+    ) -> anyhow::Result<()> {
         workspace.restore(JOBS, self.jobs.before.as_deref())?;
         for (id, update) in &self.states {
             ensure!(valid_id(id), "invalid legacy journal ID");
-            workspace.restore(&legacy_path(id), update.before.as_deref())?;
+            match update.carry(id, carried.get(id).copied())? {
+                Some(text) => workspace.write(&legacy_path(id), text.as_bytes())?,
+                None => workspace.restore(&legacy_path(id), update.before.as_deref())?,
+            }
         }
         workspace.restore(MARU, self.manifest.before.as_deref())
+    }
+
+    /// The selected jobs whose restored legacy state gains a carried success.
+    pub fn carries(&self, carried: &BTreeMap<String, Carried>) -> anyhow::Result<Vec<String>> {
+        let mut out = vec![];
+        for (id, update) in &self.states {
+            if update.carry(id, carried.get(id).copied())?.is_some() {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.states.keys()
+    }
+}
+
+/// A scheduled fire that ajob completed successfully, with its completion time.
+/// Ordered by fire, then completion, like the legacy success pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Carried {
+    pub fire: u64,
+    pub at: u64,
+}
+
+impl Ledger {
+    /// The latest provable scheduled success: a settled, ledger-recorded zero
+    /// exit for a calendar or recovery request. Manual runs, failures, skips
+    /// and uncertain rows never count.
+    pub(crate) fn scheduled_success(&self, id: &str) -> Option<Carried> {
+        self.rows(id)
+            .iter()
+            .filter(|r| r.source != Source::Manual && r.executed() && r.ok() && r.ledger_recorded)
+            .filter_map(|r| {
+                Some(Carried {
+                    fire: r.scheduled_fire_at?,
+                    at: r.finished_at?,
+                })
+            })
+            .filter(|c| c.at >= c.fire)
+            .max()
+    }
+}
+
+impl Replacement {
+    /// The original legacy state with a strictly newer success pair, or None to
+    /// restore the original bytes unchanged.
+    fn carry(&self, id: &str, carried: Option<Carried>) -> anyhow::Result<Option<String>> {
+        let Some(carried) = carried else {
+            return Ok(None);
+        };
+        let refuse = || {
+            anyhow::anyhow!(
+                "Rollback blocked for {id}. ajob completed scheduled fire {} but the original Maru state cannot record it. Review the Maru job state before retrying.",
+                carried.fire
+            )
+        };
+        let mut state: serde_json::Value =
+            serde_json::from_str(self.before.as_deref().unwrap_or("{}")).map_err(|_| refuse())?;
+        ensure!(state.is_object(), refuse());
+        let prior: RunState = serde_json::from_value(state.clone()).map_err(|_| refuse())?;
+        let prior = prior
+            .last_success_fire_at
+            .zip(prior.last_success_at)
+            .filter(|(fire, at)| at >= fire)
+            .map(|(fire, at)| Carried { fire, at });
+        if prior.is_some_and(|prior| prior >= carried) {
+            return Ok(None);
+        }
+        state["lastSuccessAt"] = carried.at.into();
+        state["lastSuccessFireAt"] = carried.fire.into();
+        Ok(Some(serde_json::to_string_pretty(&state)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replacement(before: Option<&str>) -> Replacement {
+        Replacement {
+            before: before.map(str::to_owned),
+            after: String::new(),
+        }
+    }
+
+    #[test]
+    fn carry_never_regresses_or_invents_legacy_success() {
+        let new = Some(Carried { fire: 100, at: 130 });
+        // No ajob success keeps the original bytes.
+        assert!(replacement(Some("{}")).carry("a", None).unwrap().is_none());
+        // Newer or equal legacy success wins.
+        for prior in [
+            r#"{"lastSuccessAt":300,"lastSuccessFireAt":200}"#,
+            r#"{"lastSuccessAt":130,"lastSuccessFireAt":100}"#,
+        ] {
+            assert!(replacement(Some(prior)).carry("a", new).unwrap().is_none());
+        }
+        // An older or incoherent pair is replaced, other fields kept.
+        for prior in [
+            Some(r#"{"lastSuccessAt":90,"lastSuccessFireAt":80,"x":{"y":1},"agentEnabled":true}"#),
+            Some(r#"{"lastSuccessAt":1,"lastSuccessFireAt":500,"x":{"y":1},"agentEnabled":true}"#),
+        ] {
+            let text = replacement(prior).carry("a", new).unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["lastSuccessAt"], 130);
+            assert_eq!(v["lastSuccessFireAt"], 100);
+            assert_eq!(v["x"]["y"], 1);
+            assert_eq!(v["agentEnabled"], true);
+        }
+        // A missing original state gains only the pair.
+        let text = replacement(None).carry("a", new).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({"lastSuccessAt":130,"lastSuccessFireAt":100})
+        );
+        // Unreadable originals refuse rather than guess.
+        for prior in ["not json", "[1]", r#"{"lastSuccessAt":"x"}"#] {
+            let err = replacement(Some(prior)).carry("a", new).unwrap_err();
+            assert!(err.to_string().contains("Rollback blocked for a"));
+        }
+    }
+
+    #[test]
+    fn only_settled_scheduled_successes_are_carried() {
+        let row = |source: &str, outcome: &str, code: Option<i32>, recorded: bool, fire: u64| {
+            serde_json::json!({
+                "requestId":"r","runId":format!("{source}{fire}"),"source":source,"jobRevision":"j",
+                "scheduledFireAt":fire,"admittedAt":fire,"startedAt":fire,"finishedAt":fire + 5,
+                "processOutcome":outcome,"exitCode":code,"verificationOutcome":"notRequested",
+                "ledgerRecorded":recorded,"coalescedInto":null,"owner":null,"child":null
+            })
+        };
+        let ledger: Ledger = serde_json::from_value(serde_json::json!({"a":[
+            row("calendar", "exited", Some(0), true, 10),
+            row("manual", "exited", Some(0), true, 50),
+            row("recovery", "exited", Some(1), true, 60),
+            row("calendar", "exited", Some(0), false, 70),
+            row("calendar", "skipped_active", None, true, 80),
+        ]}))
+        .unwrap();
+        assert_eq!(
+            ledger.scheduled_success("a"),
+            Some(Carried { fire: 10, at: 15 })
+        );
+        assert_eq!(ledger.scheduled_success("b"), None);
     }
 }

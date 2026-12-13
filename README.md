@@ -95,7 +95,7 @@ target/debug/ajob --workspace "$demo" install --id demo
 - Preview `rollback` to restore the most recent installation. Review the plan and repeat with its fingerprint. An unfinished journal blocks new mutations and runs until rollback. If declarations or registrations diverge, reconcile them before retrying. Keep the private recovery journal local because it can contain original unit payloads.
 - To change an installed declaration, save your edits separately and restore the original declaration file exactly. Roll back any later installations in reverse order, then roll back this installation. Apply the edits and preview installation again.
 - An interrupted run permits rollback once its receipt has a finish time and both the launcher and child are confirmed gone. A failed manual retry does not prevent rollback. The interruption remains in the receipt history to prevent automatic replay on reimport.
-- Rollback restores the original Maru state bytes, so Maru may run a fire that ajob completed after import. Reimport into ajob preserves the newer success evidence.
+- Rollback restores the original Maru files. When ajob completed a scheduled fire that the original Maru state does not cover, rollback writes only the newer `lastSuccessAt` and `lastSuccessFireAt` pair into the restored state and keeps every other field, so Maru skips that same fire and runs the next one. The preview lists it under `carried_success`. Manual runs, failures, skips and unrecorded exits are never carried, and newer Maru success is never replaced. If the original state cannot be read as a JSON object, rollback stops before any write. The journal keeps the carried pair so an interrupted rollback restores the same result.
 
 ## Scope
 
