@@ -6,10 +6,58 @@ use crate::{
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, TryLockError},
+    path::Path,
+};
 
 pub(crate) fn legacy_path(id: &str) -> String {
     format!(".maru/jobs-state/{id}.json")
+}
+
+// The legacy writer's per-job locks, in one fixed order. Maru holds the run lock
+// across a child and takes the short state, receipt and manual-request locks
+// to publish. Writers that bypass these locks are outside this contract.
+const LEGACY_LOCKS: [&str; 4] = ["run", "manual-requests", "receipts", "state"];
+
+/// Held legacy locks. Dropping releases every lock at once.
+pub(crate) struct LegacyLocks(#[allow(dead_code)] Vec<File>);
+
+impl Workspace {
+    /// Take every legacy lock for the sorted IDs without waiting. Any busy lock
+    /// releases those already taken and stops the change, so two callers in
+    /// opposite orders cannot deadlock or hold a partial set.
+    pub(crate) fn legacy_locks(&self, ids: &[String]) -> anyhow::Result<LegacyLocks> {
+        let mut ids: Vec<&String> = ids.iter().collect();
+        ids.sort();
+        ids.dedup();
+        let mut held = Vec::new();
+        for id in ids {
+            ensure!(valid_id(id), "invalid legacy job ID");
+            for kind in LEGACY_LOCKS {
+                let name = format!(".maru/jobs-state/{id}.{kind}.lock");
+                let path = self.root().join(&name);
+                ensure!(!path.is_symlink(), "refusing linked lock file {name}");
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .with_context(|| format!("cannot open {name}"))?;
+                match file.try_lock() {
+                    Ok(()) => held.push(file),
+                    Err(TryLockError::WouldBlock) => anyhow::bail!(
+                        "Legacy job {id} is busy ({kind} lock held). Nothing changed. Retry after it settles."
+                    ),
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e).with_context(|| format!("cannot lock {name}"));
+                    }
+                }
+            }
+        }
+        Ok(LegacyLocks(held))
+    }
 }
 
 #[derive(Default, Serialize)]

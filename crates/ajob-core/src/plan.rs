@@ -84,6 +84,66 @@ impl Workspace {
         agent: bool,
     ) -> Result<Plan> {
         let mut history = self.history()?;
+        let (mut state, mut plan) = self.assess(renderer, action, ids, agent, &history)?;
+        let Some(confirm) = confirm else {
+            return Ok(plan);
+        };
+        ensure!(
+            confirm == plan.fingerprint,
+            "stale confirmation, preview again"
+        );
+        if plan.selected.is_empty() {
+            return Ok(plan);
+        }
+        // Legacy writers coordinate through per-job locks, not the workspace lock.
+        // Take them only for a confirmed ownership change, so preview and stale
+        // confirmations create no lock files. Revalidate while protected and hold
+        // them through publication and any immediate recovery.
+        let legacy_ids: Vec<String> = match action {
+            Action::Import => plan.selected.clone(),
+            Action::Rollback => history
+                .last()
+                .filter(|c| c.migration.is_some())
+                .map(|c| c.selected.clone())
+                .unwrap_or_default(),
+            _ => vec![],
+        };
+        let _legacy = self.legacy_locks(&legacy_ids)?;
+        if !legacy_ids.is_empty() {
+            history = self.history()?;
+            let (fresh_state, fresh) = self.assess(renderer, action, ids, agent, &history)?;
+            ensure!(
+                fresh.fingerprint == plan.fingerprint,
+                "legacy evidence changed after preview, preview again"
+            );
+            (state, plan) = (fresh_state, fresh);
+        }
+        if action == Action::Rollback {
+            self.rollback(&mut history)?;
+        } else {
+            let change = state.prepare(&plan, agent, self.read(STATE)?)?;
+            history.push(change);
+            self.save(RECOVERY, &history)?;
+            if let Err(error) = self.activate(&state.scheduler, history.last().unwrap()) {
+                self.rollback(&mut history)
+                    .context("activation failed, review rollback")?;
+                return Err(error).context("activation failed, restored previous state");
+            }
+            history.last_mut().unwrap().applied = true;
+            self.save(RECOVERY, &history)?;
+        }
+        plan.applied = true;
+        Ok(plan)
+    }
+
+    fn assess(
+        &self,
+        renderer: &impl Renderer,
+        action: Action,
+        ids: &[String],
+        agent: bool,
+        history: &[Change],
+    ) -> Result<(Snapshot, Plan)> {
         let mut plan = Plan {
             action,
             declaration_hash: None,
@@ -95,7 +155,7 @@ impl Workspace {
             fingerprint: String::new(),
             applied: false,
         };
-        let mut state = self.snapshot()?;
+        let state = self.snapshot()?;
         ensure!(
             action != Action::Import || !state.invalid_legacy,
             "invalid or unreadable schema 2 manifest"
@@ -119,32 +179,7 @@ impl Workspace {
             self.read(RECOVERY)?,
             agent,
         ))?;
-        let Some(confirm) = confirm else {
-            return Ok(plan);
-        };
-        ensure!(
-            confirm == plan.fingerprint,
-            "stale confirmation, preview again"
-        );
-        if plan.selected.is_empty() {
-            return Ok(plan);
-        }
-        if action == Action::Rollback {
-            self.rollback(&mut history)?;
-        } else {
-            let change = state.prepare(&plan, agent, self.read(STATE)?)?;
-            history.push(change);
-            self.save(RECOVERY, &history)?;
-            if let Err(error) = self.activate(&state.scheduler, history.last().unwrap()) {
-                self.rollback(&mut history)
-                    .context("activation failed, review rollback")?;
-                return Err(error).context("activation failed, restored previous state");
-            }
-            history.last_mut().unwrap().applied = true;
-            self.save(RECOVERY, &history)?;
-        }
-        plan.applied = true;
-        Ok(plan)
+        Ok((state, plan))
     }
 
     fn preview(

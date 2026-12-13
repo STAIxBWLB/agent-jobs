@@ -215,3 +215,76 @@ fn rollback_reports_legacy_evidence_holds_without_changing_ownership() {
     }
     assert_eq!(f.apply(&["rollback"])["applied"], true);
 }
+
+#[test]
+fn busy_legacy_lock_stops_rollback_without_changes() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let preview = f.call(&["rollback"]);
+    let confirm = [
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    for kind in ["run", "state", "receipts", "manual-requests"] {
+        let lock = format!("sample.{kind}");
+        let before = f.durable();
+        let holder = f.hold(&[&lock]);
+        f.reject(&confirm);
+        assert_eq!(f.durable(), before, "{kind} lock held");
+        drop(holder);
+    }
+    assert_eq!(f.call(&confirm)["applied"], true);
+}
+
+#[test]
+fn two_jobs_in_either_lock_order_never_leave_partial_ownership() {
+    let f = two_jobs();
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["other", "sample"]));
+    let confirm = [
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    let before = f.durable();
+    // A writer holds the later job first, then the earlier one.
+    for locks in [["other.state", "sample.run"], ["sample.state", "other.run"]] {
+        for lock in locks {
+            let holder = f.hold(&[lock]);
+            f.reject(&confirm);
+            assert_eq!(f.durable(), before, "{lock} held");
+            drop(holder);
+        }
+        // Nothing stays held: a writer can take every lock at once afterwards.
+        drop(f.hold(&["sample.run", "sample.state", "other.run", "other.state"]));
+    }
+    // Injected activation failure still restores both jobs under the locks.
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("other");
+    f.put(SCHEDULER, scheduler);
+    let before = f.durable();
+    let preview = f.call(IMPORT);
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    // Recovery rewrites the scheduler and an empty journal in canonical form.
+    let units = |text: &Option<String>| {
+        let v: Value = serde_json::from_str(text.as_deref().unwrap()).unwrap();
+        serde_json::from_value::<Vec<ajob_core::Unit>>(v["units"].clone()).unwrap()
+    };
+    let after = f.durable();
+    assert_eq!(after.len(), before.len());
+    for ((name, now), (_, was)) in after.iter().zip(&before) {
+        match name.as_str() {
+            SCHEDULER => assert_eq!(units(now), units(was)),
+            ".ajob/recovery.json" => assert_eq!(now.as_deref(), Some("[]")),
+            _ => assert_eq!(now, was, "{name}"),
+        }
+    }
+    assert_eq!(f.apply(&["rollback"])["applied"], false);
+}

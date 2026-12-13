@@ -212,3 +212,80 @@ logs = { dir = "logs" }
     f.reject(&["rollback"]);
     assert!(!f.root().join("counter").exists());
 }
+
+#[test]
+fn busy_legacy_lock_stops_confirmation_and_preview_creates_no_locks() {
+    let f = Fixture::new();
+    f.put(STATE, json!({"lastSuccessAt":22}));
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["sample"]));
+    assert!(
+        f.lock_files().is_empty(),
+        "preview must create no lock files"
+    );
+    let fingerprint = preview["fingerprint"].as_str().unwrap();
+    let confirm = ["import", "maru", "--confirm", fingerprint];
+    for kind in ["run", "state", "receipts", "manual-requests"] {
+        let lock = format!("sample.{kind}");
+        let before = f.durable();
+        let holder = f.hold(&[&lock]);
+        f.reject(&confirm);
+        assert_eq!(f.durable(), before, "{kind} lock held");
+        drop(holder);
+    }
+    // The same confirmation succeeds once the legacy writer releases.
+    assert_eq!(f.call(&confirm)["applied"], true);
+}
+
+#[test]
+fn completion_or_request_after_preview_is_never_lost() {
+    let f = Fixture::new();
+    let preview = f.call(IMPORT);
+    let confirm = [
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    // The legacy writer finishes the current fire while holding its locks,
+    // between our preview and confirmation.
+    let holder = f.hold(&["sample.run", "sample.state", "sample.receipts"]);
+    f.reject(&confirm);
+    let fire = 3999999999u64;
+    let done = 4000000000u64;
+    f.put(
+        STATE,
+        json!({"lastSuccessAt":done,"lastSuccessFireAt":fire,"lastExitCode":0}),
+    );
+    drop(holder);
+    let before = f.durable();
+    f.reject(&confirm);
+    assert_eq!(f.durable(), before);
+    assert_eq!(f.json(STATE)["lastSuccessAt"], done);
+    // A fresh import carries the completion, so the same fire stays done.
+    assert_eq!(f.apply(IMPORT)["applied"], true);
+    let state = &f.json(".ajob/state.json")["sample"];
+    assert_eq!(state["lastSuccessAt"], done);
+    assert_eq!(state["lastSuccessFireAt"], fire);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert!(!f.root().join("counter").exists());
+
+    // A manual request arriving after preview also stops the stale attempt.
+    f.apply(&["rollback"]);
+    let preview = f.call(IMPORT);
+    let holder = f.hold(&["sample.manual-requests"]);
+    fs::create_dir(f.root().join(".maru/jobs-state/sample.manual-requests")).unwrap();
+    f.write(".maru/jobs-state/sample.manual-requests/request", "pending");
+    drop(holder);
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(
+        f.read(".maru/jobs-state/sample.manual-requests/request"),
+        "pending"
+    );
+    assert_eq!(f.call(IMPORT)["selected"], json!([]));
+}

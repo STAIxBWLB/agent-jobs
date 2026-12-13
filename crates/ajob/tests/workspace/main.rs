@@ -169,3 +169,136 @@ mod interruption;
 mod migration;
 mod recovery;
 mod rollback;
+
+/// A cooperating legacy writer in a second process. It holds the named
+/// `.maru/jobs-state` locks until dropped, synchronized through pipes, not sleeps.
+struct Holder(std::process::Child);
+
+const HOLDER_TEST: &str = "lock_holder_process";
+
+#[test]
+fn lock_holder_process() {
+    use std::io::{Read, Write};
+    let Some(paths) = std::env::var_os("AJOB_TEST_HOLD") else {
+        return;
+    };
+    let _held: Vec<_> = std::env::split_paths(&paths)
+        .map(|path| {
+            let file = fs::File::create(path).unwrap();
+            file.lock().unwrap();
+            file
+        })
+        .collect();
+    let mut out = std::io::stdout();
+    out.write_all(b"locked\n").unwrap();
+    out.flush().unwrap();
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+}
+
+impl Fixture {
+    fn hold(&self, locks: &[&str]) -> Holder {
+        use std::io::Read;
+        let paths = std::env::join_paths(
+            locks
+                .iter()
+                .map(|l| self.root().join(format!(".maru/jobs-state/{l}.lock"))),
+        )
+        .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", HOLDER_TEST, "--nocapture", "--test-threads=1"])
+            .env("AJOB_TEST_HOLD", paths)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut byte = [0u8];
+        let stdout = child.stdout.as_mut().unwrap();
+        while !String::from_utf8_lossy(&seen).contains("locked\n") {
+            assert_eq!(stdout.read(&mut byte).unwrap(), 1, "holder exited early");
+            seen.push(byte[0]);
+        }
+        Holder(child)
+    }
+
+    fn lock_files(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.root().join(".maru/jobs-state"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every durable file a confirmed change or rollback could touch.
+    fn durable(&self) -> Vec<(String, Option<String>)> {
+        let mut names = vec![
+            MARU.to_owned(),
+            JOBS.to_owned(),
+            SCHEDULER.to_owned(),
+            ".ajob/state.json".to_owned(),
+            ".ajob/recovery.json".to_owned(),
+            RECEIPTS.to_owned(),
+        ];
+        for entry in walk(self.root(), &self.root().join(".maru/jobs-state")) {
+            if !entry.ends_with(".lock") {
+                names.push(entry);
+            }
+        }
+        names
+            .into_iter()
+            .map(|n| {
+                let text = fs::read_to_string(self.root().join(&n)).ok();
+                (n, text)
+            })
+            .collect()
+    }
+}
+
+fn walk(root: &Path, dir: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(root, &path));
+        } else {
+            let rel = path.strip_prefix(root).unwrap();
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// Add a second enabled legacy job with its Maru registrations.
+fn two_jobs() -> Fixture {
+    let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    let mut other = manifest["jobs"][0].clone();
+    other["id"] = json!("other");
+    manifest["jobs"].as_array_mut().unwrap().push(other.clone());
+    f.put(MARU, manifest);
+    let mut scheduler = f.json(SCHEDULER);
+    let units = scheduler["units"].as_array_mut().unwrap();
+    let extra: Vec<_> = units
+        .iter()
+        .map(|u| {
+            let mut u = u.clone();
+            u["id"] = json!("other");
+            u["label"] = json!(u["label"].as_str().unwrap().replace("sample", "other"));
+            u["observed"] = other.clone();
+            u
+        })
+        .collect();
+    units.extend(extra);
+    f.put(SCHEDULER, scheduler);
+    f
+}
