@@ -1023,8 +1023,27 @@ fn legacy_history_accepts_finished_skips_and_holds_ambiguous_rows() {
         ]);
         assert_eq!(f.call(IMPORT)["selected"], json!([]));
     }
+    let mut interruption = rows[1].clone();
+    interruption["processOutcome"] = json!("interrupted");
+    interruption["runId"] = json!("lost");
+    let mut unresolved = rows.clone();
+    unresolved.push(interruption.clone());
+    f.put(file, json!(unresolved));
+    assert_eq!(f.call(IMPORT)["selected"], json!([]));
+
+    rows.insert(0, interruption);
+    rows[0]["finishedAt"] = Value::Null;
     f.put(file, json!(rows));
-    f.apply(IMPORT);
+    assert_eq!(f.call(IMPORT)["selected"], json!([]));
+    rows[0]["finishedAt"] = json!(3999999998u64);
+    rows[1]["ledgerRecorded"] = json!(false);
+    f.put(file, json!(rows));
+    assert_eq!(f.call(IMPORT)["selected"], json!([]));
+
+    rows[1]["ledgerRecorded"] = json!(true);
+    f.put(file, json!(rows));
+    assert_eq!(f.apply(IMPORT)["selected"], json!(["sample"]));
+    assert!(f.call(&["status"])["confirmed"]["sample"].is_string());
     assert_eq!(f.call(&["tick"]), json!([]));
     assert!(!f.root().join("counter").exists());
 }

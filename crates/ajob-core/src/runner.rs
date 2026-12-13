@@ -226,23 +226,33 @@ impl Workspace {
 pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) -> Result<Receipt> {
     let lock = Workspace::lock(root)?;
     let root = lock.root().to_path_buf();
-    let (job, mut r) = lock.admit(renderer, id, source)?;
+    let (job, r) = lock.admit(renderer, id, source)?;
     drop(lock);
     if r.process_outcome != Outcome::Admitted {
         return Ok(r);
     }
 
+    run_admitted(&root, &job, r, |receipt| {
+        Workspace::lock(&root)?.publish(id, receipt)
+    })
+}
+
+fn run_admitted(
+    root: &Path,
+    job: &Job,
+    mut r: Receipt,
+    mut publish: impl FnMut(&mut Receipt) -> Result<()>,
+) -> Result<Receipt> {
     // Other jobs and status queries must remain available during execution.
-    let result = match crate::child::spawn(&root, &job) {
+    let mut running = Ok(());
+    let result = match crate::child::spawn(root, job) {
         Err(err) => Err(err),
         Ok(mut child) => {
             r.child = Identity::read(child.id());
             r.started_at = Some(now());
             r.process_outcome = Outcome::Running;
-            let published = Workspace::lock(&root).and_then(|lock| lock.publish(id, &mut r));
-            let exit = child.wait();
-            published?;
-            exit
+            running = publish(&mut r).context("cannot publish running receipt");
+            child.wait()
         }
     };
     match result {
@@ -253,7 +263,13 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
         Err(_) => r.process_outcome = Outcome::Failed,
     }
     r.finished_at = Some(now());
-    Workspace::lock(&root)?.publish(id, &mut r)?;
+    // A transient running-write failure must not discard a known exit.
+    let terminal = publish(&mut r).context("cannot publish terminal receipt");
+    if let Err(error) = running {
+        terminal.with_context(|| format!("{error:#}"))?;
+        return Err(error);
+    }
+    terminal?;
     Ok(r)
 }
 
@@ -511,6 +527,47 @@ mod tests {
         assert!(!r.settled());
         r.child.as_mut().unwrap().start = "1:0".into();
         assert!(r.settled());
+    }
+
+    #[test]
+    fn running_write_failure_still_attempts_terminal_publication() {
+        let mut jobs: Jobs =
+            serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
+        let job = &mut jobs.jobs[0];
+        job.program.command = "/usr/bin/true".into();
+        job.program.args.clear();
+        for fail_terminal in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let admitted = Receipt::new(job, Source::Manual).unwrap();
+            let ledger = Ledger(BTreeMap::from([(job.id.clone(), vec![admitted.clone()])]));
+            Workspace::lock(root)
+                .unwrap()
+                .save(LEDGER, &ledger)
+                .unwrap();
+            let result = run_admitted(root, job, admitted, |row| {
+                if row.process_outcome == Outcome::Running {
+                    anyhow::bail!("running fault");
+                }
+                if fail_terminal {
+                    anyhow::bail!("terminal fault");
+                }
+                Workspace::lock(root)?.publish(&job.id, row)
+            });
+            let message = format!("{:#}", result.err().unwrap());
+            assert!(message.contains("running fault"));
+            assert_eq!(message.contains("terminal fault"), fail_terminal);
+            if !fail_terminal {
+                let lock = Workspace::lock(root).unwrap();
+                let stored = lock.ledger().unwrap();
+                let row = &stored.rows(&job.id)[0];
+                assert!(row.ok() && row.ledger_recorded && row.finished_at.is_some());
+                assert_eq!(
+                    lock.states().unwrap()[&job.id].last_success_at,
+                    row.finished_at
+                );
+            }
+        }
     }
 
     #[test]

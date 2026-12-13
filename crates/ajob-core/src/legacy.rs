@@ -105,14 +105,17 @@ impl Evidence {
         if let Some(text) = &self.receipts {
             let rows: Vec<Receipt> =
                 serde_json::from_str(text).map_err(|_| "unreadable legacy receipts")?;
-            // Maru records terminal skips without a success-ledger write.
+            // Maru retains finished interruptions after a successful retry.
+            // Only a later ledger-backed exit settles them, never a skip.
+            let last_success = rows
+                .iter()
+                .rposition(|r| r.executed() && r.ok() && r.ledger_recorded);
             if rows.len() > HISTORY_LIMIT
-                || rows.iter().any(|r| {
+                || rows.iter().enumerate().any(|(i, r)| {
                     r.finished_at.is_none()
-                        || matches!(
-                            r.process_outcome,
-                            Outcome::Admitted | Outcome::Running | Outcome::Interrupted
-                        )
+                        || matches!(r.process_outcome, Outcome::Admitted | Outcome::Running)
+                        || (r.process_outcome == Outcome::Interrupted
+                            && last_success.is_none_or(|at| at <= i))
                         || (r.executed() && !r.ledger_recorded)
                 })
             {
