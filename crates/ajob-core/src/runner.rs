@@ -403,8 +403,9 @@ impl Receipt {
         );
         (may_have_spawned && self.child.is_none()).then_some(concat!(
             "Missing child identity. Wait for the launcher to finish. ",
-            "If the hold persists, review the job logs and process list ",
-            "with the workspace owner before retrying. Do not clear the receipt."
+            "If the launcher exited without recording the child, ajob cannot clear this hold. ",
+            "Keep the receipt and review the job logs, process list and external effects ",
+            "with the workspace owner."
         ))
     }
 
