@@ -56,9 +56,47 @@ struct Change {
     // None until a rollback of this change starts.
     #[serde(default)]
     carried: Option<BTreeMap<String, Carried>>,
-    // When the change was prepared. Receipts admitted since then ran under it.
+    // Success evidence per migrated job since this import. None marks a
+    // journal written before this record existed.
     #[serde(default)]
-    prepared_at: Option<u64>,
+    evidence: Option<BTreeMap<String, ImportEvidence>>,
+}
+
+const EVIDENCE_VERSION: u32 = 1;
+
+/// A success pair exactly as record() writes it to the job state.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Pair {
+    fire: Option<u64>,
+    at: Option<u64>,
+}
+
+impl Pair {
+    fn of(state: &RunState) -> Self {
+        Self {
+            fire: state.last_success_fire_at,
+            at: state.last_success_at,
+        }
+    }
+
+    fn coherent(self) -> Option<Carried> {
+        let (fire, at) = self.fire.zip(self.at)?;
+        (at >= fire).then_some(Carried { fire, at })
+    }
+}
+
+/// Success evidence for one job of one import, bound to its installed
+/// revision. Only a successful run changes it. `last` mirrors the pair the
+/// latest success wrote to the job state, `best` keeps the strongest coherent
+/// pair of a run with the installed revision. Both None: no success yet.
+#[derive(Serialize, Deserialize, Clone)]
+struct ImportEvidence {
+    version: u32,
+    revision: String,
+    #[serde(default)]
+    best: Option<Carried>,
+    #[serde(default)]
+    last: Option<Pair>,
 }
 
 impl Workspace {
@@ -347,10 +385,48 @@ impl Workspace {
         Ok(())
     }
 
-    // The success ajob recorded for each migrated job, manual runs included,
-    // since both runners record the covered fire at admission. Once a
-    // rollback has started, the journaled result is final, so recovery after
-    // an interrupted write restores the same bytes.
+    /// Advance the owning import's evidence for a successful run. Called by
+    /// record() under the workspace lock before the job state is written.
+    pub(crate) fn record_evidence(&self, id: &str, receipt: &crate::Receipt) -> Result<()> {
+        if receipt.exit_code != Some(0) {
+            return Ok(());
+        }
+        let mut history = self.history()?;
+        let Some(evidence) = history
+            .iter_mut()
+            .rev()
+            .find(|c| {
+                c.migration
+                    .as_ref()
+                    .is_some_and(|m| m.ids().any(|i| i == id))
+            })
+            .and_then(|c| c.evidence.as_mut())
+            .and_then(|e| e.get_mut(id))
+        else {
+            return Ok(());
+        };
+        let pair = Pair {
+            fire: receipt.scheduled_fire_at,
+            at: receipt.finished_at,
+        };
+        let mut changed = evidence.last != Some(pair);
+        evidence.last = Some(pair);
+        if receipt.job_revision == evidence.revision
+            && let Some(new) = pair.coherent()
+            && evidence.best.is_none_or(|best| best < new)
+        {
+            evidence.best = Some(new);
+            changed = true;
+        }
+        if changed {
+            self.save(RECOVERY, &history)?;
+        }
+        Ok(())
+    }
+
+    // Decide which success each migrated job carries into the restored legacy
+    // state. Once a rollback has started, the journaled decision is final, so
+    // recovery after an interrupted write restores the same bytes.
     fn carry(&self, change: &Change) -> Result<BTreeMap<String, Carried>> {
         let Some(migration) = &change.migration else {
             return Ok(BTreeMap::new());
@@ -370,95 +446,112 @@ impl Workspace {
         let states = self.states()?;
         let seeded: States = serde_json::from_str(&change.initial_state)?;
         let ledger = self.ledger()?;
+        let snapshot = self.snapshot()?;
         let mut carried = BTreeMap::new();
         for id in migration.ids() {
-            let lost = |what: &str| {
+            let refuse = |what: &str| {
                 anyhow::anyhow!(
-                    "Rollback blocked for {id}. ajob's recorded job state {what}, so it may have been lost or reset and cannot prove which fire the job last completed. Nothing changed. Restore .ajob/state.json from the latest copy, or review it against the job's receipts, before retrying."
+                    "Rollback blocked for {id}. {what} Nothing changed. Compare .ajob/state.json with .ajob/receipts.json and the rollback journal .ajob/recovery.json, or restore .ajob/state.json from a copy saved after the job's last run, then preview rollback again."
                 )
             };
-            // Import always writes an entry for each migrated job.
-            let Some(local) = states.get(id) else {
-                return Err(lost("has no entry for this job"));
+            let local = states.get(id).ok_or_else(|| {
+                refuse("ajob's job state has no entry for this job, so it may have been lost.")
+            })?;
+            let seed = seeded.get(id);
+            let seed_pair = seed.map(Pair::of).unwrap_or_default();
+            let best = match change.evidence.as_ref().map(|e| e.get(id)) {
+                // A journal from before success evidence: accept only when no
+                // run has been recorded since import.
+                None => {
+                    let since = seed.and_then(|s| s.last_run_at);
+                    let ran = ledger.rows(id).iter().any(|r| {
+                        r.ledger_recorded
+                            && (r.executed()
+                                || r.process_outcome == crate::runner::Outcome::Deferred)
+                            && r.finished_at.is_some_and(|at| since.is_none_or(|s| at > s))
+                    });
+                    if ran || Pair::of(local) != seed_pair {
+                        return Err(refuse(
+                            "This rollback journal predates success evidence and the job has run since import, so ajob cannot prove no success was lost.",
+                        ));
+                    }
+                    None
+                }
+                Some(None) => {
+                    return Err(refuse(
+                        "The rollback journal has no success evidence for this job.",
+                    ));
+                }
+                Some(Some(evidence)) => {
+                    if evidence.version != EVIDENCE_VERSION {
+                        return Err(refuse(
+                            "The rollback journal uses an unsupported success evidence version.",
+                        ));
+                    }
+                    if Pair::of(local) != evidence.last.unwrap_or(seed_pair) {
+                        return Err(refuse(
+                            "ajob's job state does not match the success evidence recorded since import, so a success may have been lost or the state replaced.",
+                        ));
+                    }
+                    let receipt = ledger
+                        .rows(id)
+                        .iter()
+                        .filter(|r| {
+                            r.ok() && r.ledger_recorded && r.job_revision == evidence.revision
+                        })
+                        .filter_map(|r| {
+                            Pair {
+                                fire: r.scheduled_fire_at,
+                                at: r.finished_at,
+                            }
+                            .coherent()
+                        })
+                        .max();
+                    if let Some(receipt) = receipt
+                        && evidence.best.is_none_or(|best| best < receipt)
+                        && migration.would_carry(id, receipt)?
+                    {
+                        return Err(refuse(
+                            "A recorded receipt shows a stronger success than the evidence recorded since import.",
+                        ));
+                    }
+                    evidence.best
+                }
             };
-            let pair = |s: &crate::runner::RunState| (s.last_success_fire_at, s.last_success_at);
-            // Every receipt that reached record() since import moved last_run_at.
-            let last_recorded = ledger
-                .rows(id)
-                .iter()
-                .filter(|r| {
-                    r.ledger_recorded
-                        && (r.executed() || r.process_outcome == crate::runner::Outcome::Deferred)
-                        // A journal from before prepared_at compares every recorded run.
-                        && change.prepared_at.is_none_or(|at| r.admitted_at >= at)
-                })
-                .filter_map(|r| r.finished_at)
-                .max();
-            match last_recorded {
-                Some(finished) if local.last_run_at.is_none_or(|run| run < finished) => {
-                    return Err(lost("is older than its newest recorded run"));
-                }
-                // With no run since import nothing may change the seeded pair.
-                // After a run, record() may legitimately write a lower pair.
-                None if seeded.get(id).is_some_and(|seed| pair(local) != pair(seed)) => {
-                    return Err(lost("differs from the state written at import"));
-                }
-                _ => {}
+            if let Some(best) = best {
+                carried.insert(id.clone(), best);
             }
-            // The newest settled success still in the ledger must agree with
-            // the local state, which a lost or reset state file would not.
-            let receipt = ledger
-                .rows(id)
-                .iter()
-                .filter(|r| r.ok() && r.ledger_recorded)
-                .filter_map(|r| {
-                    let (fire, at) = r.scheduled_fire_at.zip(r.finished_at)?;
-                    (at >= fire).then_some(Carried { fire, at })
-                })
-                .max();
-            // Once runs since import have been evicted, a success that a lost
-            // state file dropped leaves no trace. A pair still equal to the
-            // seed (or empty) is then ambiguous, so refuse rather than guess.
-            let rows = ledger.rows(id);
-            let evicted = rows.len() >= crate::runner::HISTORY_LIMIT
-                && rows
-                    .first()
-                    .is_some_and(|r| r.admitted_at >= change.prepared_at.unwrap_or(0));
-            if evicted
-                && (pair(local) == (None, None)
-                    || seeded.get(id).is_some_and(|seed| pair(local) == pair(seed)))
+            // Success seeded at import from Maru's receipts is not a new
+            // success. Restoring the original must not drop the coverage of
+            // the most recent due fire while it still matters.
+            if let Some(seed) = seed_pair.coherent()
+                && best.is_none_or(|best| best < seed)
+                && migration.would_carry(id, seed)?
             {
-                bail!(
-                    "Rollback blocked for {id}. Its receipt history since import is full, so ajob cannot prove no success was lost from its recorded job state. Nothing changed. Run {id} once successfully, then retry rollback."
-                );
-            }
-            let local = pair(local);
-            let coherent = match local {
-                (Some(fire), Some(at)) if at >= fire => Some(Carried { fire, at }),
-                _ => None,
-            };
-            if let Some(receipt) = receipt
-                && coherent.is_none_or(|c| c < receipt)
-                && migration.would_carry(id, receipt)?
-            {
-                bail!(
-                    "Rollback blocked for {id}. A receipt shows a success covering fire {} that ajob's recorded job state does not match, so the state may have been lost or reset. Nothing changed. Review .ajob/state.json and the job's receipts before retrying.",
-                    receipt.fire
-                );
-            }
-            let pair = local;
-            if pair == (None, None) || pair == migration.original_pair(id)? {
-                continue;
-            }
-            match pair {
-                (Some(fire), Some(at)) if at >= fire => {
-                    carried.insert(id.clone(), Carried { fire, at });
+                let job = snapshot.jobs.get(id).ok_or_else(|| {
+                    refuse("Its installed declaration is missing, so its schedule cannot be established.")
+                })?;
+                let due = job.schedule.fire(now()).ok_or_else(|| {
+                    refuse("Its most recent due fire cannot be established from the schedule.")
+                })?;
+                let mut restored = migration.original_state(id)?;
+                if let Some(best) = best
+                    && migration.would_carry(id, best)?
+                {
+                    restored.last_success_fire_at = Some(best.fire);
+                    restored.last_success_at = Some(best.at);
                 }
-                (fire, at) => bail!(
-                    "Rollback blocked for {id}. ajob recorded an incomplete or inconsistent success (covered fire {}, completed at {}), so it cannot prove which fire it covers. Nothing changed. Review .ajob/state.json and the job's receipts before retrying.",
-                    fire.map_or("missing".into(), |v| v.to_string()),
-                    at.map_or("missing".into(), |v| v.to_string()),
-                ),
+                let seeded_covers = RunState {
+                    last_success_fire_at: Some(seed.fire),
+                    last_success_at: Some(seed.at),
+                    ..RunState::default()
+                }
+                .covers(due);
+                if seeded_covers && !restored.covers(due) {
+                    return Err(refuse(&format!(
+                        "Maru's receipts showed a success covering fire {due} that the original Maru state does not record. Restoring it now could let Maru repeat that fire. Retry after the next scheduled fire is due."
+                    )));
+                }
             }
         }
         Ok(carried)
@@ -528,6 +621,31 @@ impl Snapshot {
                 });
             }
         }
+        let evidence = match &migration {
+            Some(_) => {
+                let mut map = BTreeMap::new();
+                for id in &plan.selected {
+                    let mut job = self
+                        .legacy
+                        .get(id)
+                        .context("missing legacy declaration")?
+                        .clone();
+                    // The installed declaration, as projected into jobs.toml.
+                    job.enabled = true;
+                    map.insert(
+                        id.clone(),
+                        ImportEvidence {
+                            version: EVIDENCE_VERSION,
+                            revision: digest(&job)?,
+                            best: None,
+                            last: None,
+                        },
+                    );
+                }
+                Some(map)
+            }
+            None => None,
+        };
         self.scheduler
             .units
             .retain(|u| !plan.retire.contains(&u.label));
@@ -548,7 +666,7 @@ impl Snapshot {
             prior_state,
             initial_state: serde_json::to_string_pretty(&states)?,
             carried: None,
-            prepared_at: Some(now()),
+            evidence,
             selected: plan.selected.clone(),
             applied: false,
             fingerprint: plan.fingerprint.clone(),

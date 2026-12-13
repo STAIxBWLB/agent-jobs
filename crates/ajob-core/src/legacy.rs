@@ -458,8 +458,14 @@ impl Migration {
 
     /// The raw success pair in the original legacy state for `id`.
     pub fn original_pair(&self, id: &str) -> anyhow::Result<(Option<u64>, Option<u64>)> {
+        let prior = self.original_state(id)?;
+        Ok((prior.last_success_fire_at, prior.last_success_at))
+    }
+
+    /// The original legacy run state for `id`, as the legacy runner reads it.
+    pub fn original_state(&self, id: &str) -> anyhow::Result<RunState> {
         let Some(update) = self.states.get(id) else {
-            return Ok((None, None));
+            return Ok(RunState::default());
         };
         let unreadable = || {
             anyhow::anyhow!(
@@ -470,8 +476,7 @@ impl Migration {
             serde_json::from_str(update.before.as_deref().unwrap_or("{}"))
                 .map_err(|_| unreadable())?;
         ensure!(value.is_object(), unreadable());
-        let prior: RunState = serde_json::from_value(value).map_err(|_| unreadable())?;
-        Ok((prior.last_success_fire_at, prior.last_success_at))
+        serde_json::from_value(value).map_err(|_| unreadable())
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &String> {

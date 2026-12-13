@@ -263,3 +263,104 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
     }
     assert!(index > 3, "every rollback write was interrupted once");
 }
+
+#[test]
+fn only_successes_of_the_installed_revision_advance_the_owning_import() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".maru/jobs-state")).unwrap();
+    fs::create_dir(root.join(".ajob")).unwrap();
+    let legacy: Jobs =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json")).unwrap();
+    let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let mut scheduler = Scheduler::default();
+    for prefix in ["", "guard."] {
+        scheduler.units.push(Unit {
+            id: "sample".into(),
+            owner: Owner::Maru,
+            active: true,
+            disabled: false,
+            label: format!("com.maru.job.{prefix}sample.{}", &hash[..8]),
+            guard: !prefix.is_empty(),
+            contents: "legacy".into(),
+            observed: Some(legacy.jobs[0].clone()),
+            declaration_hash: None,
+            timer: None,
+        });
+    }
+    fs::write(root.join(MARU), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::write(
+        root.join(SCHEDULER),
+        serde_json::to_vec(&scheduler).unwrap(),
+    )
+    .unwrap();
+    let workspace = Workspace::lock(&root).unwrap();
+    let preview = workspace
+        .change(&Simulated, Action::Import, &[], None, false)
+        .unwrap();
+    workspace
+        .change(
+            &Simulated,
+            Action::Import,
+            &[],
+            Some(&preview.fingerprint),
+            false,
+        )
+        .unwrap();
+    // Stack a later change without a migration above the import.
+    let mut history = workspace.history().unwrap();
+    let top = serde_json::to_value(&history[0]).unwrap();
+    let mut top: Change = serde_json::from_value(top).unwrap();
+    top.migration = None;
+    top.evidence = None;
+    history.push(top);
+    workspace.save(RECOVERY, &history).unwrap();
+    let revision = history[0].evidence.as_ref().unwrap()["sample"]
+        .revision
+        .clone();
+    let receipt = |code: i32, fire: u64, at: u64, revision: &str| -> crate::Receipt {
+        serde_json::from_value(serde_json::json!({
+            "requestId":"r","runId":format!("{fire}-{at}"),"source":"manual","jobRevision":revision,
+            "scheduledFireAt":fire,"admittedAt":fire,"startedAt":fire,"finishedAt":at,
+            "processOutcome":"exited","exitCode":code,"verificationOutcome":"notRequested",
+            "ledgerRecorded":false,"coalescedInto":null,"owner":null,"child":null
+        }))
+        .unwrap()
+    };
+    let evidence = || workspace.history().unwrap()[0].evidence.clone().unwrap()["sample"].clone();
+    // A failure never touches the record.
+    workspace
+        .record_evidence("sample", &receipt(1, 100, 110, &revision))
+        .unwrap();
+    assert!(evidence().last.is_none() && evidence().best.is_none());
+    // Another revision mirrors the state pair but proves nothing.
+    workspace
+        .record_evidence("sample", &receipt(0, 100, 110, "other"))
+        .unwrap();
+    assert_eq!(
+        evidence().last,
+        Some(Pair {
+            fire: Some(100),
+            at: Some(110)
+        })
+    );
+    assert!(evidence().best.is_none());
+    // The installed revision advances the owning import below the stack.
+    workspace
+        .record_evidence("sample", &receipt(0, 200, 210, &revision))
+        .unwrap();
+    assert_eq!(evidence().best, Some(Carried { fire: 200, at: 210 }));
+    assert!(workspace.history().unwrap()[1].evidence.is_none());
+    // A weaker later success cannot lower the strongest pair.
+    workspace
+        .record_evidence("sample", &receipt(0, 150, 160, &revision))
+        .unwrap();
+    assert_eq!(evidence().best, Some(Carried { fire: 200, at: 210 }));
+    assert_eq!(
+        evidence().last,
+        Some(Pair {
+            fire: Some(150),
+            at: Some(160)
+        })
+    );
+}

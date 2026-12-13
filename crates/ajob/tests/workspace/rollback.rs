@@ -515,32 +515,6 @@ fn manual_only_success_and_a_manual_retry_cover_the_fire() {
 }
 
 #[test]
-fn incoherent_or_incomplete_local_success_blocks_rollback_without_writes() {
-    for pair in [
-        json!({"lastSuccessFireAt":500}),
-        json!({"lastSuccessAt":500}),
-        json!({"lastSuccessAt":400,"lastSuccessFireAt":500}),
-    ] {
-        let f = quick();
-        f.apply(IMPORT);
-        // A recorded run since import, so the pair itself is judged.
-        manual(&f, 1, false);
-        let mut states = f.json(".ajob/state.json");
-        let row = states["sample"].as_object_mut().unwrap();
-        row.remove("lastSuccessAt");
-        row.remove("lastSuccessFireAt");
-        row.extend(pair.as_object().unwrap().clone());
-        f.put(".ajob/state.json", states);
-        let before = f.durable();
-        let out = f.command(&["rollback"]).output().unwrap();
-        assert!(!out.status.success(), "{pair}");
-        let message = String::from_utf8_lossy(&out.stderr);
-        assert!(message.contains("incomplete or inconsistent"), "{message}");
-        assert_eq!(f.durable(), before);
-    }
-}
-
-#[test]
 fn lost_reset_or_contradicted_local_state_blocks_rollback_without_writes() {
     for damage in ["remove job", "empty pair", "older pair"] {
         let f = quick();
@@ -594,43 +568,6 @@ fn unreadable_original_state_in_the_journal_blocks_rollback_without_writes() {
 }
 
 #[test]
-fn lost_state_after_eviction_blocks_rollback_at_preview_and_confirmation() {
-    for damage in ["delete file", "remove entry", "reset entry", "older copy"] {
-        let f = quick();
-        f.apply(IMPORT);
-        let imported = f.read(".ajob/state.json");
-        scheduled_success(&f);
-        manual(&f, 100, false);
-        assert!(sources(&f).iter().all(|s| s == "manual"), "success evicted");
-        let fingerprint = f.call(&["rollback"])["fingerprint"].clone();
-        let mut states = f.json(".ajob/state.json");
-        match damage {
-            "delete file" => fs::remove_file(f.root().join(".ajob/state.json")).unwrap(),
-            "remove entry" => {
-                states.as_object_mut().unwrap().remove("sample");
-                f.put(".ajob/state.json", states);
-            }
-            "reset entry" => {
-                states["sample"] = json!({});
-                f.put(".ajob/state.json", states);
-            }
-            _ => f.write(".ajob/state.json", &imported),
-        }
-        let before = f.durable();
-        for args in [
-            &["rollback"][..],
-            &["rollback", "--confirm", fingerprint.as_str().unwrap()],
-        ] {
-            let out = f.command(args).output().unwrap();
-            assert!(!out.status.success(), "{damage}");
-            let message = String::from_utf8_lossy(&out.stderr);
-            assert!(message.contains("lost or reset"), "{damage}: {message}");
-            assert_eq!(f.durable(), before, "{damage}");
-        }
-    }
-}
-
-#[test]
 fn failed_import_activation_restores_the_original_despite_newer_receipts() {
     let f = quick();
     f.apply(IMPORT);
@@ -667,89 +604,294 @@ fn failed_import_activation_restores_the_original_despite_newer_receipts() {
     assert!(f.json(".ajob/recovery.json").as_array().unwrap().is_empty());
 }
 
+/// Preview and a fresh confirmation attempt both refuse with `expected`, and
+/// no durable byte changes.
+fn refuses(f: &Fixture, fingerprint: &str, expected: &str) {
+    let before = f.durable();
+    for args in [&["rollback"][..], &["rollback", "--confirm", fingerprint]] {
+        let out = f.command(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains(expected), "{args:?}: {message}");
+        assert!(!message.contains("run the job"), "{message}");
+        assert_eq!(f.durable(), before, "{args:?}");
+    }
+}
+
+fn quick_with(initial: Option<Value>) -> Fixture {
+    let f = quick();
+    match initial {
+        Some(state) => f.put(STATE, state),
+        None => fs::remove_file(f.root().join(STATE)).unwrap(),
+    }
+    f
+}
+
 #[test]
-fn a_success_proven_by_a_maru_receipt_is_carried_on_immediate_rollback() {
+fn incoherent_local_pair_blocks_rollback_without_writes() {
+    for pair in [
+        json!({"lastSuccessFireAt":500}),
+        json!({"lastSuccessAt":500}),
+        json!({"lastSuccessAt":400,"lastSuccessFireAt":500}),
+    ] {
+        let f = quick();
+        f.apply(IMPORT);
+        manual(&f, 1, false);
+        let fingerprint = f.call(&["rollback"])["fingerprint"].clone();
+        let mut states = f.json(".ajob/state.json");
+        let row = states["sample"].as_object_mut().unwrap();
+        row.remove("lastSuccessAt");
+        row.remove("lastSuccessFireAt");
+        row.extend(pair.as_object().unwrap().clone());
+        f.put(".ajob/state.json", states);
+        refuses(&f, fingerprint.as_str().unwrap(), "does not match");
+    }
+}
+
+#[test]
+fn erased_success_after_eviction_and_a_new_failure_blocks_rollback() {
+    // AC4: success, 100 manual failures, state lost, one more failure.
+    let initials = [
+        None,
+        Some(json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10})),
+    ];
+    for initial in initials {
+        for damage in ["delete", "stale copy"] {
+            let f = quick_with(initial.clone());
+            f.apply(IMPORT);
+            let imported = f.read(".ajob/state.json");
+            scheduled_success(&f);
+            manual(&f, 100, false);
+            assert!(sources(&f).iter().all(|s| s == "manual"), "success evicted");
+            let fingerprint = f.call(&["rollback"])["fingerprint"].clone();
+            match damage {
+                "delete" => fs::remove_file(f.root().join(".ajob/state.json")).unwrap(),
+                _ => f.write(".ajob/state.json", &imported),
+            }
+            manual(&f, 1, false);
+            refuses(&f, fingerprint.as_str().unwrap(), "does not match");
+        }
+    }
+}
+
+#[test]
+fn genuine_failures_without_success_restore_original_bytes() {
+    // AC4 control: 100 and 101 failures with intact evidence.
+    for runs in [100, 101] {
+        let f = quick();
+        let original = f.read(STATE);
+        f.apply(IMPORT);
+        manual(&f, runs, false);
+        let preview = f.call(&["rollback"]);
+        assert!(preview["carried_success"].is_null());
+        f.call(&[
+            "rollback",
+            "--confirm",
+            preview["fingerprint"].as_str().unwrap(),
+        ]);
+        assert_eq!(f.read(STATE), original, "{runs}");
+    }
+}
+
+#[test]
+fn missing_or_empty_evidence_blocks_rollback() {
+    for case in ["no entry", "missing job", "reset entry"] {
+        let f = quick();
+        f.apply(IMPORT);
+        scheduled_success(&f);
+        let fingerprint = f.call(&["rollback"])["fingerprint"].clone();
+        let expected = match case {
+            "no entry" => {
+                let mut journal = f.json(".ajob/recovery.json");
+                journal[0]["evidence"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sample");
+                f.put(".ajob/recovery.json", journal);
+                "no success evidence"
+            }
+            "missing job" => {
+                let mut states = f.json(".ajob/state.json");
+                states.as_object_mut().unwrap().remove("sample");
+                f.put(".ajob/state.json", states);
+                "no entry"
+            }
+            _ => {
+                let mut states = f.json(".ajob/state.json");
+                states["sample"] = json!({});
+                f.put(".ajob/state.json", states);
+                "does not match"
+            }
+        };
+        refuses(&f, fingerprint.as_str().unwrap(), expected);
+    }
+}
+
+fn maru_receipt(fire: u64, at: u64) -> Value {
+    json!([{"requestId":"req","runId":"maru","source":"calendar","jobRevision":"old",
+        "scheduledFireAt":fire,"admittedAt":fire,"finishedAt":at,
+        "verificationOutcome":"opaque","processOutcome":"exited","exitCode":0,"ledgerRecorded":true}])
+}
+
+#[test]
+fn a_pre_import_receipt_alone_never_becomes_a_new_success() {
+    // While it covers the most recent due fire, restoring would drop that
+    // coverage, so rollback refuses.
     let f = Fixture::new();
     f.put(
         ".maru/jobs-state/sample.receipts.json",
-        json!([{"requestId":"req","runId":"maru","source":"calendar","jobRevision":"old",
-            "scheduledFireAt":3999999999u64,"admittedAt":3999999999u64,"finishedAt":4000000000u64,
-            "verificationOutcome":"opaque","processOutcome":"exited","exitCode":0,"ledgerRecorded":true}]),
+        maru_receipt(3999999999, 4000000000),
     );
-    assert!(!f.root().join(STATE).exists());
+    f.apply(IMPORT);
+    let fingerprint = f.call(&["tick"]);
+    assert_eq!(fingerprint, json!([]));
+    let preview_err = f.command(&["rollback"]).output().unwrap();
+    assert!(!preview_err.status.success());
+    refuses(&f, "stale", "does not record");
+
+    // Once the receipt no longer covers the most recent due fire, the
+    // original bytes, including absence, are restored unchanged.
+    let f = Fixture::new();
+    f.put(
+        ".maru/jobs-state/sample.receipts.json",
+        maru_receipt(1000, 1005),
+    );
     f.apply(IMPORT);
     let preview = f.call(&["rollback"]);
-    assert_eq!(preview["carried_success"]["sample"], 3999999999u64);
+    assert!(preview["carried_success"].is_null());
     f.call(&[
         "rollback",
         "--confirm",
         preview["fingerprint"].as_str().unwrap(),
     ]);
-    assert_eq!(
-        f.json(STATE),
-        json!({"lastSuccessAt":4000000000u64,"lastSuccessFireAt":3999999999u64})
-    );
+    assert!(!f.root().join(STATE).exists());
 }
 
 #[test]
-fn journal_without_prepared_at_compares_every_recorded_run() {
-    for reset in [false, true] {
-        let f = quick();
-        f.apply(IMPORT);
-        let fire = scheduled_success(&f);
+fn old_journals_accept_only_unambiguous_evidence() {
+    let strip = |f: &Fixture| {
         let mut journal = f.json(".ajob/recovery.json");
-        journal[0].as_object_mut().unwrap().remove("prepared_at");
+        journal[0].as_object_mut().unwrap().remove("evidence");
         f.put(".ajob/recovery.json", journal);
-        if !reset {
-            rollback_covers(&f, fire);
-            continue;
-        }
-        let mut states = f.json(".ajob/state.json");
-        states["sample"] = json!({});
-        f.put(".ajob/state.json", states);
-        let before = f.durable();
-        let out = f.command(&["rollback"]).output().unwrap();
-        assert!(!out.status.success());
-        let message = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            message.contains("older than its newest recorded run"),
-            "{message}"
-        );
-        assert_eq!(f.durable(), before);
-    }
+    };
+    // No run since import: the original bytes come back.
+    let f = quick();
+    let original = f.read(STATE);
+    f.apply(IMPORT);
+    strip(&f);
+    f.apply(&["rollback"]);
+    assert_eq!(f.read(STATE), original);
+
+    // Any recorded run since import, even with a state equal to the seed.
+    let f = quick();
+    f.apply(IMPORT);
+    let imported = f.read(".ajob/state.json");
+    scheduled_success(&f);
+    strip(&f);
+    let fingerprint = f.call(&["tick"]);
+    assert_eq!(fingerprint, json!([]));
+    f.write(".ajob/state.json", &imported);
+    refuses(&f, "stale", "predates success evidence");
+
+    // An interrupted import that never applied restores the original.
+    let f = quick();
+    let original = f.read(STATE);
+    f.apply(IMPORT);
+    let mut journal = f.json(".ajob/recovery.json");
+    journal[0].as_object_mut().unwrap().remove("evidence");
+    journal[0]["applied"] = json!(false);
+    f.put(".ajob/recovery.json", journal);
+    f.apply(&["rollback"]);
+    assert_eq!(f.read(STATE), original);
 }
 
 #[test]
-fn lost_state_masked_by_later_failures_blocks_rollback() {
-    for damage in ["reset entry", "older copy"] {
+fn reimport_starts_fresh_evidence() {
+    let f = quick();
+    f.apply(IMPORT);
+    let fire = scheduled_success(&f);
+    rollback_covers(&f, fire);
+    let carried = f.read(STATE);
+    // The previous import's success does not count for the new one.
+    f.apply(IMPORT);
+    let journal = f.json(".ajob/recovery.json");
+    assert_eq!(journal[0]["evidence"]["sample"]["best"], Value::Null);
+    let preview = f.call(&["rollback"]);
+    assert!(preview["carried_success"].is_null());
+    f.call(&[
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.read(STATE), carried);
+}
+
+#[test]
+fn independent_jobs_carry_only_their_own_success() {
+    let f = two_jobs();
+    let mut manifest = f.json(MARU);
+    for job in manifest["jobs"].as_array_mut().unwrap() {
+        if matches!(job["id"].as_str(), Some("sample" | "other")) {
+            job["program"]["args"] = json!(["-c", "true"]);
+        }
+    }
+    f.put(MARU, manifest.clone());
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        let id = unit["id"].clone();
+        unit["observed"] = manifest["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .unwrap()
+            .clone();
+    }
+    f.put(SCHEDULER, scheduler);
+    f.apply(IMPORT);
+    assert_eq!(f.call(&["run", "sample"])["exitCode"], 0);
+    let preview = f.call(&["rollback"]);
+    assert!(preview["carried_success"]["sample"].is_u64());
+    assert!(preview["carried_success"]["other"].is_null());
+    f.call(&[
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert!(!f.root().join(".maru/jobs-state/other.json").exists());
+}
+
+#[test]
+fn interrupted_terminal_publication_converges_without_replay() {
+    // AC6: rebuild each durable prefix of record(): finished receipt, then
+    // journal evidence, then job state, then the settled marker.
+    for step in 0..3 {
         let f = quick();
         f.apply(IMPORT);
-        let imported = f.json(".ajob/state.json");
-        scheduled_success(&f);
-        // The state loses the success, then failures evict its receipt and
-        // move last_run_at past every recorded run.
-        let mut states = f.json(".ajob/state.json");
-        states["sample"] = match damage {
-            "reset entry" => json!({}),
-            _ => imported["sample"].clone(),
-        };
-        f.put(".ajob/state.json", states);
-        manual(&f, 100, false);
-        assert!(sources(&f).iter().all(|s| s == "manual"));
+        let journal_before = f.read(".ajob/recovery.json");
+        let state_before = f.read(".ajob/state.json");
+        let fire = scheduled_success(&f);
+        let journal_after = f.read(".ajob/recovery.json");
+        assert_ne!(journal_after, journal_before);
+        let mut ledger = f.json(RECEIPTS);
+        ledger["sample"][0]["ledgerRecorded"] = json!(false);
+        f.put(RECEIPTS, ledger);
+        if step < 1 {
+            f.write(".ajob/recovery.json", &journal_before);
+        }
+        if step < 2 {
+            f.write(".ajob/state.json", &state_before);
+        }
+        // An unsettled receipt blocks rollback.
         let before = f.durable();
-        let out = f.command(&["rollback"]).output().unwrap();
-        assert!(!out.status.success(), "{damage}");
-        let message = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            message.contains("history since import is full"),
-            "{damage}: {message}"
-        );
+        assert!(!f.command(&["rollback"]).output().unwrap().status.success());
         assert_eq!(f.durable(), before);
-        // A fresh successful run settles it and the fire is carried.
-        manual(&f, 1, true);
-        let fire = f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"]
-            .as_u64()
-            .unwrap();
+        // The next scheduled request reconciles the receipt, then skips the
+        // fire it covers.
+        outcome(&f, &["exec", "sample"], "deduplicated");
+        assert_eq!(f.read("counter"), "ran\n");
+        assert_eq!(f.read(".ajob/recovery.json"), journal_after, "step {step}");
+        assert_eq!(f.json(RECEIPTS)["sample"][0]["ledgerRecorded"], true);
         rollback_covers(&f, fire);
     }
 }
