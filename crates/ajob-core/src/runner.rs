@@ -23,6 +23,11 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
+    fn recovery_waiting(&self, at: u64, interval: u64) -> bool {
+        self.last_run_at
+            .is_some_and(|last| at.saturating_sub(last) < interval)
+    }
+
     pub fn covers(&self, fire: u64) -> bool {
         self.install_baseline_at.is_some_and(|at| at >= fire)
             || matches!((self.last_success_fire_at, self.last_success_at), (Some(f),Some(t)) if t >= f && f >= fire)
@@ -248,7 +253,12 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
     Ok(r)
 }
 
-pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<Receipt>> {
+pub struct TickResult {
+    pub id: String,
+    pub result: Result<Receipt>,
+}
+
+pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
     let lock = Workspace::lock(root)?;
     lock.check_recovery()?;
     let state = lock.snapshot()?;
@@ -266,15 +276,23 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<Receipt>> {
         let Some(fire) = job.schedule.fire(at) else {
             continue;
         };
-        if states.get(&job.id).is_some_and(|s| s.covers(fire)) {
+        if states.get(&job.id).is_some_and(|s| {
+            s.covers(fire) || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
+        }) {
             continue;
         }
         ids.push(job.id.clone());
     }
     drop(lock);
-    ids.into_iter()
-        .map(|id| execute(root, renderer, &id, Source::Recovery))
-        .collect()
+    // A single job can lose the admission race after this scan. Keep the
+    // result for each ID so later jobs still get their own admission check.
+    Ok(ids
+        .into_iter()
+        .map(|id| TickResult {
+            result: execute(root, renderer, &id, Source::Recovery),
+            id,
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,15 +349,45 @@ impl Workspace {
             self.save(LEDGER, &state.ledger)?;
         }
         ensure!(!state.ledger.interrupted(id), "active or interrupted job");
+        if source == Source::Recovery {
+            ensure!(
+                job.schedule.recovery_mode == Mode::MissedFire,
+                "job no longer uses missedFire"
+            );
+        }
         if source != Source::Manual && job.schedule.recovery_mode == Mode::MissedFire {
             let fire = r.scheduled_fire_at.context("no scheduled fire")?;
-            ensure!(
-                !self.states()?.get(id).is_some_and(|s| s.covers(fire)),
-                "fire already covered"
-            );
+            if let Some(previous) = self.states()?.get(id) {
+                ensure!(!previous.covers(fire), "fire already covered");
+                // Another invocation may have finished since tick's snapshot.
+                ensure!(
+                    source != Source::Recovery
+                        || !previous.recovery_waiting(
+                            r.admitted_at,
+                            job.schedule.recovery_interval_seconds
+                        ),
+                    "recovery interval has not elapsed"
+                );
+            }
         }
         state.ledger.0.entry(id.into()).or_default().push(r.clone());
         self.save(LEDGER, &state.ledger)?;
         Ok((job, r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunState;
+
+    #[test]
+    fn recovery_interval_includes_the_deadline_and_handles_clock_rollback() {
+        let state = RunState {
+            last_run_at: Some(100),
+            ..RunState::default()
+        };
+        assert!(state.recovery_waiting(99, 3600));
+        assert!(state.recovery_waiting(3699, 3600));
+        assert!(!state.recovery_waiting(3700, 3600));
     }
 }

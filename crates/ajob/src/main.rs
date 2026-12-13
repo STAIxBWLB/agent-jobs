@@ -111,9 +111,28 @@ fn main() -> Result<ExitCode> {
             receipt.ok()
         }
         Command::Tick => {
-            let receipts = tick(&root, &LaunchAgent)?;
+            let mut receipts = Vec::new();
+            let mut ok = true;
+            for job in tick(&root, &LaunchAgent)? {
+                match job.result {
+                    Ok(receipt) => {
+                        if !receipt.ok() {
+                            eprintln!(
+                                "{}: recovery failed, see receipt {}",
+                                job.id, receipt.run_id
+                            );
+                            ok = false;
+                        }
+                        receipts.push(receipt);
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {error}", job.id);
+                        ok = false;
+                    }
+                }
+            }
             print(&receipts)?;
-            receipts.iter().all(|r| r.ok())
+            ok
         }
         Command::Status | Command::Doctor => {
             let report = Workspace::lock(&root)?.status(&LaunchAgent)?;
