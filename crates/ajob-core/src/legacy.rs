@@ -303,15 +303,26 @@ impl Snapshot {
 }
 
 impl Migration {
-    pub fn matches(&self, snapshot: &Snapshot, applied: bool) -> bool {
-        self.manifest.matches(&snapshot.files.maru, applied)
-            && self.jobs.matches(&snapshot.files.jobs, applied)
-            && self.states.iter().all(|(id, update)| {
-                snapshot
-                    .evidence
-                    .get(id)
-                    .is_some_and(|e| e.checked_state().is_ok() && update.matches(&e.state, applied))
-            })
+    pub fn matches(&self, snapshot: &Snapshot, applied: bool) -> anyhow::Result<bool> {
+        if !self.manifest.matches(&snapshot.files.maru, applied)
+            || !self.jobs.matches(&snapshot.files.jobs, applied)
+        {
+            return Ok(false);
+        }
+        for (id, update) in &self.states {
+            let Some(evidence) = snapshot.evidence.get(id) else {
+                return Ok(false);
+            };
+            if let Err(reason) = evidence.checked_state() {
+                anyhow::bail!(
+                    "Rollback blocked for {id} ({reason}). Review Maru job state before retrying."
+                );
+            }
+            if !update.matches(&evidence.state, applied) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn publish(&self, workspace: &Workspace) -> anyhow::Result<()> {

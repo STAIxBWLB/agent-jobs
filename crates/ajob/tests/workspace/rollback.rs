@@ -176,3 +176,42 @@ fn rollback_after_interruption_and_failed_retry_keeps_replay_protection() {
     assert_eq!(denied["coalescedInto"], prior["runId"]);
     assert_eq!(f.read("counter"), "ran\nran\n");
 }
+
+#[test]
+fn rollback_reports_legacy_evidence_holds_without_changing_ownership() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let preview = f.call(&["rollback"]);
+    let fingerprint = preview["fingerprint"].as_str().unwrap();
+    let ownership =
+        || [MARU, STATE, JOBS, SCHEDULER, ".ajob/recovery.json"].map(|file| f.read(file));
+    let before = ownership();
+    fs::create_dir(f.root().join(".maru/jobs-state/sample.manual-requests")).unwrap();
+    for (file, reason) in [
+        (
+            ".maru/jobs-state/sample.manual-requests/request",
+            "queued manual requests",
+        ),
+        (
+            ".maru/jobs-state/sample.receipts.json",
+            "unreadable legacy receipts",
+        ),
+    ] {
+        f.write(file, SECRET);
+        for args in [&["rollback"][..], &["rollback", "--confirm", fingerprint]] {
+            let out = f.command(args).output().unwrap();
+            assert!(!out.status.success());
+            check_redaction(&out);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("sample") && error.contains(reason),
+                "{error}"
+            );
+            assert!(!error.contains("declarations changed"));
+        }
+        assert_eq!(f.read(file), SECRET);
+        assert_eq!(ownership(), before);
+        fs::remove_file(f.root().join(file)).unwrap();
+    }
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+}

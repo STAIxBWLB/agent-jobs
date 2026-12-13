@@ -229,7 +229,7 @@ impl Workspace {
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
         ensure!(
             match &change.migration {
-                Some(migration) => migration.matches(state, change.applied),
+                Some(migration) => migration.matches(state, change.applied)?,
                 None => change.declarations == state.declarations_hash()?,
             },
             "declarations changed, reconcile before rollback"
