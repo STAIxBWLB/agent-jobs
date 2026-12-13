@@ -31,6 +31,8 @@ pub fn digest(value: &impl Serialize) -> Result<String> {
 pub struct Workspace {
     root: PathBuf,
     _lock: File,
+    #[cfg(test)]
+    interrupt_after: std::cell::Cell<usize>,
 }
 
 impl Workspace {
@@ -47,7 +49,12 @@ impl Workspace {
                 "refusing linked state directory {name}"
             );
         }
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root,
+            _lock: lock,
+            #[cfg(test)]
+            interrupt_after: std::cell::Cell::new(0),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -73,6 +80,13 @@ impl Workspace {
         temp.as_file().sync_all()?;
         temp.persist(&path)?;
         File::open(dir)?.sync_all()?;
+        #[cfg(test)]
+        if let Some(left) = self.interrupt_after.get().checked_sub(1) {
+            self.interrupt_after.set(left);
+            if left == 0 {
+                std::panic::panic_any(name.to_owned());
+            }
+        }
         Ok(())
     }
 

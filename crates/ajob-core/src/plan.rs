@@ -1,5 +1,6 @@
 use crate::{
     Workspace, digest,
+    legacy::Migration,
     model::*,
     runner::{RunState, STATE, States, now},
 };
@@ -28,14 +29,15 @@ pub struct Plan {
     pub environment_keys: BTreeMap<String, Vec<String>>,
     pub fingerprint: String,
     pub applied: bool,
-    pub blocked: Option<&'static str>,
     pub declaration_hash: Option<String>,
 }
 
-// Only unit payloads need a backup. Bind read-only declarations by hash.
+// A migration also journals both legacy flags and the projected declarations.
 #[derive(Serialize, Deserialize)]
 struct Change {
     declarations: String,
+    #[serde(default)]
+    migration: Option<Migration>,
     before: String,
     retired: String,
     after: String,
@@ -54,6 +56,15 @@ impl Workspace {
             .map(|s| serde_json::from_str(&s))
             .transpose()?
             .unwrap_or_default())
+    }
+
+    pub(crate) fn imported_ids(&self) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .history()?
+            .into_iter()
+            .filter(|change| change.migration.is_some())
+            .flat_map(|change| change.selected)
+            .collect())
     }
 
     pub(crate) fn check_recovery(&self) -> Result<()> {
@@ -75,8 +86,6 @@ impl Workspace {
         let mut history = self.history()?;
         let mut plan = Plan {
             action,
-            blocked: (action == Action::Import)
-                .then_some("import apply blocked pending the effective enabled-state decision"),
             declaration_hash: None,
             selected: vec![],
             excluded: BTreeMap::new(),
@@ -87,6 +96,10 @@ impl Workspace {
             applied: false,
         };
         let mut state = self.snapshot()?;
+        ensure!(
+            action != Action::Import || !state.invalid_legacy,
+            "invalid or unreadable schema 2 manifest"
+        );
         if action == Action::Rollback {
             if let Some(change) = history.last() {
                 self.review_restore(&state, change, &mut plan)?;
@@ -113,9 +126,6 @@ impl Workspace {
             confirm == plan.fingerprint,
             "stale confirmation, preview again"
         );
-        if let Some(reason) = plan.blocked {
-            bail!("{reason}");
-        }
         if plan.selected.is_empty() {
             return Ok(plan);
         }
@@ -165,7 +175,11 @@ impl Workspace {
                 Ok(job) => {
                     plan.environment_keys
                         .insert(id.clone(), job.program.env.keys().cloned().collect());
-                    let unit = renderer.render(self.root(), Some(job))?;
+                    let mut replacement = job.clone();
+                    if plan.action == Action::Import {
+                        replacement.enabled = true;
+                    }
+                    let unit = renderer.render(self.root(), Some(&replacement))?;
                     let prior = state.scheduler.for_id(&id);
                     if prior == [&unit] && !guard_missing {
                         plan.excluded.insert(id, "already active");
@@ -187,18 +201,7 @@ impl Workspace {
             }
         }
         if plan.action == Action::Import && !plan.selected.is_empty() {
-            let mut proposed = state.jobs.clone();
-            for id in &plan.selected {
-                proposed.jobs.push(
-                    state
-                        .legacy
-                        .get(id)
-                        .context("missing legacy declaration")?
-                        .clone(),
-                );
-            }
-            let text = toml::to_string_pretty(&proposed)
-                .map_err(|_| anyhow::anyhow!("cannot project schema 2 declarations"))?;
+            let text = state.projected_jobs(&plan.selected)?;
             plan.declaration_hash = Some(digest(&text)?);
         }
         if guard_missing && !plan.selected.is_empty() {
@@ -209,6 +212,9 @@ impl Workspace {
 
     fn activate(&self, scheduler: &Scheduler, change: &Change) -> Result<()> {
         self.write(SCHEDULER, change.retired.as_bytes())?;
+        if let Some(migration) = &change.migration {
+            migration.publish(self)?;
+        }
         self.write(STATE, change.initial_state.as_bytes())?;
         if scheduler
             .fail_activation
@@ -222,7 +228,10 @@ impl Workspace {
 
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
         ensure!(
-            change.declarations == state.declarations_hash()?,
+            match &change.migration {
+                Some(migration) => migration.matches(state, change.applied),
+                None => change.declarations == state.declarations_hash()?,
+            },
             "declarations changed, reconcile before rollback"
         );
         let original: Scheduler = serde_json::from_str(&change.before)?;
@@ -278,6 +287,9 @@ impl Workspace {
         if self.read(STATE)?.as_ref() == Some(&change.initial_state) {
             self.restore(STATE, change.prior_state.as_deref())?;
         }
+        if let Some(migration) = &change.migration {
+            migration.restore(self)?;
+        }
         current.units = original.units;
         self.save(SCHEDULER, &current)?;
         self.save(RECOVERY, history)
@@ -295,11 +307,24 @@ impl Snapshot {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
+        let migration = if plan.action == Action::Import {
+            Some(self.migration(&plan.selected)?)
+        } else {
+            None
+        };
         for id in &plan.selected {
-            states.entry(id.clone()).or_insert_with(|| RunState {
-                install_baseline_at: Some(now()),
-                ..RunState::default()
-            });
+            if migration.is_some() {
+                let seed = self.evidence[id]
+                    .checked_state()
+                    .map_err(anyhow::Error::msg)?
+                    .run;
+                states.insert(id.clone(), seed);
+            } else {
+                states.entry(id.clone()).or_insert_with(|| RunState {
+                    install_baseline_at: Some(now()),
+                    ..RunState::default()
+                });
+            }
         }
         self.scheduler
             .units
@@ -315,6 +340,7 @@ impl Snapshot {
         Ok(Change {
             before: self.files.scheduler.clone(),
             declarations: self.declarations_hash()?,
+            migration,
             retired,
             after,
             prior_state,
@@ -326,3 +352,6 @@ impl Snapshot {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

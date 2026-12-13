@@ -2,7 +2,13 @@
 
 This J1 draft exercises job declarations, admission and recovery on macOS with a simulated scheduler. It renders LaunchAgent property lists and stores registrations in a disposable workspace. It never calls launchctl. The runner executes the declared program locally, so use only trusted synthetic fixtures.
 
-**Maru import is preview-only.** Every confirmation is refused while the effective enabled-state rule is pending. Preview selections are provisional. The additional receipt outcomes and interrupted-run replay policy are also pending. An unfinished run blocks admission for its job.
+## Migrate synthetic schedules
+
+- Run `import maru` with an explicit `--workspace` and optionally repeat `--id` to restrict the selection. Inspect the units, exclusions and fingerprint. Only a matching `--confirm` applies the reviewed selection.
+- The preview reads schema 2 declarations from `.maru/jobs.json`. A job's `agentEnabled` value in `.maru/jobs-state/<id>.json` takes precedence over the declaration. Unreadable state, conflicting registrations, pending requests and uncertain runs hold the affected job for review. Disabled, retired and calendar reconciliation jobs stay out of the selection.
+- Confirmation retires the selected main and guard registrations, disables both legacy flags, writes `.ajob/jobs.toml` and carries over the last success and installation baseline before enabling replacements. The private journal records the original files. Keep it with the workspace for ownership checks and rollback.
+- An automatic request cannot replay an interrupted fire. Use `run` for an explicit retry once the launcher and child are both confirmed gone. Missing or uncertain process identity blocks the retry. A later successful run settles the interruption.
+- Receipts distinguish `disabled`, `skipped_active`, `deduplicated` and `interrupted` from executed jobs. Any process exit records `exited` and its exit code. Log, spawn and wait errors record `failed`. Verification is separate from exit status.
 
 ## Check the workspace
 
@@ -40,4 +46,4 @@ target/debug/ajob --workspace "$demo" install --id demo
 
 ## Scope
 
-The test fixture in `tests/fixtures/jobs.json` uses schema 2. The CLI reads legacy declarations, state, receipts and queued request evidence only for preview and ownership checks. Calendar reconciliation, live migration and retirement of the previous implementation remain separate decisions.
+The test fixture in `tests/fixtures/jobs.json` uses schema 2. Calendar reconciliation, live migration and retirement of the previous implementation remain separate decisions.

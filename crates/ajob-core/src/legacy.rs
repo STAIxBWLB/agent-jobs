@@ -1,9 +1,10 @@
 use crate::{
     Action, Workspace,
     model::*,
-    runner::{Receipt, RunState},
+    runner::{HISTORY_LIMIT, Outcome, Receipt, RunState},
 };
-use serde::Serialize;
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -76,33 +77,61 @@ impl Snapshot {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyState {
+    pub agent_enabled: Option<bool>,
+    #[serde(flatten)]
+    pub run: RunState,
+}
+
 impl Evidence {
-    fn check(&self) -> Option<&'static str> {
+    pub fn checked_state(&self) -> Result<LegacyState, &'static str> {
         if self.unreadable {
-            return Some("unreadable legacy evidence");
+            return Err("unreadable legacy evidence");
         }
         if self.queued {
-            return Some("queued manual requests");
+            return Err("queued manual requests");
+        }
+        let mut state = match &self.state {
+            None => LegacyState::default(),
+            Some(text) => {
+                serde_json::from_str::<LegacyState>(text).map_err(|_| "unreadable legacy state")?
+            }
+        };
+        if state.run.last_exit_code.is_some_and(|code| code != 0) {
+            return Err("review last exit");
         }
         if let Some(text) = &self.receipts {
-            let Ok(rows) = serde_json::from_str::<Vec<Receipt>>(text) else {
-                return Some("unreadable legacy receipts");
-            };
-            if rows.iter().any(|r| !r.executed() || !r.ledger_recorded)
-                || rows.last().is_some_and(|r| r.exit_code != Some(0))
+            let rows: Vec<Receipt> =
+                serde_json::from_str(text).map_err(|_| "unreadable legacy receipts")?;
+            // Maru records terminal skips without a success-ledger write.
+            if rows.len() > HISTORY_LIMIT
+                || rows.iter().any(|r| {
+                    r.finished_at.is_none()
+                        || matches!(
+                            r.process_outcome,
+                            Outcome::Admitted | Outcome::Running | Outcome::Interrupted
+                        )
+                        || (r.executed() && !r.ledger_recorded)
+                })
             {
-                return Some("active, uncertain or unsuccessful legacy run");
+                return Err("active or uncertain legacy run");
+            }
+            if let Some(last) = rows.iter().rev().find(|r| r.executed()) {
+                if !last.ok() {
+                    return Err("review last legacy run");
+                }
+                if state.run.last_success_at.is_none()
+                    || state.run.last_success_at == last.finished_at
+                {
+                    state.run.last_success_at = last.finished_at;
+                    state.run.last_success_fire_at =
+                        state.run.last_success_fire_at.or(last.scheduled_fire_at);
+                }
             }
         }
-        if let Some(text) = &self.state {
-            let Ok(state) = serde_json::from_str::<RunState>(text) else {
-                return Some("unreadable legacy state");
-            };
-            if state.last_exit_code.is_some_and(|code| code != 0) {
-                return Some("review last exit");
-            }
-        }
-        None
+        Ok(state)
     }
 }
 
@@ -117,7 +146,22 @@ impl Snapshot {
         if !job.enabled {
             return Some("disabled");
         }
-        if self.legacy.get(&job.id).is_some() {
+        let old = self.legacy.get(&job.id);
+        if self.imported.contains(&job.id) {
+            let Some(old) = old else {
+                return Some("missing or invalid legacy manifest");
+            };
+            if old.enabled || old.retired {
+                return Some("legacy ownership unresolved");
+            }
+            match self.evidence[&job.id].checked_state() {
+                Err(reason) => return Some(reason),
+                Ok(state) if state.agent_enabled != Some(false) => {
+                    return Some("legacy state no longer disabled");
+                }
+                _ => {}
+            }
+        } else if old.is_some() {
             return Some("legacy ownership unresolved");
         }
         None
@@ -140,16 +184,14 @@ impl Snapshot {
             if job.id == "calendar-sync" {
                 return Err("calendar reconciliation pending");
             }
-            if job.retired || !job.enabled {
+            let state = self.evidence[id].checked_state()?;
+            if job.retired || !state.agent_enabled.unwrap_or(job.enabled) {
                 return Err("disabled or retired");
             }
             if job.external_label.is_some() {
                 return Err("external ownership requires explicit declaration");
             }
-            if let Some(reason) = self.evidence[id]
-                .check()
-                .or_else(|| self.check_legacy(root, job, Owner::Maru))
-            {
+            if let Some(reason) = self.check_legacy(root, job, Owner::Maru) {
                 return Err(reason);
             }
             return Ok(job);
@@ -170,5 +212,119 @@ impl Snapshot {
             return Err("unresolved registration");
         }
         Ok(job)
+    }
+}
+
+// Private journal data. Only selected IDs are writable, never journal-supplied paths.
+#[derive(Serialize, Deserialize)]
+struct Replacement {
+    before: Option<String>,
+    after: String,
+}
+
+impl Replacement {
+    fn matches(&self, current: &Option<String>, applied: bool) -> bool {
+        current.as_ref() == Some(&self.after) || (!applied && current == &self.before)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Migration {
+    manifest: Replacement,
+    states: BTreeMap<String, Replacement>,
+    jobs: Replacement,
+}
+
+impl Snapshot {
+    pub fn projected_jobs(&self, selected: &[String]) -> anyhow::Result<String> {
+        let mut proposed = self.jobs.clone();
+        for id in selected {
+            let mut job = self
+                .legacy
+                .get(id)
+                .context("missing legacy declaration")?
+                .clone();
+            // Only effectively enabled jobs can reach this projection.
+            job.enabled = true;
+            proposed.jobs.push(job);
+        }
+        toml::to_string_pretty(&proposed)
+            .map_err(|_| anyhow::anyhow!("cannot project schema 2 declarations"))
+    }
+
+    pub fn migration(&self, selected: &[String]) -> anyhow::Result<Migration> {
+        let original = self
+            .files
+            .maru
+            .as_ref()
+            .context("missing legacy manifest")?;
+        let mut manifest: serde_json::Value = serde_json::from_str(original)?;
+        let mut states = BTreeMap::new();
+        for row in manifest["jobs"]
+            .as_array_mut()
+            .context("missing legacy jobs")?
+        {
+            let id = row["id"]
+                .as_str()
+                .context("missing legacy job ID")?
+                .to_owned();
+            if !selected.contains(&id) {
+                continue;
+            }
+            row["enabled"] = false.into();
+            let before = self.evidence[&id].state.clone();
+            let mut state: serde_json::Value =
+                serde_json::from_str(before.as_deref().unwrap_or("{}"))?;
+            state["agentEnabled"] = false.into();
+            states.insert(
+                id,
+                Replacement {
+                    before,
+                    after: serde_json::to_string_pretty(&state)?,
+                },
+            );
+        }
+        ensure!(states.len() == selected.len(), "legacy selection changed");
+        Ok(Migration {
+            manifest: Replacement {
+                before: Some(original.clone()),
+                after: serde_json::to_string_pretty(&manifest)?,
+            },
+            states,
+            jobs: Replacement {
+                before: self.files.jobs.clone(),
+                after: self.projected_jobs(selected)?,
+            },
+        })
+    }
+}
+
+impl Migration {
+    pub fn matches(&self, snapshot: &Snapshot, applied: bool) -> bool {
+        self.manifest.matches(&snapshot.files.maru, applied)
+            && self.jobs.matches(&snapshot.files.jobs, applied)
+            && self.states.iter().all(|(id, update)| {
+                snapshot
+                    .evidence
+                    .get(id)
+                    .is_some_and(|e| e.checked_state().is_ok() && update.matches(&e.state, applied))
+            })
+    }
+
+    pub fn publish(&self, workspace: &Workspace) -> anyhow::Result<()> {
+        workspace.write(MARU, self.manifest.after.as_bytes())?;
+        for (id, update) in &self.states {
+            workspace.write(&legacy_path(id), update.after.as_bytes())?;
+        }
+        workspace.write(JOBS, self.jobs.after.as_bytes())
+    }
+
+    pub fn restore(&self, workspace: &Workspace) -> anyhow::Result<()> {
+        workspace.restore(JOBS, self.jobs.before.as_deref())?;
+        for (id, update) in &self.states {
+            ensure!(valid_id(id), "invalid legacy journal ID");
+            workspace.restore(&legacy_path(id), update.before.as_deref())?;
+        }
+        workspace.restore(MARU, self.manifest.before.as_deref())
     }
 }

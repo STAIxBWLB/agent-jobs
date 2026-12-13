@@ -106,6 +106,8 @@ pub(crate) struct Files {
 pub(crate) struct Snapshot {
     pub files: Files,
     pub legacy: Jobs,
+    pub invalid_legacy: bool,
+    pub imported: BTreeSet<String>,
     pub jobs: Jobs,
     pub scheduler: Scheduler,
     pub ledger: Ledger,
@@ -114,34 +116,42 @@ pub(crate) struct Snapshot {
 
 impl Workspace {
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+        let manifest = self.read(MARU);
+        let mut invalid_legacy = manifest.is_err();
         let files = Files {
             scheduler: self
                 .read(SCHEDULER)?
                 .context("supply a simulated .ajob/scheduler.json")?,
             jobs: self.read(JOBS)?,
-            maru: self.read(MARU)?,
+            maru: manifest.ok().flatten(),
         };
         let scheduler: Scheduler = serde_json::from_str(&files.scheduler)
             .map_err(|_| anyhow::anyhow!("invalid simulated scheduler inventory"))?;
         scheduler.validate()?;
-        let legacy = match &files.maru {
-            Some(text) => serde_json::from_str(text)
-                .map_err(|_| anyhow::anyhow!("invalid schema 2 declarations"))?,
-            None => Jobs::default(),
-        };
+        // A broken legacy manifest must not stop independent explicit jobs.
+        // Imports require a valid manifest, and cutovers retain their dependency
+        // in the journal even when the source disappears.
+        let mut legacy = Jobs::default();
+        if let Some(text) = &files.maru {
+            match serde_json::from_str::<Jobs>(text) {
+                Ok(parsed) if parsed.validate().is_ok() => legacy = parsed,
+                _ => invalid_legacy = true,
+            }
+        }
         let jobs = match &files.jobs {
             Some(text) => {
                 toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid .ajob/jobs.toml"))?
             }
             None => Jobs::default(),
         };
-        legacy.validate()?;
         jobs.validate()?;
         let evidence = self.evidence(&legacy);
         let ledger = self.ledger()?;
         Ok(Snapshot {
             files,
             legacy,
+            imported: self.imported_ids()?,
+            invalid_legacy,
             jobs,
             scheduler,
             ledger,
@@ -177,11 +187,17 @@ impl Snapshot {
         {
             return Some("missing, duplicate or conflicting registration");
         }
-        if mains[0].observed.as_ref() != Some(job)
-            || units
-                .iter()
-                .any(|u| u.guard && u.observed.as_ref() != Some(job))
-        {
+        // Enabled is an installation preference, not part of the registered
+        // launch command. Loaded/disabled registration is checked above.
+        if units.iter().any(|u| {
+            !u.observed.as_ref().is_some_and(|observed| {
+                let mut expected = job.clone();
+                if owner == Owner::Maru {
+                    expected.enabled = observed.enabled;
+                }
+                observed == &expected
+            })
+        }) {
             return Some("registered command, schedule or guard differs");
         }
         None

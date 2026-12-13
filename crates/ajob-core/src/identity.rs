@@ -16,6 +16,9 @@ impl Identity {
     }
 
     pub fn possibly_live(&self) -> bool {
+        if self.pid == 0 || self.pid > i32::MAX as u32 || self.start.trim().is_empty() {
+            return true;
+        }
         if let Some(current) = start(self.pid) {
             return self.start == current;
         }

@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HISTORY_LIMIT: usize = 100;
+pub(crate) const HISTORY_LIMIT: usize = 100;
 pub(crate) const STATE: &str = ".ajob/state.json";
 pub(crate) type States = BTreeMap<String, RunState>;
 
@@ -84,17 +84,12 @@ pub struct Receipt {
     pub finished_at: Option<u64>,
     pub process_outcome: Outcome,
     pub exit_code: Option<i32>,
-    pub verification_outcome: Verification,
+    pub verification_outcome: String,
+    #[serde(default)]
     pub ledger_recorded: bool,
     pub coalesced_into: Option<String>,
     pub owner: Option<Identity>,
     pub child: Option<Identity>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Verification {
-    NotRequested,
 }
 
 impl Receipt {
@@ -115,7 +110,7 @@ impl Receipt {
             finished_at: None,
             process_outcome: Outcome::Admitted,
             exit_code: None,
-            verification_outcome: Verification::NotRequested,
+            verification_outcome: "notRequested".into(),
             ledger_recorded: false,
             coalesced_into: None,
             owner: Some(owner),
@@ -176,7 +171,7 @@ impl Ledger {
         let indices: Vec<_> = rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.executed() && row.ledger_recorded)
+            .filter(|(_, row)| row.settled())
             .map(|(index, _)| index)
             .take(needed)
             .collect();
@@ -219,6 +214,9 @@ impl Workspace {
         if r.finished_at.is_some() {
             self.record(id, r)?;
             ledger.update(id, r)?;
+            if r.ok() {
+                settle_interruptions(ledger.0.get_mut(id).unwrap());
+            }
             self.save(LEDGER, &ledger)?;
         }
         Ok(())
@@ -230,6 +228,9 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
     let root = lock.root().to_path_buf();
     let (job, mut r) = lock.admit(renderer, id, source)?;
     drop(lock);
+    if r.process_outcome != Outcome::Admitted {
+        return Ok(r);
+    }
 
     // Other jobs and status queries must remain available during execution.
     let result = match crate::child::spawn(&root, &job) {
@@ -292,7 +293,16 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
     Ok(ids
         .into_iter()
         .map(|id| TickResult {
-            result: execute(root, renderer, &id, Source::Recovery),
+            result: execute(root, renderer, &id, Source::Recovery).and_then(
+                |receipt| match receipt.process_outcome {
+                    Outcome::Disabled => anyhow::bail!("job disabled"),
+                    Outcome::Deduplicated => anyhow::bail!("fire already covered"),
+                    Outcome::Interrupted | Outcome::SkippedActive => {
+                        anyhow::bail!("active or interrupted job")
+                    }
+                    _ => Ok(receipt),
+                },
+            ),
             id,
         })
         .collect())
@@ -305,11 +315,56 @@ pub enum Outcome {
     Running,
     Exited,
     Failed,
+    Interrupted,
+    SkippedActive,
+    Deduplicated,
+    Disabled,
 }
 
 impl Receipt {
     pub fn ok(&self) -> bool {
         self.process_outcome == Outcome::Exited && self.exit_code == Some(0)
+    }
+
+    fn skip(&mut self, outcome: Outcome, prior: Option<&Receipt>) {
+        self.process_outcome = outcome;
+        self.finished_at = Some(now());
+        self.coalesced_into = prior.map(|r| r.run_id.clone());
+        // This is a terminal decision. It never publishes an execution result.
+        self.ledger_recorded = true;
+    }
+
+    fn settled(&self) -> bool {
+        self.finished_at.is_some()
+            && self.ledger_recorded
+            && match self.process_outcome {
+                Outcome::Admitted | Outcome::Running => false,
+                // A suppressed request points to the original interruption.
+                // Only that original carries native process ownership.
+                Outcome::Interrupted => self.coalesced_into.is_some() || self.confirmed_gone(),
+                _ => true,
+            }
+    }
+
+    fn confirmed_gone(&self) -> bool {
+        self.owner.as_ref().is_some_and(|p| !p.possibly_live())
+            && self.child.as_ref().is_some_and(|p| !p.possibly_live())
+    }
+
+    fn reconcile_owner(&mut self) {
+        if matches!(self.process_outcome, Outcome::Running | Outcome::Admitted)
+            && self.owner.as_ref().is_some_and(|p| !p.possibly_live())
+        {
+            self.process_outcome = Outcome::Interrupted;
+            self.ledger_recorded = false;
+        }
+        if self.process_outcome == Outcome::Interrupted
+            && !self.ledger_recorded
+            && self.finished_at.is_none()
+            && self.confirmed_gone()
+        {
+            self.finished_at = Some(now());
+        }
     }
 
     pub fn executed(&self) -> bool {
@@ -320,9 +375,7 @@ impl Receipt {
 
 impl Ledger {
     pub fn interrupted(&self, id: &str) -> bool {
-        self.rows(id)
-            .iter()
-            .any(|r| !r.executed() || !r.ledger_recorded)
+        self.rows(id).iter().any(|r| !r.settled())
     }
 }
 
@@ -331,16 +384,19 @@ impl Workspace {
         self.check_recovery()?;
         let mut state = self.snapshot()?;
         let job = state.jobs.get(id).context("unknown job")?.clone();
-        ensure!(
-            state.hold(&job).is_none(),
-            "job disabled or held for review"
-        );
-        ensure!(
-            state.scheduler.for_id(id) == [&renderer.render(self.root(), Some(&job))?]
-                && state.guard_ok(&renderer.render(self.root(), None)?),
-            "unit drift, review doctor"
-        );
-        let r = Receipt::new(&job, source)?;
+        let mut r = Receipt::new(&job, source)?;
+        if !job.enabled || job.retired {
+            r.skip(Outcome::Disabled, None);
+        } else {
+            if let Some(reason) = state.hold(&job) {
+                anyhow::bail!("{reason}");
+            }
+            ensure!(
+                state.scheduler.for_id(id) == [&renderer.render(self.root(), Some(&job))?]
+                    && state.guard_ok(&renderer.render(self.root(), None)?),
+                "unit drift, review doctor"
+            );
+        }
         let evictions = state.ledger.evictions(id)?;
         let rows = state.ledger.0.entry(id.into()).or_default();
         let mut reconciled = false;
@@ -349,33 +405,16 @@ impl Workspace {
                 self.record(id, prior)?;
                 reconciled = true;
             }
+            prior.reconcile_owner();
         }
         if reconciled {
+            settle_interruptions(rows);
             self.save(LEDGER, &state.ledger)?;
         }
-        ensure!(!state.ledger.interrupted(id), "active or interrupted job");
-        if source == Source::Recovery {
-            ensure!(
-                job.schedule.recovery_mode == Mode::MissedFire,
-                "job no longer uses missedFire"
-            );
-        }
-        if source != Source::Manual && job.schedule.recovery_mode == Mode::MissedFire {
-            let fire = r.scheduled_fire_at.context("no scheduled fire")?;
-            if let Some(previous) = self.states()?.get(id) {
-                ensure!(!previous.covers(fire), "fire already covered");
-                // Another invocation may have finished since tick's snapshot.
-                ensure!(
-                    source != Source::Recovery
-                        || !previous.recovery_waiting(
-                            r.admitted_at,
-                            job.schedule.recovery_interval_seconds
-                        ),
-                    "recovery interval has not elapsed"
-                );
-            }
-        }
         let rows = state.ledger.0.entry(id.into()).or_default();
+        if r.process_outcome == Outcome::Admitted {
+            self.check_admission(&job, rows, &mut r)?;
+        }
         for index in evictions.into_iter().rev() {
             rows.remove(index);
         }
@@ -383,11 +422,96 @@ impl Workspace {
         self.save(LEDGER, &state.ledger)?;
         Ok((job, r))
     }
+
+    fn check_admission(&self, job: &Job, rows: &[Receipt], r: &mut Receipt) -> Result<()> {
+        // A lost launcher cannot prove that its child exited. Unknown ownership
+        // blocks even a manual request, regardless of the logical fire.
+        if let Some(active) = rows.iter().find(|p| {
+            !p.settled() && (p.process_outcome != Outcome::Interrupted || !p.confirmed_gone())
+        }) {
+            r.skip(Outcome::SkippedActive, Some(active));
+            return Ok(());
+        }
+        if r.source == Source::Manual {
+            return Ok(());
+        }
+        if let Some(prior) = rows.iter().find(|p| {
+            p.process_outcome == Outcome::Interrupted
+                && p.coalesced_into.is_none()
+                && (p.scheduled_fire_at == r.scheduled_fire_at
+                    || (p.scheduled_fire_at.is_none() && !p.ledger_recorded))
+        }) {
+            r.skip(Outcome::Interrupted, Some(prior));
+            return Ok(());
+        }
+        if r.source == Source::Recovery {
+            ensure!(
+                job.schedule.recovery_mode == Mode::MissedFire,
+                "job no longer uses missedFire"
+            );
+        }
+        if job.schedule.recovery_mode == Mode::MissedFire {
+            let fire = r.scheduled_fire_at.context("no scheduled fire")?;
+            if let Some(previous) = self.states()?.get(&job.id) {
+                if previous.covers(fire) {
+                    r.skip(Outcome::Deduplicated, None);
+                } else if r.source == Source::Recovery {
+                    ensure!(
+                        !previous.recovery_waiting(
+                            r.admitted_at,
+                            job.schedule.recovery_interval_seconds
+                        ),
+                        "recovery interval has not elapsed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// An interrupted run remains protected until a subsequent successful run
+// has reached the ledger. A skipped request is never settlement evidence.
+fn settle_interruptions(rows: &mut [Receipt]) {
+    let Some(index) = rows.iter().rposition(|r| r.ok() && r.ledger_recorded) else {
+        return;
+    };
+    for prior in &mut rows[..index] {
+        if prior.process_outcome == Outcome::Interrupted
+            && !prior.ledger_recorded
+            && prior.finished_at.is_some()
+            && prior.confirmed_gone()
+        {
+            prior.ledger_recorded = true;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RunState;
+    use super::*;
+
+    #[test]
+    fn live_or_unknown_child_prevents_settlement_even_with_an_exit_timestamp() {
+        let jobs: Jobs =
+            serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
+        let mut r = Receipt::new(&jobs.jobs[0], Source::Calendar).unwrap();
+        let live = r.owner.clone().unwrap();
+        // Same PID, different creation time models a superseded launcher.
+        r.owner.as_mut().unwrap().start = "1:0".into();
+        r.child = Some(live);
+        r.process_outcome = Outcome::Running;
+        r.reconcile_owner();
+        assert!(r.process_outcome == Outcome::Interrupted);
+        assert!(r.finished_at.is_none());
+        r.finished_at = Some(now());
+        r.ledger_recorded = true;
+        assert!(!r.settled());
+        r.child.as_mut().unwrap().start.clear();
+        assert!(!r.settled());
+        r.child.as_mut().unwrap().start = "1:0".into();
+        assert!(r.settled());
+    }
 
     #[test]
     fn recovery_interval_includes_the_deadline_and_handles_clock_rollback() {

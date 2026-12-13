@@ -144,20 +144,31 @@ fn preview_stale_and_repeat_do_not_mutate() {
     assert_eq!(fs::read_dir(f.root().join(".ajob")).unwrap().count(), 1);
     let latest = f.call(IMPORT);
     assert_ne!(latest["fingerprint"], preview["fingerprint"]);
-    assert!(latest["blocked"].is_string());
     assert!(latest["declaration_hash"].is_string());
-    for _ in 0..2 {
-        f.reject(&[
-            "import",
-            "maru",
-            "--confirm",
-            latest["fingerprint"].as_str().unwrap(),
-        ]);
-    }
+    assert_eq!(f.apply(IMPORT)["applied"], true);
+    let files = [
+        MARU,
+        STATE,
+        JOBS,
+        SCHEDULER,
+        ".ajob/state.json",
+        ".ajob/recovery.json",
+    ];
+    let snapshot = files.map(|name| f.read(name));
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        latest["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.apply(IMPORT)["applied"], false);
+    assert_eq!(files.map(|name| f.read(name)), snapshot);
+    assert_eq!(f.json(MARU)["jobs"][0]["enabled"], false);
+    assert_eq!(f.json(STATE)["agentEnabled"], false);
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
     assert_eq!(f.read(MARU), original);
-    assert_eq!(f.read(SCHEDULER), s);
+    assert_eq!(f.json(STATE), json!({"lastSuccessAt":22}));
     assert!(!f.root().join(JOBS).exists());
-    assert!(!f.root().join(".ajob/recovery.json").exists());
 }
 
 #[test]
@@ -440,8 +451,13 @@ fn racing_manual_and_scheduled_requests_spawn_one_child() {
     assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
     assert_eq!(f.read("counter"), "ran\n");
     let ledger = f.json(RECEIPTS);
-    assert_eq!(ledger["sample"].as_array().unwrap().len(), 1);
+    assert_eq!(ledger["sample"].as_array().unwrap().len(), 2);
     let row = &ledger["sample"][0];
+    assert_eq!(row["processOutcome"], "exited");
+    let skip = &ledger["sample"][1];
+    assert_eq!(skip["processOutcome"], "skipped_active");
+    assert_eq!(skip["coalescedInto"], row["runId"]);
+    assert!(skip["child"].is_null());
     for field in ["owner", "child"] {
         assert!(row[field]["start"].is_string());
         assert!(row[field]["pid"].is_number());
@@ -646,7 +662,10 @@ fn tick_reports_a_blocked_job_and_still_recovers_the_next_job() {
     assert_eq!(rows[0]["exitCode"], 0);
     let ledger = f.json(RECEIPTS);
     assert_eq!(ledger["ready"][0], rows[0]);
-    assert_eq!(ledger["blocked"], json!([pending]));
+    assert_eq!(ledger["blocked"][0]["processOutcome"], "interrupted");
+    assert_eq!(ledger["blocked"][0]["runId"], pending["runId"]);
+    assert_eq!(ledger["blocked"][1]["coalescedInto"], pending["runId"]);
+    assert!(ledger["blocked"][1]["child"].is_null());
 }
 
 #[test]
@@ -872,4 +891,290 @@ fn history_full_of_protected_rows_refuses_admission_without_writing() {
         assert_eq!(f.read(RECEIPTS), before);
         assert_eq!(f.read(".ajob/state.json"), state);
     }
+}
+
+fn outcome(f: &Fixture, args: &[&str], expected: &str) -> Value {
+    let out = f.command(args).output().unwrap();
+    assert!(!out.status.success());
+    let row = output(out);
+    assert_eq!(row["processOutcome"], expected);
+    assert!(row["child"].is_null() && row["startedAt"].is_null() && row["exitCode"].is_null());
+    row
+}
+
+#[test]
+fn import_uses_effective_enabled_and_restores_flags_units_and_missing_files() {
+    let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["enabled"] = json!(false);
+    manifest["jobs"].as_array_mut().unwrap().push(json!({
+        "id":"retired","enabled":true,"retired":true,"title":"Retired",
+        "program":{"command":"/usr/bin/false"},"schedule":{"hour":1,"minute":1},"logs":{"dir":"logs"}
+    }));
+    f.put(MARU, manifest);
+    let previous = f.read(MARU);
+    let state = json!({"agentEnabled":true,"installBaselineAt":42,"lastSuccessAt":4000000000u64,"lastSuccessFireAt":3999999999u64,"wrapperExecutable":"old"});
+    f.put(STATE, state.clone());
+    let old = f.read(STATE);
+    let mut scheduler = f.json(SCHEDULER);
+    for id in ["paused", "retired"] {
+        scheduler["units"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"owner":"maru","id":id,"label":id,
+            "active":false,"disabled":true,"contents":"inactive"}));
+    }
+    f.put(SCHEDULER, scheduler.clone());
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["sample"]));
+    assert_eq!(preview["excluded"]["paused"], "disabled or retired");
+    assert_eq!(preview["excluded"]["retired"], "disabled or retired");
+    assert_eq!(f.apply(IMPORT)["applied"], true);
+    let units = f.json(SCHEDULER)["units"].clone();
+    let active: Vec<_> = units
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["active"] == true)
+        .collect();
+    assert_eq!(active.len(), 2);
+    assert!(active.iter().all(|u| u["owner"] == "ajob"));
+    assert_eq!(active[0]["id"], "sample");
+    assert_eq!(active[1]["id"], "guard");
+    let jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
+    assert_eq!(jobs.jobs.len(), 1);
+    assert!(jobs.jobs[0].enabled);
+    assert_eq!(f.json(STATE)["agentEnabled"], false);
+    assert_eq!(f.json(STATE)["wrapperExecutable"], "old");
+    for field in ["lastSuccessAt", "lastSuccessFireAt", "installBaselineAt"] {
+        assert_eq!(f.json(".ajob/state.json")["sample"][field], state[field]);
+    }
+    assert_eq!(f.call(&["tick"]), json!([]));
+    outcome(&f, &["exec", "sample"], "deduplicated");
+    assert!(!f.root().join("counter").exists());
+    assert_eq!(f.call(&["run", "sample"])["exitCode"], 0);
+    assert_eq!(f.read("counter"), "ran\n");
+    f.apply(&["rollback"]);
+    assert_eq!(f.read(STATE), old);
+    assert_eq!(f.read(MARU), previous);
+    assert_eq!(
+        serde_json::from_value::<Vec<ajob_core::Unit>>(f.json(SCHEDULER)["units"].clone()).unwrap(),
+        serde_json::from_value::<Vec<ajob_core::Unit>>(scheduler["units"].clone()).unwrap()
+    );
+    assert!(!f.root().join(JOBS).exists());
+    f.reject(&["run", "sample"]);
+    assert_eq!(f.read("counter"), "ran\n");
+}
+
+#[test]
+fn stopped_unreadable_or_mismatched_legacy_registrations_are_held() {
+    let f = Fixture::new();
+    for text in [
+        r#"{"agentEnabled":false}"#,
+        r#"{"agentEnabled":"true"}"#,
+        "broken",
+        "[]",
+        "null",
+    ] {
+        f.write(STATE, text);
+        assert_eq!(f.apply(IMPORT)["selected"], json!([]), "{text}");
+        assert_eq!(f.read(STATE), text);
+    }
+    f.put(STATE, json!({"agentEnabled":true}));
+    let original = f.json(SCHEDULER);
+    for i in 0..2 {
+        for (field, value) in [("disabled", true), ("active", false)] {
+            let mut scheduler = original.clone();
+            scheduler["units"][i][field] = json!(value);
+            f.put(SCHEDULER, scheduler);
+            assert_eq!(f.apply(IMPORT)["selected"], json!([]));
+        }
+    }
+    assert!(!f.root().join(JOBS).exists());
+}
+
+#[test]
+fn legacy_history_accepts_finished_skips_and_holds_ambiguous_rows() {
+    let f = Fixture::new();
+    let file = ".maru/jobs-state/sample.receipts.json";
+    let mut rows = Vec::new();
+    for outcome in ["exited", "skipped_active", "disabled", "deduplicated"] {
+        let mut row = json!({"requestId":"req","runId":outcome,"source":"calendar","jobRevision":"old",
+            "scheduledFireAt":3999999999u64,"admittedAt":3999999999u64,"finishedAt":4000000000u64,
+            "verificationOutcome":"opaque","processOutcome":outcome});
+        if outcome == "exited" {
+            row["exitCode"] = json!(0);
+            row["ledgerRecorded"] = json!(true);
+        }
+        rows.push(row);
+    }
+    f.put(file, json!(rows));
+    let plan = f.call(IMPORT);
+    assert_eq!(plan["selected"], json!(["sample"]));
+    for outcome in ["running", "admitted", "interrupted", "failed", "unexpected"] {
+        let mut changed = rows.clone();
+        changed[0]["processOutcome"] = json!(outcome);
+        f.put(file, json!(changed));
+        f.reject(&[
+            "import",
+            "maru",
+            "--confirm",
+            plan["fingerprint"].as_str().unwrap(),
+        ]);
+        assert_eq!(f.call(IMPORT)["selected"], json!([]));
+    }
+    f.put(file, json!(rows));
+    f.apply(IMPORT);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert!(!f.root().join("counter").exists());
+}
+
+#[test]
+fn import_failure_restores_missing_state_and_old_declarations() {
+    let f = Fixture::new();
+    let old = f.read(MARU);
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("sample");
+    f.put(SCHEDULER, scheduler.clone());
+    let preview = f.call(IMPORT);
+    assert_eq!(preview["selected"], json!(["sample"]));
+    f.reject(&[
+        "import",
+        "maru",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.read(MARU), old);
+    assert!(!f.root().join(STATE).exists());
+    assert!(!f.root().join(JOBS).exists());
+    assert!(!f.root().join(".ajob/state.json").exists());
+    assert_eq!(
+        f.json(SCHEDULER)["units"][0]["label"],
+        scheduler["units"][0]["label"]
+    );
+    assert_eq!(
+        f.json(SCHEDULER)["units"][1]["label"],
+        scheduler["units"][1]["label"]
+    );
+    assert_eq!(f.apply(&["rollback"])["applied"], false);
+}
+
+#[test]
+fn malformed_or_reactivated_legacy_source_does_not_block_unrelated_jobs() {
+    let f = Fixture::new();
+    f.write(
+        JOBS,
+        r#"schema = 2
+[[jobs]]
+id = "independent"
+title = "Independent"
+program = { command = "/usr/bin/true" }
+schedule = { hour = 2, minute = 0, recoveryMode = "missedFire", recoveryIntervalSeconds = 60 }
+logs = { dir = "logs" }
+"#,
+    );
+    f.put(".ajob/state.json", json!({"independent":{}}));
+    f.apply(&["install"]);
+    f.apply(IMPORT);
+    let old = f.read(MARU);
+    for text in ["{bad", r#"{"schema":1,"jobs":[]}"#] {
+        f.write(MARU, text);
+        f.reject(IMPORT);
+        f.reject(&["run", "sample"]);
+        f.put(".ajob/state.json", json!({"independent":{}}));
+        assert_eq!(f.call(&["tick"])[0]["exitCode"], 0);
+        assert_eq!(f.call(&["run", "independent"])["exitCode"], 0);
+        assert!(f.call(&["status"])["drift"]["sample"].is_string());
+    }
+    f.write(MARU, &old);
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["enabled"] = json!(true);
+    f.put(MARU, manifest);
+    f.reject(&["run", "sample"]);
+    f.write(MARU, &old);
+    f.put(STATE, json!({"agentEnabled":true}));
+    f.reject(&["exec", "sample"]);
+    f.reject(&["rollback"]);
+    assert!(!f.root().join("counter").exists());
+}
+
+fn interrupted_fixture() -> (Fixture, Value) {
+    let f = external();
+    f.put(".ajob/state.json", json!({"sample":{}}));
+    f.apply(&["install"]);
+    let mut row = f.call(&["run", "sample"]);
+    // Both the launcher and its child have exited, leaving valid native identities.
+    assert!(row["owner"]["start"].is_string() && row["child"]["start"].is_string());
+    row["finishedAt"] = Value::Null;
+    row["exitCode"] = Value::Null;
+    row["ledgerRecorded"] = json!(false);
+    row["processOutcome"] = json!("running");
+    f.put(".ajob/state.json", json!({"sample":{}}));
+    f.put(RECEIPTS, json!({"sample":[row]}));
+    (f, row)
+}
+
+#[test]
+fn interrupted_fire_is_held_until_a_manual_run_after_confirmed_exit() {
+    let (f, old) = interrupted_fixture();
+    let denied = outcome(&f, &["exec", "sample"], "interrupted");
+    assert_eq!(denied["coalescedInto"], old["runId"]);
+    f.reject(&["tick"]);
+    let interrupted = f.json(RECEIPTS)["sample"][0].clone();
+    assert_eq!(interrupted["processOutcome"], "interrupted");
+    assert_eq!(interrupted["ledgerRecorded"], false);
+    assert!(interrupted["finishedAt"].is_number());
+    assert_eq!(f.read("counter"), "ran\n");
+
+    // Fill the remainder with completed skips. The initial interruption
+    // survives eviction pressure even though the native processes have gone.
+    let mut rows = vec![interrupted.clone()];
+    for n in 1..100 {
+        let mut skip = denied.clone();
+        skip["runId"] = json!(format!("skip-{n}"));
+        rows.push(skip);
+    }
+    f.put(RECEIPTS, json!({"sample":rows}));
+    outcome(&f, &["exec", "sample"], "interrupted");
+    assert_eq!(f.json(RECEIPTS)["sample"][0], interrupted);
+    assert_eq!(f.call(&["run", "sample"])["exitCode"], 0);
+    assert_eq!(f.json(RECEIPTS)["sample"][0]["ledgerRecorded"], true);
+    assert_eq!(f.read("counter"), "ran\nran\n");
+    assert_eq!(f.call(&["tick"]), json!([]));
+}
+
+#[test]
+fn missing_or_unknown_identity_blocks_manual_replay() {
+    let (f, old) = interrupted_fixture();
+    for key in ["child", "owner"] {
+        for identity in [
+            Value::Null,
+            json!({"pid":123,"start":""}),
+            json!({"pid":0,"start":"unknown"}),
+        ] {
+            let mut row = old.clone();
+            row[key] = identity;
+            f.put(RECEIPTS, json!({"sample":[row]}));
+            let held = outcome(&f, &["run", "sample"], "skipped_active");
+            assert_eq!(held["coalescedInto"], old["runId"]);
+            assert_eq!(f.json(RECEIPTS)["sample"][0]["ledgerRecorded"], false);
+        }
+    }
+    assert_eq!(f.read("counter"), "ran\n");
+}
+
+#[test]
+fn disabled_receipts_do_not_overwrite_the_last_success() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    f.call(&["run", "explicit"]);
+    let before = f.read(".ajob/state.json");
+    f.write(
+        JOBS,
+        &f.read(JOBS)
+            .replace("[[jobs]]", "[[jobs]]\nenabled = false"),
+    );
+    outcome(&f, &["run", "explicit"], "disabled");
+    outcome(&f, &["exec", "explicit"], "disabled");
+    assert_eq!(f.read(".ajob/state.json"), before);
 }
