@@ -523,6 +523,8 @@ fn incoherent_or_incomplete_local_success_blocks_rollback_without_writes() {
     ] {
         let f = quick();
         f.apply(IMPORT);
+        // A recorded run since import, so the pair itself is judged.
+        manual(&f, 1, false);
         let mut states = f.json(".ajob/state.json");
         let row = states["sample"].as_object_mut().unwrap();
         row.remove("lastSuccessAt");
@@ -533,10 +535,7 @@ fn incoherent_or_incomplete_local_success_blocks_rollback_without_writes() {
         let out = f.command(&["rollback"]).output().unwrap();
         assert!(!out.status.success(), "{pair}");
         let message = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            message.contains("Rollback blocked for sample") && message.contains("Nothing changed"),
-            "{message}"
-        );
+        assert!(message.contains("incomplete or inconsistent"), "{message}");
         assert_eq!(f.durable(), before);
     }
 }
@@ -567,10 +566,12 @@ fn lost_reset_or_contradicted_local_state_blocks_rollback_without_writes() {
         let out = f.command(&["rollback"]).output().unwrap();
         assert!(!out.status.success(), "{damage}");
         let message = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            message.contains("Rollback blocked for sample") && message.contains("Nothing changed"),
-            "{damage}: {message}"
-        );
+        let expected = if damage == "remove job" {
+            "has no entry"
+        } else {
+            "does not match"
+        };
+        assert!(message.contains(expected), "{damage}: {message}");
         assert_eq!(f.durable(), before);
     }
 }
@@ -688,4 +689,32 @@ fn a_success_proven_by_a_maru_receipt_is_carried_on_immediate_rollback() {
         f.json(STATE),
         json!({"lastSuccessAt":4000000000u64,"lastSuccessFireAt":3999999999u64})
     );
+}
+
+#[test]
+fn journal_without_prepared_at_compares_every_recorded_run() {
+    for reset in [false, true] {
+        let f = quick();
+        f.apply(IMPORT);
+        let fire = scheduled_success(&f);
+        let mut journal = f.json(".ajob/recovery.json");
+        journal[0].as_object_mut().unwrap().remove("prepared_at");
+        f.put(".ajob/recovery.json", journal);
+        if !reset {
+            rollback_covers(&f, fire);
+            continue;
+        }
+        let mut states = f.json(".ajob/state.json");
+        states["sample"] = json!({});
+        f.put(".ajob/state.json", states);
+        let before = f.durable();
+        let out = f.command(&["rollback"]).output().unwrap();
+        assert!(!out.status.success());
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("older than its newest recorded run"),
+            "{message}"
+        );
+        assert_eq!(f.durable(), before);
+    }
 }

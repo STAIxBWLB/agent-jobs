@@ -389,7 +389,8 @@ impl Workspace {
                 .filter(|r| {
                     r.ledger_recorded
                         && (r.executed() || r.process_outcome == crate::runner::Outcome::Deferred)
-                        && change.prepared_at.is_some_and(|at| r.admitted_at >= at)
+                        // A journal from before prepared_at compares every recorded run.
+                        && change.prepared_at.is_none_or(|at| r.admitted_at >= at)
                 })
                 .filter_map(|r| r.finished_at)
                 .max();
