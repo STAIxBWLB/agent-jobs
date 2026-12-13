@@ -169,6 +169,7 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
                 contents: "legacy".into(),
                 observed: Some(legacy.jobs[0].clone()),
                 declaration_hash: None,
+                timer: None,
             });
         }
         let manifest = serde_json::to_vec(&legacy).unwrap();
@@ -199,12 +200,9 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
         let ran = crate::tick(&root, &Simulated).unwrap();
         assert_eq!(ran.len(), 1);
         let workspace = Workspace::lock(&root).unwrap();
-        let fire = workspace
-            .ledger()
-            .unwrap()
-            .scheduled_success("sample")
-            .unwrap()
-            .fire;
+        let fire = workspace.states().unwrap()["sample"]
+            .last_success_fire_at
+            .unwrap();
         assert!(!legacy_covers(
             &serde_json::from_str(initial).unwrap(),
             fire

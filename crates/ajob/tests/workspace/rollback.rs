@@ -366,16 +366,19 @@ fn rollback_keeps_the_legacy_runner_from_replaying_a_completed_fire() {
 }
 
 #[test]
-fn rollback_without_a_new_scheduled_success_restores_original_bytes() {
-    let f = Fixture::new();
-    f.put(
-        STATE,
-        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
-    );
+fn rollback_without_a_new_success_restores_original_bytes() {
+    let f = quick();
     let original = f.read(STATE);
     f.apply(IMPORT);
-    // A manual success alone does not prove the scheduled fire ran.
-    assert_eq!(f.call(&["run", "sample"])["exitCode"], 0);
+    // A failed manual run proves nothing.
+    f.write("fail", "");
+    assert!(
+        !f.command(&["run", "sample"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let preview = f.call(&["rollback"]);
     assert!(preview["carried_success"].is_null());
     f.call(&[
@@ -386,25 +389,182 @@ fn rollback_without_a_new_scheduled_success_restores_original_bytes() {
     assert_eq!(f.read(STATE), original);
 }
 
-#[test]
-fn rollback_refuses_a_success_whose_receipt_was_evicted() {
+/// The fixture job, made fast and switchable to fail through a `fail` file.
+fn quick() -> Fixture {
     let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["program"]["args"] =
+        json!(["-c", "test -f fail && exit 3; echo ran >> counter"]);
+    f.put(MARU, manifest.clone());
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        unit["observed"] = manifest["jobs"][0].clone();
+    }
+    f.put(SCHEDULER, scheduler);
     f.put(
         STATE,
-        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10,"unknown":"kept"}),
     );
-    f.apply(IMPORT);
-    assert_eq!(f.call(&["tick"])[0]["exitCode"], 0);
-    // Simulate history eviction: the local state keeps the pair, the ledger
-    // no longer holds the scheduled receipt that produced it.
-    f.put(RECEIPTS, json!({}));
-    let before = f.durable();
-    let out = f.command(&["rollback"]).output().unwrap();
-    assert!(!out.status.success());
-    let message = String::from_utf8_lossy(&out.stderr);
+    f
+}
+
+fn manual(f: &Fixture, times: usize, ok: bool) {
+    if ok {
+        let _ = fs::remove_file(f.root().join("fail"));
+    } else {
+        f.write("fail", "");
+    }
+    for _ in 0..times {
+        let out = f.command(&["run", "sample"]).output().unwrap();
+        assert_eq!(out.status.success(), ok);
+    }
+    let _ = fs::remove_file(f.root().join("fail"));
+}
+
+fn sources(f: &Fixture) -> Vec<String> {
+    f.json(RECEIPTS)["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["source"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Roll back and check the independent legacy decision for `fire`.
+fn rollback_covers(f: &Fixture, fire: u64) {
+    let preview = f.call(&["rollback"]);
+    assert_eq!(preview["carried_success"]["sample"], fire);
+    let confirm = [
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ];
+    assert_eq!(f.call(&confirm)["applied"], true);
+    let restored = f.json(STATE);
+    assert!(legacy_covers(&restored, fire), "same fire is skipped");
     assert!(
-        message.contains("receipt is no longer in the ledger"),
-        "{message}"
+        !legacy_covers(&restored, fire + 7 * 86400),
+        "next fire is admitted"
     );
-    assert_eq!(f.durable(), before);
+    assert_eq!(restored["unknown"], "kept");
+    assert_eq!(restored["agentEnabled"], true);
+}
+
+fn scheduled_success(f: &Fixture) -> u64 {
+    let ran = f.call(&["tick"]);
+    assert_eq!(ran[0]["exitCode"], 0);
+    f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn evicted_scheduled_success_is_still_carried_after_manual_failures() {
+    let f = quick();
+    f.apply(IMPORT);
+    let fire = scheduled_success(&f);
+    manual(&f, 100, false);
+    let rows = sources(&f);
+    assert_eq!(rows.len(), 100);
+    assert!(
+        rows.iter().all(|s| s == "manual"),
+        "scheduled receipt evicted"
+    );
+    rollback_covers(&f, fire);
+}
+
+#[test]
+fn manual_successes_after_a_scheduled_success_cover_the_same_fire() {
+    let f = quick();
+    f.apply(IMPORT);
+    let fire = scheduled_success(&f);
+    manual(&f, 100, true);
+    assert!(sources(&f).iter().all(|s| s == "manual"));
+    assert_eq!(
+        f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"],
+        fire
+    );
+    rollback_covers(&f, fire);
+}
+
+#[test]
+fn manual_only_success_and_a_manual_retry_cover_the_fire() {
+    let f = quick();
+    f.apply(IMPORT);
+    manual(&f, 1, true);
+    let fire = f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"]
+        .as_u64()
+        .unwrap();
+    assert!(sources(&f).iter().all(|s| s == "manual"));
+    rollback_covers(&f, fire);
+
+    // A failed scheduled run followed by a successful manual retry.
+    let f = quick();
+    f.apply(IMPORT);
+    f.write("fail", "");
+    assert!(!f.command(&["tick"]).output().unwrap().status.success());
+    let failed = f.json(RECEIPTS)["sample"][0]["scheduledFireAt"]
+        .as_u64()
+        .unwrap();
+    manual(&f, 1, true);
+    assert_eq!(
+        f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"],
+        failed
+    );
+    rollback_covers(&f, failed);
+}
+
+#[test]
+fn incoherent_or_incomplete_local_success_blocks_rollback_without_writes() {
+    for pair in [
+        json!({"lastSuccessFireAt":500}),
+        json!({"lastSuccessAt":500}),
+        json!({"lastSuccessAt":400,"lastSuccessFireAt":500}),
+    ] {
+        let f = quick();
+        f.apply(IMPORT);
+        let mut states = f.json(".ajob/state.json");
+        let row = states["sample"].as_object_mut().unwrap();
+        row.remove("lastSuccessAt");
+        row.remove("lastSuccessFireAt");
+        row.extend(pair.as_object().unwrap().clone());
+        f.put(".ajob/state.json", states);
+        let before = f.durable();
+        let out = f.command(&["rollback"]).output().unwrap();
+        assert!(!out.status.success(), "{pair}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("incomplete or inconsistent"), "{message}");
+        assert_eq!(f.durable(), before);
+    }
+}
+
+#[test]
+fn lost_reset_or_contradicted_local_state_blocks_rollback_without_writes() {
+    for damage in ["remove job", "empty pair", "older pair"] {
+        let f = quick();
+        f.apply(IMPORT);
+        let fire = scheduled_success(&f);
+        let mut states = f.json(".ajob/state.json");
+        match damage {
+            "remove job" => {
+                states.as_object_mut().unwrap().remove("sample");
+            }
+            "empty pair" => {
+                let row = states["sample"].as_object_mut().unwrap();
+                row.remove("lastSuccessAt");
+                row.remove("lastSuccessFireAt");
+            }
+            _ => {
+                states["sample"]["lastSuccessAt"] = json!(fire - 1);
+                states["sample"]["lastSuccessFireAt"] = json!(fire - 2);
+            }
+        }
+        f.put(".ajob/state.json", states);
+        let before = f.durable();
+        let out = f.command(&["rollback"]).output().unwrap();
+        assert!(!out.status.success(), "{damage}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("does not match"), "{damage}: {message}");
+        assert_eq!(f.durable(), before);
+    }
 }

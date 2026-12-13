@@ -1,7 +1,7 @@
 use crate::{
     Action, Workspace,
     model::*,
-    runner::{HISTORY_LIMIT, Ledger, Outcome, Receipt, RunState, Source},
+    runner::{HISTORY_LIMIT, Outcome, Receipt, RunState},
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
@@ -456,36 +456,31 @@ impl Migration {
         }
     }
 
+    /// The raw success pair in the original legacy state for `id`.
+    pub fn original_pair(&self, id: &str) -> anyhow::Result<(Option<u64>, Option<u64>)> {
+        let Some(update) = self.states.get(id) else {
+            return Ok((None, None));
+        };
+        let prior: RunState = serde_json::from_str(update.before.as_deref().unwrap_or("{}"))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Rollback blocked for {id}. The original Maru state cannot be read. Review the Maru job state before retrying."
+                )
+            })?;
+        Ok((prior.last_success_fire_at, prior.last_success_at))
+    }
+
     pub fn ids(&self) -> impl Iterator<Item = &String> {
         self.states.keys()
     }
 }
 
-/// A scheduled fire that ajob completed successfully, with its completion time.
+/// A fire covered by a successful ajob run, with its completion time.
 /// Ordered by fire, then completion, like the legacy success pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Carried {
     pub fire: u64,
     pub at: u64,
-}
-
-impl Ledger {
-    /// The latest provable scheduled success: a settled, ledger-recorded zero
-    /// exit for a calendar or recovery request. Manual runs, failures, skips
-    /// and uncertain rows never count.
-    pub(crate) fn scheduled_success(&self, id: &str) -> Option<Carried> {
-        self.rows(id)
-            .iter()
-            .filter(|r| r.source != Source::Manual && r.executed() && r.ok() && r.ledger_recorded)
-            .filter_map(|r| {
-                Some(Carried {
-                    fire: r.scheduled_fire_at?,
-                    at: r.finished_at?,
-                })
-            })
-            .filter(|c| c.at >= c.fire)
-            .max()
-    }
 }
 
 impl Replacement {
@@ -565,30 +560,5 @@ mod tests {
             let err = replacement(Some(prior)).carry("a", new).unwrap_err();
             assert!(err.to_string().contains("Rollback blocked for a"));
         }
-    }
-
-    #[test]
-    fn only_settled_scheduled_successes_are_carried() {
-        let row = |source: &str, outcome: &str, code: Option<i32>, recorded: bool, fire: u64| {
-            serde_json::json!({
-                "requestId":"r","runId":format!("{source}{fire}"),"source":source,"jobRevision":"j",
-                "scheduledFireAt":fire,"admittedAt":fire,"startedAt":fire,"finishedAt":fire + 5,
-                "processOutcome":outcome,"exitCode":code,"verificationOutcome":"notRequested",
-                "ledgerRecorded":recorded,"coalescedInto":null,"owner":null,"child":null
-            })
-        };
-        let ledger: Ledger = serde_json::from_value(serde_json::json!({"a":[
-            row("calendar", "exited", Some(0), true, 10),
-            row("manual", "exited", Some(0), true, 50),
-            row("recovery", "exited", Some(1), true, 60),
-            row("calendar", "exited", Some(0), false, 70),
-            row("calendar", "skipped_active", None, true, 80),
-        ]}))
-        .unwrap();
-        assert_eq!(
-            ledger.scheduled_success("a"),
-            Some(Carried { fire: 10, at: 15 })
-        );
-        assert_eq!(ledger.scheduled_success("b"), None);
     }
 }

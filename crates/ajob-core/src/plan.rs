@@ -53,8 +53,9 @@ struct Change {
     initial_state: String,
     // Journaled before rollback writes, so recovery keeps the evidence even
     // after the local state file has been restored.
+    // None until a rollback of this change starts.
     #[serde(default)]
-    carried: BTreeMap<String, Carried>,
+    carried: Option<BTreeMap<String, Carried>>,
 }
 
 impl Workspace {
@@ -283,7 +284,13 @@ impl Workspace {
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
         ensure!(
             match &change.migration {
-                Some(migration) => migration.matches(state, change.applied, &change.carried)?,
+                Some(migration) => {
+                    migration.matches(
+                        state,
+                        change.applied,
+                        &change.carried.clone().unwrap_or_default(),
+                    )?
+                }
                 None => change.declarations == state.declarations_hash()?,
             },
             "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
@@ -339,38 +346,61 @@ impl Workspace {
 
     // Newest provable scheduled success per migrated job, from the local
     // ledger or an earlier interrupted rollback of this change.
+    // The success ajob recorded for each migrated job, manual runs included,
+    // since both runners record the covered fire at admission. Once a
+    // rollback has started, the journaled result is final, so recovery after
+    // an interrupted write restores the same bytes.
     fn carry(&self, change: &Change) -> Result<BTreeMap<String, Carried>> {
+        if let Some(carried) = &change.carried {
+            return Ok(carried.clone());
+        }
         let Some(migration) = &change.migration else {
             return Ok(BTreeMap::new());
         };
-        let ledger = self.ledger()?;
         let states = self.states()?;
+        let ledger = self.ledger()?;
         let mut carried = BTreeMap::new();
         for id in migration.ids() {
-            let best = ledger
-                .scheduled_success(id)
-                .max(change.carried.get(id).copied());
-            // Local state can outlive its receipt after ledger eviction. Without
-            // the receipt ajob cannot tell a scheduled run from a manual one.
-            let recorded = states.get(id).and_then(|s| {
-                let (fire, at) = s.last_success_fire_at.zip(s.last_success_at)?;
-                (at >= fire).then_some(Carried { fire, at })
+            // The newest settled success still in the ledger must agree with
+            // the local state, which a lost or reset state file would not.
+            let receipt = ledger
+                .rows(id)
+                .iter()
+                .filter(|r| r.ok() && r.ledger_recorded)
+                .filter_map(|r| {
+                    let (fire, at) = r.scheduled_fire_at.zip(r.finished_at)?;
+                    (at >= fire).then_some(Carried { fire, at })
+                })
+                .max();
+            let local = states.get(id).map_or((None, None), |s| {
+                (s.last_success_fire_at, s.last_success_at)
             });
-            if let Some(pair) = recorded.filter(|pair| best.is_none_or(|b| b < *pair)) {
-                let explained = ledger.rows(id).iter().any(|r| {
-                    r.ok()
-                        && r.finished_at == Some(pair.at)
-                        && r.scheduled_fire_at == Some(pair.fire)
-                });
-                if !explained && migration.would_carry(id, pair)? {
-                    bail!(
-                        "Rollback blocked for {id}. ajob recorded a success for scheduled fire {} but its receipt is no longer in the ledger, so ajob cannot prove a scheduled run completed it. Rolling back now could let Maru repeat that fire. Retry rollback after the next scheduled run of {id} records a new receipt.",
-                        pair.fire
-                    );
-                }
+            let coherent = match local {
+                (Some(fire), Some(at)) if at >= fire => Some(Carried { fire, at }),
+                _ => None,
+            };
+            if let Some(receipt) = receipt
+                && coherent.is_none_or(|c| c < receipt)
+                && migration.would_carry(id, receipt)?
+            {
+                bail!(
+                    "Rollback blocked for {id}. A receipt shows a success covering fire {} that ajob's recorded job state does not match, so the state may have been lost or reset. Nothing changed. Review .ajob/state.json and the job's receipts before retrying.",
+                    receipt.fire
+                );
             }
-            if let Some(best) = best {
-                carried.insert(id.clone(), best);
+            let pair = local;
+            if pair == (None, None) || pair == migration.original_pair(id)? {
+                continue;
+            }
+            match pair {
+                (Some(fire), Some(at)) if at >= fire => {
+                    carried.insert(id.clone(), Carried { fire, at });
+                }
+                (fire, at) => bail!(
+                    "Rollback blocked for {id}. ajob recorded an incomplete or inconsistent success (covered fire {}, completed at {}), so it cannot prove which fire it covers. Nothing changed. Review .ajob/state.json and the job's receipts before retrying.",
+                    fire.map_or("missing".into(), |v| v.to_string()),
+                    at.map_or("missing".into(), |v| v.to_string()),
+                ),
             }
         }
         Ok(carried)
@@ -382,7 +412,7 @@ impl Workspace {
         if let Some(migration) = &change.migration {
             migration.carries(&carried)?;
         }
-        change.carried = carried;
+        change.carried = Some(carried);
         change.applied = false;
         self.save(RECOVERY, history)?;
         let change = history.pop().unwrap();
@@ -397,7 +427,7 @@ impl Workspace {
             self.restore(STATE, change.prior_state.as_deref())?;
         }
         if let Some(migration) = &change.migration {
-            migration.restore(self, &change.carried)?;
+            migration.restore(self, &change.carried.unwrap_or_default())?;
         }
         current.units = original.units;
         self.save(SCHEDULER, &current)?;
@@ -459,7 +489,7 @@ impl Snapshot {
             after,
             prior_state,
             initial_state: serde_json::to_string_pretty(&states)?,
-            carried: BTreeMap::new(),
+            carried: None,
             selected: plan.selected.clone(),
             applied: false,
             fingerprint: plan.fingerprint.clone(),
