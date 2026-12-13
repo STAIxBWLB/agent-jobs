@@ -718,3 +718,38 @@ fn journal_without_prepared_at_compares_every_recorded_run() {
         assert_eq!(f.durable(), before);
     }
 }
+
+#[test]
+fn lost_state_masked_by_later_failures_blocks_rollback() {
+    for damage in ["reset entry", "older copy"] {
+        let f = quick();
+        f.apply(IMPORT);
+        let imported = f.json(".ajob/state.json");
+        scheduled_success(&f);
+        // The state loses the success, then failures evict its receipt and
+        // move last_run_at past every recorded run.
+        let mut states = f.json(".ajob/state.json");
+        states["sample"] = match damage {
+            "reset entry" => json!({}),
+            _ => imported["sample"].clone(),
+        };
+        f.put(".ajob/state.json", states);
+        manual(&f, 100, false);
+        assert!(sources(&f).iter().all(|s| s == "manual"));
+        let before = f.durable();
+        let out = f.command(&["rollback"]).output().unwrap();
+        assert!(!out.status.success(), "{damage}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("history since import is full"),
+            "{damage}: {message}"
+        );
+        assert_eq!(f.durable(), before);
+        // A fresh successful run settles it and the fire is carried.
+        manual(&f, 1, true);
+        let fire = f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"]
+            .as_u64()
+            .unwrap();
+        rollback_covers(&f, fire);
+    }
+}

@@ -416,6 +416,22 @@ impl Workspace {
                     (at >= fire).then_some(Carried { fire, at })
                 })
                 .max();
+            // Once runs since import have been evicted, a success that a lost
+            // state file dropped leaves no trace. A pair still equal to the
+            // seed (or empty) is then ambiguous, so refuse rather than guess.
+            let rows = ledger.rows(id);
+            let evicted = rows.len() >= crate::runner::HISTORY_LIMIT
+                && rows
+                    .first()
+                    .is_some_and(|r| r.admitted_at >= change.prepared_at.unwrap_or(0));
+            if evicted
+                && (pair(local) == (None, None)
+                    || seeded.get(id).is_some_and(|seed| pair(local) == pair(seed)))
+            {
+                bail!(
+                    "Rollback blocked for {id}. Its receipt history since import is full, so ajob cannot prove no success was lost from its recorded job state. Nothing changed. Run {id} once successfully, then retry rollback."
+                );
+            }
             let local = pair(local);
             let coherent = match local {
                 (Some(fire), Some(at)) if at >= fire => Some(Carried { fire, at }),
