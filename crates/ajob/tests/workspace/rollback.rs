@@ -130,3 +130,49 @@ fn reimport_does_not_repeat_a_fire_completed_before_rollback() {
     assert_eq!(f.call(&["tick"]), json!([]));
     assert_eq!(f.read("counter"), "ran\n");
 }
+
+#[test]
+fn rollback_after_interruption_and_failed_retry_keeps_replay_protection() {
+    let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["program"]["args"] =
+        json!(["-c", "echo ran >> counter; sleep 0.2; exit 23"]);
+    f.put(MARU, manifest.clone());
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        unit["observed"] = manifest["jobs"][0].clone();
+    }
+    f.put(SCHEDULER, scheduler.clone());
+    f.apply(IMPORT);
+
+    // Simulate the launcher disappearing before it published the exit.
+    let mut lost = output(f.command(&["exec", "sample"]).output().unwrap());
+    assert_eq!(lost["exitCode"], 23);
+    lost["processOutcome"] = json!("running");
+    lost["finishedAt"] = Value::Null;
+    lost["exitCode"] = Value::Null;
+    lost["ledgerRecorded"] = json!(false);
+    f.put(RECEIPTS, json!({"sample":[lost]}));
+    f.put(".ajob/state.json", json!({"sample":{}}));
+    let retry = output(f.command(&["run", "sample"]).output().unwrap());
+    assert_eq!(retry["exitCode"], 23);
+    let history = f.json(RECEIPTS);
+    let prior = &history["sample"][0];
+    assert_eq!(prior["processOutcome"], "interrupted");
+    assert!(prior["finishedAt"].is_number());
+    assert_eq!(prior["ledgerRecorded"], false);
+    f.reject(&["doctor"]);
+
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+    assert_eq!(f.json(MARU), manifest);
+    assert!(!f.root().join(JOBS).exists());
+    assert_eq!(
+        serde_json::from_value::<Vec<ajob_core::Unit>>(f.json(SCHEDULER)["units"].clone()).unwrap(),
+        serde_json::from_value::<Vec<ajob_core::Unit>>(scheduler["units"].clone()).unwrap()
+    );
+    assert_eq!(f.json(RECEIPTS), history);
+    assert_eq!(f.apply(IMPORT)["applied"], true);
+    let denied = outcome(&f, &["exec", "sample"], "interrupted");
+    assert_eq!(denied["coalescedInto"], prior["runId"]);
+    assert_eq!(f.read("counter"), "ran\nran\n");
+}

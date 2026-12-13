@@ -414,6 +414,15 @@ impl Receipt {
             && self.child.as_ref().is_some_and(|p| !p.possibly_live())
     }
 
+    fn blocks_change(&self) -> bool {
+        // A finished interruption still guards its fire and stays in history.
+        // Transferring ownership only requires proof both processes are gone.
+        if self.process_outcome == Outcome::Interrupted && self.coalesced_into.is_none() {
+            return self.finished_at.is_none() || !self.confirmed_gone();
+        }
+        !self.settled()
+    }
+
     fn reconcile_owner(&mut self) {
         if matches!(self.process_outcome, Outcome::Running | Outcome::Admitted)
             && self.owner.as_ref().is_some_and(|p| !p.possibly_live())
@@ -437,12 +446,12 @@ impl Receipt {
 }
 
 impl Ledger {
-    pub fn unsettled(&self, id: &str) -> Option<&Receipt> {
-        self.rows(id).iter().find(|r| !r.settled())
+    pub fn change_blocker(&self, id: &str) -> Option<&Receipt> {
+        self.rows(id).iter().find(|r| r.blocks_change())
     }
 
     pub fn interrupted(&self, id: &str) -> bool {
-        self.unsettled(id).is_some()
+        self.rows(id).iter().any(|r| !r.settled())
     }
 }
 
@@ -493,9 +502,7 @@ impl Workspace {
     fn check_admission(&self, job: &Job, rows: &[Receipt], r: &mut Receipt) -> Result<()> {
         // A lost launcher cannot prove that its child exited. Unknown ownership
         // blocks even a manual request, regardless of the logical fire.
-        if let Some(active) = rows.iter().find(|p| {
-            !p.settled() && (p.process_outcome != Outcome::Interrupted || !p.confirmed_gone())
-        }) {
+        if let Some(active) = rows.iter().find(|p| p.blocks_change()) {
             r.guidance = active.missing_child_guidance();
             r.skip(Outcome::SkippedActive, Some(active));
             return Ok(());
@@ -573,12 +580,15 @@ mod tests {
         assert!(r.process_outcome == Outcome::Interrupted);
         assert!(r.finished_at.is_none());
         r.finished_at = Some(now());
+        assert!(r.blocks_change());
         r.ledger_recorded = true;
         assert!(!r.settled());
         r.child.as_mut().unwrap().start.clear();
         assert!(!r.settled());
+        assert!(r.blocks_change());
         r.child.as_mut().unwrap().start = "1:0".into();
         assert!(r.settled());
+        assert!(!r.blocks_change());
     }
 
     #[test]

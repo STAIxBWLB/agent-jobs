@@ -245,7 +245,7 @@ impl Workspace {
             "registrations changed, reconcile before rollback"
         );
         for id in &change.selected {
-            if let Some(row) = state.ledger.unsettled(id) {
+            if let Some(row) = state.ledger.change_blocker(id) {
                 let guidance = row.missing_child_guidance().unwrap_or(
                     "Check the active run and job logs. Retry rollback once the run has settled.",
                 );

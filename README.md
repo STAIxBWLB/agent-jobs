@@ -43,6 +43,7 @@ target/debug/ajob --workspace "$demo" install --id demo
 - Admission keeps up to 100 receipts per job in `.ajob/receipts.json`. It evicts settled skips before execution records, oldest first within each group, and refuses admission if it cannot make room. The success ledger in `.ajob/state.json` is separate from verification.
 - `status` separates confirmed jobs, deferred IDs and drift. `doctor` exits unsuccessfully for drift or missing evidence. Synthetic health evidence maps a job ID to its latest successful run ID under `health` in the scheduler inventory. Live health remains unverified.
 - Preview `rollback` to restore the most recent installation. Review the plan and repeat with its fingerprint. An unfinished journal blocks new mutations and runs until rollback. If declarations or registrations diverge, reconcile them before retrying. Keep the private recovery journal local because it can contain original unit payloads.
+- An interrupted run permits rollback once its receipt has a finish time and both the launcher and child are confirmed gone. A failed manual retry does not prevent rollback. The interruption remains in the receipt history to prevent automatic replay on reimport.
 - Rollback restores the original Maru state bytes, so Maru may run a fire that ajob completed after import. Reimport into ajob preserves the newer success evidence.
 
 ## Scope

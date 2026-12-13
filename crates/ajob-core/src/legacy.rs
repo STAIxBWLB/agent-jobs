@@ -176,7 +176,7 @@ impl Snapshot {
         id: &str,
         action: Action,
     ) -> std::result::Result<&Job, &'static str> {
-        if self.ledger.interrupted(id) {
+        if self.ledger.change_blocker(id).is_some() {
             return Err("active or interrupted run");
         }
         if action == Action::Import {

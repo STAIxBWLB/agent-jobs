@@ -108,3 +108,31 @@ fn repeated_skips_keep_execution_evidence_and_explain_missing_child_identity() {
     assert_eq!(kept[2]["runId"], "skip-4");
     assert_eq!(f.read("counter"), "ran\n");
 }
+
+#[test]
+fn a_finished_interruption_does_not_mask_a_later_ownership_hold() {
+    let (f, _) = interrupted_fixture();
+    outcome(&f, &["exec", "sample"], "interrupted");
+    let gone = f.json(RECEIPTS)["sample"][0].clone();
+    assert!(gone["finishedAt"].is_number());
+    let mut pending = gone.clone();
+    pending["runId"] = json!("later");
+    for field in ["owner", "child", "finishedAt"] {
+        let mut uncertain = pending.clone();
+        uncertain[field] = Value::Null;
+        f.put(RECEIPTS, json!({"sample":[gone, uncertain]}));
+        f.reject(&["rollback"]);
+        for action in ["install", "start"] {
+            assert_eq!(
+                f.call(&[action])["excluded"]["sample"],
+                "active or interrupted run"
+            );
+        }
+    }
+
+    f.put(RECEIPTS, json!({"sample":[gone]}));
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+    for action in ["install", "start"] {
+        assert_eq!(f.call(&[action])["selected"], json!(["sample"]));
+    }
+}
