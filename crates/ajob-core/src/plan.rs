@@ -245,10 +245,12 @@ impl Workspace {
             "registrations changed, reconcile before rollback"
         );
         for id in &change.selected {
-            ensure!(
-                !state.ledger.interrupted(id),
-                "interrupted job, reconcile before rollback"
-            );
+            if let Some(row) = state.ledger.unsettled(id) {
+                let guidance = row.missing_child_guidance().unwrap_or(
+                    "Check the active run and job logs. Retry rollback once the run has settled.",
+                );
+                bail!("Rollback blocked for {id}. {guidance}");
+            }
         }
         plan.selected.clone_from(&change.selected);
         plan.retire = expected
@@ -318,7 +320,12 @@ impl Snapshot {
                     .checked_state()
                     .map_err(anyhow::Error::msg)?
                     .run;
-                states.insert(id.clone(), seed);
+                match states.get_mut(id) {
+                    Some(current) => current.merge_legacy(seed),
+                    None => {
+                        states.insert(id.clone(), seed);
+                    }
+                }
             } else {
                 states.entry(id.clone()).or_insert_with(|| RunState {
                     install_baseline_at: Some(now()),

@@ -108,6 +108,9 @@ fn main() -> Result<ExitCode> {
             };
             let receipt = execute(&root, &LaunchAgent, id, source)?;
             print(&receipt)?;
+            if let Some(guidance) = receipt.guidance {
+                eprintln!("{id}: {guidance}");
+            }
             receipt.ok()
         }
         Command::Tick => {

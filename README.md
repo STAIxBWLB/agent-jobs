@@ -7,7 +7,7 @@ This J1 draft exercises job declarations, admission and recovery on macOS with a
 - Run `import maru` with an explicit `--workspace` and optionally repeat `--id` to restrict the selection. Inspect the units, exclusions and fingerprint. Only a matching `--confirm` applies the reviewed selection.
 - The preview reads schema 2 declarations from `.maru/jobs.json`. A job's `agentEnabled` value in `.maru/jobs-state/<id>.json` takes precedence over the declaration. Unreadable state, conflicting registrations, pending requests and uncertain runs hold the affected job for review. Disabled, retired and calendar reconciliation jobs stay out of the selection.
 - Confirmation retires the selected main and guard registrations, disables both legacy flags, writes `.ajob/jobs.toml` and carries over the last success and installation baseline before enabling replacements. The private journal records the original files. Keep it with the workspace for ownership checks and rollback.
-- An automatic request cannot replay an interrupted fire. Use `run` for an explicit retry once the launcher and child are both confirmed gone. Missing or uncertain process identity blocks the retry. A later successful run settles the interruption.
+- An automatic request cannot replay an interrupted fire. Use `run` for an explicit retry once the launcher and child are both confirmed gone. Missing or uncertain process identity blocks the retry. A later successful run settles the interruption. If the child identity is missing, wait for the launcher to finish. If the hold persists, review the process list, job logs and any external effects with the workspace owner. Keep the receipt intact.
 - Receipts distinguish `disabled`, `skipped_active`, `deduplicated` and `interrupted` from executed jobs. Any process exit records `exited` and its exit code. Log, spawn and wait errors record `failed`. Verification is separate from exit status.
 
 ## Check the workspace
@@ -40,9 +40,10 @@ target/debug/ajob --workspace "$demo" install --id demo
 - Use the same executable and workspace with `run demo` for manual execution or `exec demo` for a scheduler invocation. The workspace guard invokes `tick` for missedFire jobs. Recovery is sequential, so a long-running child delays later jobs in the same tick.
 - Relative commands and log directories resolve from the workspace. Arguments containing `/` or starting with `.` resolve there too, except flags and URLs. Leading `~` and `~/` expand against the home directory, including each colon-separated environment segment. The runner sets `WORKSPACE_CONFIG` to the workspace's `workspace.config.yaml`.
 - Child output appends to `stdout.log` and `stderr.log` in `logs.dir`. These private files (0600) can contain secrets. A log open failure, including a symlinked file, records a failed attempt without launching the program.
-- Admission keeps up to 100 receipts per job in `.ajob/receipts.json`. It removes the oldest finished rows already recorded in the ledger and refuses admission if it cannot make room. The success ledger in `.ajob/state.json` is separate from verification.
+- Admission keeps up to 100 receipts per job in `.ajob/receipts.json`. It evicts settled skips before execution records, oldest first within each group, and refuses admission if it cannot make room. The success ledger in `.ajob/state.json` is separate from verification.
 - `status` separates confirmed jobs, deferred IDs and drift. `doctor` exits unsuccessfully for drift or missing evidence. Synthetic health evidence maps a job ID to its latest successful run ID under `health` in the scheduler inventory. Live health remains unverified.
 - Preview `rollback` to restore the most recent installation. Review the plan and repeat with its fingerprint. An unfinished journal blocks new mutations and runs until rollback. If declarations or registrations diverge, reconcile them before retrying. Keep the private recovery journal local because it can contain original unit payloads.
+- Rollback restores the original Maru state bytes, so Maru may run a fire that ajob completed after import. Reimport into ajob preserves the newer success evidence.
 
 ## Scope
 

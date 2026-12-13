@@ -23,6 +23,26 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
+    // Rollback can leave newer execution evidence in either workspace ledger.
+    // Keep each fire paired with its own completion, even across long runs.
+    pub(crate) fn merge_legacy(&mut self, legacy: Self) {
+        let success = |s: &Self| {
+            let covered = s
+                .last_success_fire_at
+                .filter(|fire| s.last_success_at.is_some_and(|at| at >= *fire));
+            (covered, s.last_success_at)
+        };
+        if success(&legacy) > success(self) {
+            self.last_success_at = legacy.last_success_at;
+            self.last_success_fire_at = legacy.last_success_fire_at;
+        }
+        self.install_baseline_at = self.install_baseline_at.max(legacy.install_baseline_at);
+        if legacy.last_run_at > self.last_run_at {
+            self.last_run_at = legacy.last_run_at;
+            self.last_exit_code = legacy.last_exit_code;
+        }
+    }
+
     fn recovery_waiting(&self, at: u64, interval: u64) -> bool {
         self.last_run_at
             .is_some_and(|last| at.saturating_sub(last) < interval)
@@ -90,6 +110,9 @@ pub struct Receipt {
     pub coalesced_into: Option<String>,
     pub owner: Option<Identity>,
     pub child: Option<Identity>,
+    // Transient CLI guidance, never part of the persisted receipt.
+    #[serde(skip)]
+    pub guidance: Option<&'static str>,
 }
 
 impl Receipt {
@@ -115,6 +138,7 @@ impl Receipt {
             coalesced_into: None,
             owner: Some(owner),
             child: None,
+            guidance: None,
         })
     }
 }
@@ -168,13 +192,18 @@ impl Ledger {
     fn evictions(&self, id: &str) -> Result<Vec<usize>> {
         let rows = self.rows(id);
         let needed = rows.len().saturating_sub(HISTORY_LIMIT - 1);
-        let indices: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.settled())
-            .map(|(index, _)| index)
+        // Repeated skips must not displace the last execution evidence.
+        let mut indices: Vec<_> = [false, true]
+            .into_iter()
+            .flat_map(|executed| {
+                rows.iter().enumerate().filter_map(move |(i, row)| {
+                    (row.executed() == executed && row.settled()).then_some(i)
+                })
+            })
             .take(needed)
             .collect();
+        // The caller removes by descending index, independent of priority.
+        indices.sort_unstable();
         ensure!(
             indices.len() == needed,
             "receipt history full, reconcile unfinished runs"
@@ -266,7 +295,9 @@ fn run_admitted(
     // A transient running-write failure must not discard a known exit.
     let terminal = publish(&mut r).context("cannot publish terminal receipt");
     if let Err(error) = running {
-        terminal.with_context(|| format!("{error:#}"))?;
+        if let Err(final_error) = terminal {
+            anyhow::bail!("{error:#}. {final_error:#}");
+        }
         return Err(error);
     }
     terminal?;
@@ -314,6 +345,9 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
                     Outcome::Disabled => anyhow::bail!("job disabled"),
                     Outcome::Deduplicated => anyhow::bail!("fire already covered"),
                     Outcome::Interrupted | Outcome::SkippedActive => {
+                        if let Some(guidance) = receipt.guidance {
+                            anyhow::bail!("active or interrupted job. {guidance}");
+                        }
                         anyhow::bail!("active or interrupted job")
                     }
                     _ => Ok(receipt),
@@ -362,6 +396,18 @@ impl Receipt {
             }
     }
 
+    pub(crate) fn missing_child_guidance(&self) -> Option<&'static str> {
+        let may_have_spawned = matches!(
+            self.process_outcome,
+            Outcome::Admitted | Outcome::Running | Outcome::Interrupted
+        );
+        (may_have_spawned && self.child.is_none()).then_some(concat!(
+            "Missing child identity. Wait for the launcher to finish. ",
+            "If the hold persists, review the job logs and process list ",
+            "with the workspace owner before retrying. Do not clear the receipt."
+        ))
+    }
+
     fn confirmed_gone(&self) -> bool {
         self.owner.as_ref().is_some_and(|p| !p.possibly_live())
             && self.child.as_ref().is_some_and(|p| !p.possibly_live())
@@ -390,8 +436,12 @@ impl Receipt {
 }
 
 impl Ledger {
+    pub fn unsettled(&self, id: &str) -> Option<&Receipt> {
+        self.rows(id).iter().find(|r| !r.settled())
+    }
+
     pub fn interrupted(&self, id: &str) -> bool {
-        self.rows(id).iter().any(|r| !r.settled())
+        self.unsettled(id).is_some()
     }
 }
 
@@ -445,6 +495,7 @@ impl Workspace {
         if let Some(active) = rows.iter().find(|p| {
             !p.settled() && (p.process_outcome != Outcome::Interrupted || !p.confirmed_gone())
         }) {
+            r.guidance = active.missing_child_guidance();
             r.skip(Outcome::SkippedActive, Some(active));
             return Ok(());
         }
@@ -568,6 +619,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reimport_keeps_success_pairs_separate_from_the_last_attempt_and_baseline() {
+        let mut state = RunState {
+            install_baseline_at: Some(20),
+            last_success_fire_at: Some(40),
+            last_success_at: Some(60),
+            last_run_at: Some(100),
+            last_exit_code: Some(1),
+        };
+        state.merge_legacy(RunState {
+            install_baseline_at: Some(30),
+            last_success_fire_at: Some(35),
+            last_success_at: Some(90),
+            last_run_at: Some(90),
+            last_exit_code: Some(0),
+        });
+        assert_eq!(state.last_success_fire_at, Some(40));
+        assert_eq!(state.last_success_at, Some(60));
+        assert_eq!(state.last_run_at, Some(100));
+        assert_eq!(state.last_exit_code, Some(1));
+        assert_eq!(state.install_baseline_at, Some(30));
+        state.merge_legacy(RunState {
+            last_success_at: Some(110),
+            last_success_fire_at: Some(120),
+            ..RunState::default()
+        });
+        assert!(state.covers(40));
+        assert!(!state.covers(41));
     }
 
     #[test]

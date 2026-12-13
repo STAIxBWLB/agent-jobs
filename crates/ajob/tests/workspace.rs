@@ -1197,3 +1197,72 @@ fn disabled_receipts_do_not_overwrite_the_last_success() {
     outcome(&f, &["exec", "explicit"], "disabled");
     assert_eq!(f.read(".ajob/state.json"), before);
 }
+
+#[test]
+fn reimport_does_not_repeat_a_fire_completed_before_rollback() {
+    let f = Fixture::new();
+    f.apply(IMPORT);
+    let first = f.call(&["tick"]);
+    assert_eq!(first[0]["exitCode"], 0);
+    let success = f.json(".ajob/state.json")["sample"].clone();
+    f.apply(&["rollback"]);
+    assert!(!f.root().join(STATE).exists());
+    f.apply(IMPORT);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert_eq!(f.read("counter"), "ran\n");
+    assert_eq!(f.json(".ajob/state.json")["sample"], success);
+
+    // A later Maru fire must also win over older local evidence.
+    f.apply(&["rollback"]);
+    f.put(
+        STATE,
+        json!({"lastSuccessAt":4000000000u64, "lastSuccessFireAt":3999999999u64}),
+    );
+    f.apply(IMPORT);
+    let merged = f.json(".ajob/state.json")["sample"].clone();
+    assert_eq!(merged["lastSuccessAt"], 4000000000u64);
+    assert_eq!(merged["lastSuccessFireAt"], 3999999999u64);
+    assert_eq!(f.call(&["tick"]), json!([]));
+    assert_eq!(f.read("counter"), "ran\n");
+}
+
+#[test]
+fn repeated_skips_keep_execution_evidence_and_explain_missing_child_identity() {
+    let (f, mut pending) = interrupted_fixture();
+    pending["child"] = Value::Null;
+    let mut success = pending.clone();
+    success["processOutcome"] = json!("exited");
+    success["exitCode"] = json!(0);
+    success["finishedAt"] = success["startedAt"].clone();
+    success["runId"] = json!("previous-success");
+    success["ledgerRecorded"] = json!(true);
+    let mut rows = vec![success.clone(), pending.clone()];
+    for i in 2..100 {
+        let mut skip = success.clone();
+        skip["processOutcome"] = json!("skipped_active");
+        skip["runId"] = json!(format!("skip-{i}"));
+        skip["coalescedInto"] = pending["runId"].clone();
+        skip["exitCode"] = Value::Null;
+        skip["startedAt"] = Value::Null;
+        rows.push(skip);
+    }
+    f.put(RECEIPTS, json!({"sample":rows}));
+    for args in [&["run", "sample"][..], &["tick"], &["rollback"]] {
+        let out = f.command(args).output().unwrap();
+        check_redaction(&out);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("child identity") && error.contains("logs"),
+            "{error}"
+        );
+    }
+    let history = f.json(RECEIPTS);
+    let kept = history["sample"].as_array().unwrap();
+    assert_eq!(kept.len(), 100);
+    assert_eq!(kept[0], success);
+    assert_eq!(kept[1]["runId"], pending["runId"]);
+    assert_eq!(kept[1]["ledgerRecorded"], false);
+    assert_eq!(kept[2]["runId"], "skip-4");
+    assert_eq!(f.read("counter"), "ran\n");
+}
