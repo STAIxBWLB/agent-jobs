@@ -1,0 +1,321 @@
+use crate::{Workspace, digest, runner::Ledger};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub(crate) const JOBS: &str = ".ajob/jobs.toml";
+pub(crate) const MARU: &str = ".maru/jobs.json";
+pub(crate) const SCHEDULER: &str = ".ajob/scheduler.json";
+pub(crate) const LEDGER: &str = ".ajob/receipts.json";
+
+pub trait Renderer {
+    fn render(&self, root: &Path, job: Option<&Job>) -> Result<Unit>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Owner {
+    Maru,
+    External,
+    Ajob,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Unit {
+    pub id: String,
+    pub label: String,
+    pub owner: Owner,
+    #[serde(default)]
+    pub guard: bool,
+    pub active: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    pub contents: String,
+    // Normalized job observed by the scheduler adapter for legacy units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<Job>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_hash: Option<String>,
+}
+
+impl Unit {
+    pub fn replacement(
+        id: &str,
+        label: String,
+        contents: String,
+        job: Option<&Job>,
+    ) -> Result<Self> {
+        Ok(Self {
+            id: id.into(),
+            label,
+            contents,
+            owner: Owner::Ajob,
+            guard: job.is_none(),
+            active: true,
+            disabled: false,
+            observed: None,
+            declaration_hash: job.map(digest).transpose()?,
+        })
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Scheduler {
+    pub units: Vec<Unit>,
+    #[serde(default)]
+    pub health: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fail_activation: Option<String>,
+}
+
+impl Scheduler {
+    pub(crate) fn for_id(&self, id: &str) -> Vec<&Unit> {
+        self.units.iter().filter(|u| u.id == id).collect()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let mut labels = BTreeSet::new();
+        for unit in &self.units {
+            ensure!(
+                (unit.id == "guard" || valid_id(&unit.id))
+                    && !unit.label.is_empty()
+                    && labels.insert(&unit.label),
+                "invalid ID, duplicate or empty unit label"
+            );
+            ensure!(
+                unit.id != "guard" || (unit.guard && unit.owner == Owner::Ajob),
+                "reserved guard ID"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Files {
+    pub maru: Option<String>,
+    pub jobs: Option<String>,
+    pub scheduler: String,
+}
+
+pub(crate) struct Snapshot {
+    pub files: Files,
+    pub legacy: Jobs,
+    pub jobs: Jobs,
+    pub scheduler: Scheduler,
+    pub ledger: Ledger,
+    pub evidence: BTreeMap<String, crate::legacy::Evidence>,
+}
+
+impl Workspace {
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+        let files = Files {
+            scheduler: self
+                .read(SCHEDULER)?
+                .context("supply a simulated .ajob/scheduler.json")?,
+            jobs: self.read(JOBS)?,
+            maru: self.read(MARU)?,
+        };
+        let scheduler: Scheduler = serde_json::from_str(&files.scheduler)
+            .map_err(|_| anyhow::anyhow!("invalid simulated scheduler inventory"))?;
+        scheduler.validate()?;
+        let legacy = match &files.maru {
+            Some(text) => serde_json::from_str(text)
+                .map_err(|_| anyhow::anyhow!("invalid schema 2 declarations"))?,
+            None => Jobs::default(),
+        };
+        let jobs = match &files.jobs {
+            Some(text) => {
+                toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid .ajob/jobs.toml"))?
+            }
+            None => Jobs::default(),
+        };
+        legacy.validate()?;
+        jobs.validate()?;
+        let evidence = self.evidence(&legacy);
+        let ledger = self.ledger()?;
+        Ok(Snapshot {
+            files,
+            legacy,
+            jobs,
+            scheduler,
+            ledger,
+            evidence,
+        })
+    }
+}
+
+impl Snapshot {
+    pub fn ids(&self) -> BTreeSet<String> {
+        self.legacy
+            .jobs
+            .iter()
+            .chain(&self.jobs.jobs)
+            .map(|j| &j.id)
+            .chain(self.scheduler.units.iter().map(|u| &u.id))
+            .chain(self.scheduler.health.keys())
+            .chain(self.ledger.keys())
+            .filter(|id| *id != "guard")
+            .cloned()
+            .collect()
+    }
+
+    pub fn check_legacy(&self, root: &Path, job: &Job, owner: Owner) -> Option<&'static str> {
+        let units = self.scheduler.for_id(&job.id);
+        let mains: Vec<_> = units.iter().filter(|u| !u.guard).collect();
+        if !self.check_labels(root, job, owner)
+            || mains.len() != 1
+            || units.len() > 2
+            || units.iter().any(|u| {
+                u.owner != owner || !u.active || u.disabled || u.contents.trim().is_empty()
+            })
+        {
+            return Some("missing, duplicate or conflicting registration");
+        }
+        if mains[0].observed.as_ref() != Some(job)
+            || units
+                .iter()
+                .any(|u| u.guard && u.observed.as_ref() != Some(job))
+        {
+            return Some("registered command, schedule or guard differs");
+        }
+        None
+    }
+
+    pub fn guard_ok(&self, expected: &Unit) -> bool {
+        self.scheduler.for_id("guard") == [expected]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Jobs {
+    pub schema: u32,
+    pub jobs: Vec<Job>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            schema: 2,
+            jobs: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Job {
+    pub id: String,
+    pub agent_id: Option<String>,
+    pub legacy_schedule_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub retired: bool,
+    pub program: Program,
+    pub schedule: Schedule,
+    pub logs: Logs,
+    // Explicit ownership needed to take over a separately registered schedule.
+    pub external_label: Option<String>,
+    pub external_guard: Option<String>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Logs {
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Schedule {
+    pub hour: u8,
+    pub minute: u8,
+    #[serde(default)]
+    pub days_of_week: Vec<u8>,
+    #[serde(default)]
+    pub recovery_interval_seconds: u64,
+    #[serde(default)]
+    pub recovery_mode: Mode,
+    #[serde(default)]
+    pub run_at_load: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[default]
+    Repeat,
+    MissedFire,
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "guard"
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl Jobs {
+    pub(crate) fn get(&self, id: &str) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.schema == 2, "only schema 2 declarations are supported");
+        let mut seen = BTreeSet::new();
+        for j in &self.jobs {
+            ensure!(
+                valid_id(&j.id) && seen.insert(&j.id),
+                "invalid, duplicate or reserved job ID"
+            );
+            ensure!(
+                !j.program.command.trim().is_empty(),
+                "missing program for {}",
+                j.id
+            );
+            ensure!(
+                j.external_label.is_some() || j.external_guard.is_none(),
+                "external guard requires an explicit owner"
+            );
+            let s = &j.schedule;
+            let mut days = BTreeSet::new();
+            ensure!(
+                s.hour < 24
+                    && s.minute < 60
+                    && s.days_of_week.iter().all(|d| *d <= 6 && days.insert(d)),
+                "invalid calendar for {}",
+                j.id
+            );
+            ensure!(
+                s.recovery_mode != Mode::MissedFire || s.recovery_interval_seconds > 0,
+                "missedFire requires a positive interval"
+            );
+        }
+        Ok(())
+    }
+}
