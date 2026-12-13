@@ -306,3 +306,7 @@ fn two_jobs() -> Fixture {
     f.put(SCHEDULER, scheduler);
     f
 }
+
+#[cfg(unix)]
+mod limits;
+mod timers;

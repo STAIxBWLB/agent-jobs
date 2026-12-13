@@ -1,0 +1,114 @@
+//! dot starts the admitted command in its own process group. That command,
+//! not the outer launcher, owns the receipt and enforces the payload deadline.
+use super::*;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+pub(super) type Ticket = [u8; 32];
+
+// Only the digest goes into the receipt. The one-use ticket travels through
+// stdin to the admitted supervisor, never through argv or the environment.
+pub(super) fn issue(receipt: &mut Receipt, scheduler: &Scheduler, id: &str) -> Result<Ticket> {
+    let mut ticket = [0; 32];
+    getrandom::fill(&mut ticket).map_err(|_| anyhow::anyhow!("cannot issue admission ticket"))?;
+    receipt.run_id = binding(receipt, &ticket, scheduler, id)?;
+    Ok(ticket)
+}
+
+fn binding(r: &Receipt, ticket: &Ticket, scheduler: &Scheduler, id: &str) -> Result<String> {
+    digest(&(
+        &r.owner,
+        ticket,
+        scheduler.for_id(id),
+        scheduler.for_id("guard"),
+    ))
+}
+
+fn deferred(root: &Path, id: &str, ticket: Ticket) -> Result<bool> {
+    let (read, mut write) = std::io::pipe()?;
+    write.write_all(&ticket)?;
+    drop(write);
+    let output = Command::new("dot")
+        .current_dir(root)
+        .args(["admit", "--json", "--wait", "0s", "--"])
+        .arg(std::env::current_exe()?)
+        .arg("--workspace")
+        .arg(root)
+        .args(["supervise", "--", id])
+        .stdin(read)
+        .stderr(Stdio::null())
+        .output()?;
+    // dot also exits 75 for a payload exit of 75. Only a real deferral
+    // produces this stdout record. Never echo diagnostics or wrapper output.
+    Ok(output.status.code() == Some(75)
+        && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .is_ok_and(|v| v["outcome"] == "deferred"))
+}
+
+pub(super) fn launch(root: &Path, id: &str, mut r: Receipt, ticket: Ticket) -> Result<Receipt> {
+    let deferred = deferred(root, id, ticket).unwrap_or(false);
+    let lock = Workspace::lock(root)?;
+    let ledger = lock.ledger()?;
+    let row = ledger
+        .rows(id)
+        .iter()
+        .find(|row| row.run_id == r.run_id)
+        .context("admission receipt missing")?;
+    if row.finished_at.is_some() && row.ledger_recorded {
+        return Ok(row.clone());
+    }
+    // A lost wrapper cannot publish over a supervisor or its live payload.
+    ensure!(
+        row.process_outcome == Outcome::Admitted && row.owner == r.owner,
+        "admitted supervisor interrupted, check status and job logs"
+    );
+    r.finished_at = Some(now());
+    r.process_outcome = if deferred {
+        Outcome::Deferred
+    } else {
+        Outcome::Failed
+    };
+    if deferred {
+        r.exit_code = Some(75);
+    }
+    lock.publish(id, &mut r)?;
+    Ok(r)
+}
+
+#[doc(hidden)]
+pub fn supervise(root: &Path, id: &str) -> Result<u8> {
+    let mut ticket = [0u8; 32];
+    std::io::stdin().read_exact(&mut ticket)?;
+    let lock = Workspace::lock(root)?;
+    lock.check_recovery()?;
+    let state = lock.snapshot()?;
+    let job = state.jobs.get(id).context("missing admitted job")?;
+    let mut r = state
+        .ledger
+        .rows(id)
+        .iter()
+        .find(|r| {
+            r.process_outcome == Outcome::Admitted
+                && binding(r, &ticket, &state.scheduler, id).is_ok_and(|key| key == r.run_id)
+        })
+        .context("no matching admission")?
+        .clone();
+    ensure!(
+        job.heavy == Some(true)
+            && state.hold(job).is_none()
+            && digest(job)? == r.job_revision
+            && r.owner.as_ref().is_some_and(Identity::possibly_live),
+        "admission changed"
+    );
+    r.owner = Some(Identity::read(std::process::id()).context("missing supervisor identity")?);
+    lock.publish(id, &mut r)?;
+    let root = lock.root().to_path_buf();
+    drop(lock);
+    let result = run_admitted(&root, job, r, |receipt| {
+        Workspace::lock(&root)?.publish(id, receipt)
+    })?;
+    Ok(result
+        .exit_code
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(1))
+}

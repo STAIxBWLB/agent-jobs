@@ -52,6 +52,7 @@ fn interrupted_import_recovers_after_every_durable_publication() {
                     label: format!("com.maru.job.{prefix}{}.{}", job.id, &hash[..8]),
                     guard: !prefix.is_empty(),
                     contents: "legacy".into(),
+                    timer: None,
                     observed: Some(job.clone()),
                     declaration_hash: None,
                 });

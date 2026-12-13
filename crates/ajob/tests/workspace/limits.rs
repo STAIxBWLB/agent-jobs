@@ -1,0 +1,261 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+const INSTALL: &[&str] = &["--scheduler", "systemd", "install"];
+const EXEC: &[&str] = &["--scheduler", "systemd", "exec", "explicit"];
+const TICK: &[&str] = &["--scheduler", "systemd", "tick"];
+
+// dot's admitted command gets a process group of its own. Forward stdin
+// unchanged and keep the wrapper's JSON streams separate from the payload.
+const DOT: &str = r#"#!/usr/bin/python3
+import json, os, subprocess, sys, time
+assert sys.argv[1:6] == ["admit","--json","--wait","0s","--"]
+assert "TOKEN" not in os.environ
+with open("calls","a") as f:
+    f.write("admit\n")
+mode = os.environ.get("STUB_MODE")
+if mode == "defer":
+    print(json.dumps({"outcome":"deferred","reason":"fixture-secret-do-not-log"}))
+    sys.exit(75)
+if mode == "broken":
+    print("fixture-secret-do-not-log", file=sys.stderr)
+    sys.exit(75)
+if mode == "edit":
+    from pathlib import Path
+    path = Path(".ajob/jobs.toml")
+    path.write_text(path.read_text().replace("Synthetic limited job", "Changed"))
+if mode == "drift":
+    from pathlib import Path
+    path = Path(".ajob/scheduler.json")
+    data = json.loads(path.read_text())
+    data["units"][0]["active"] = False
+    path.write_text(json.dumps(data))
+if mode == "slow":
+    time.sleep(1.2)
+rc = subprocess.call(sys.argv[6:], preexec_fn=os.setpgrp)
+print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
+sys.exit(rc)
+"#;
+
+const ASUITE: &str = r#"#!/bin/sh
+set -eu
+[ "$1" = secrets ] && [ "$2" = exec ] && [ "$3" = --env ] &&
+[ "$4" = "OTHER=sample/value" ] && [ "$5" = --env ] &&
+[ "$6" = "TOKEN=sample/vars#KEY" ] && [ "$7" = -- ] || exit 91
+shift 7
+echo secrets >> calls
+export TOKEN=fixture-secret-do-not-log
+exec "$@"
+"#;
+
+fn fixture(heavy: bool, body: &str) -> Fixture {
+    configured(
+        heavy,
+        body,
+        r#", recoveryMode = "missedFire", recoveryIntervalSeconds = 30"#,
+    )
+}
+
+fn configured(heavy: bool, body: &str, recovery: &str) -> Fixture {
+    let f = standalone("payload");
+    fs::create_dir(f.root().join("bin")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nset -eu\n[ \"$TOKEN\" = {SECRET} ] || exit 93\necho payload >> calls\n{body}\n"
+    );
+    for (path, text) in [
+        ("bin/dot", DOT),
+        ("bin/asuite", ASUITE),
+        ("payload", &script),
+    ] {
+        f.write(path, text);
+        fs::set_permissions(f.root().join(path), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    f.write(JOBS,&format!(r#"schema = 2
+[[jobs]]
+id = "explicit"
+title = "Synthetic limited job"
+heavy = {heavy}
+timeoutSeconds = 1
+program = {{ command = "payload", secretEnv = {{ TOKEN = "sample/vars#KEY", OTHER = "sample/value" }} }}
+schedule = {{ cron = "0 0 * * *", timeZone = "UTC"{recovery} }}
+logs = {{ dir = "logs" }}
+"#));
+    f.put(".ajob/state.json", json!({"explicit":{}}));
+    let plan = f.apply(INSTALL);
+    assert_eq!(plan["selected"], json!(["explicit"]));
+    assert_eq!(
+        plan["environment_keys"]["explicit"],
+        json!(["OTHER", "TOKEN"])
+    );
+    assert!(!plan.to_string().contains("sample/vars"));
+    assert!(!f.root().join("calls").exists());
+    f
+}
+
+fn invoke(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Value {
+    let out = f
+        .command(args)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .env("STUB_MODE", mode)
+        .output()
+        .unwrap();
+    check_redaction(&out);
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for file in [
+        SCHEDULER,
+        ".ajob/recovery.json",
+        RECEIPTS,
+        ".ajob/state.json",
+    ] {
+        assert!(!f.read(file).contains(SECRET), "{file}");
+    }
+    output(out)
+}
+
+#[test]
+fn deferred_fire_skips_secrets_payload_and_later_recovery() {
+    let f = fixture(true, "exit 0");
+    let rows = invoke(&f, TICK, "defer", false);
+    let row = &rows[0];
+    assert_eq!(row["processOutcome"], "deferred");
+    assert_eq!(row["exitCode"], 75);
+    assert_eq!(row["ledgerRecorded"], true);
+    assert!(row["child"].is_null() && row["startedAt"].is_null());
+    assert!(!f.root().join("logs").exists());
+    let mut state = f.json(".ajob/state.json");
+    assert!(state["explicit"]["lastSuccessAt"].is_null());
+    state["explicit"]["lastRunAt"] = json!(1);
+    f.put(".ajob/state.json", state);
+    assert_eq!(invoke(&f, TICK, "pass", true), json!([]));
+    assert_eq!(
+        invoke(&f, EXEC, "pass", false)["processOutcome"],
+        "deduplicated"
+    );
+    assert_eq!(f.read("calls"), "admit\n");
+}
+
+#[test]
+fn payload_exit_75_is_an_exit_and_bad_wrapper_output_is_a_failure() {
+    let f = fixture(true, "exit 75");
+    let row = invoke(&f, EXEC, "pass", false);
+    assert_eq!(row["processOutcome"], "exited");
+    assert_eq!(row["exitCode"], 75);
+    assert!(row["startedAt"].is_number());
+    assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
+    assert_eq!(f.json(RECEIPTS)["explicit"][0], row);
+    let f = fixture(true, "exit 0");
+    assert_eq!(
+        invoke(&f, EXEC, "broken", false)["processOutcome"],
+        "failed"
+    );
+    assert_eq!(f.read("calls"), "admit\n");
+}
+
+#[test]
+fn admission_wait_is_outside_timeout_and_private_output_stays_in_logs() {
+    let f = fixture(true, "echo \"$TOKEN\"; echo \"$TOKEN\" >&2");
+    let row = invoke(&f, EXEC, "slow", true);
+    assert_eq!(row["exitCode"], 0);
+    assert!(row["startedAt"].as_u64().unwrap() > row["admittedAt"].as_u64().unwrap());
+    assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
+    for log in ["logs/stdout.log", "logs/stderr.log"] {
+        assert_eq!(f.read(log).trim(), SECRET);
+    }
+    f.call(&["--scheduler", "systemd", "status"]);
+}
+
+#[test]
+fn timeout_reaps_payload_and_stops_term_ignoring_grandchild() {
+    for heavy in [false, true] {
+        let f = fixture(
+            heavy,
+            r#"trap '' TERM
+echo $$ > parent.pid
+/bin/sleep 12 &
+echo $! > grandchild.pid
+wait"#,
+        );
+        let row = invoke(&f, EXEC, "pass", false);
+        assert_eq!(row["processOutcome"], "timed_out");
+        assert!(row["exitCode"].is_null() && row["finishedAt"].is_number());
+        assert_eq!(row["ledgerRecorded"], true);
+        assert_eq!(f.json(RECEIPTS)["explicit"][0], row);
+        assert_eq!(
+            f.read("calls"),
+            if heavy {
+                "admit\nsecrets\npayload\n"
+            } else {
+                "secrets\npayload\n"
+            }
+        );
+        for file in ["parent.pid", "grandchild.pid"] {
+            let pid = f.read(file).trim().parse::<u32>().unwrap();
+            let ps = Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .output()
+                .unwrap();
+            let status = String::from_utf8_lossy(&ps.stdout);
+            assert!(
+                status.trim().is_empty() || status.trim().starts_with('Z'),
+                "{file} {status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_secret_bindings_or_timeout_fail_before_writes() {
+    let f = standalone("/usr/bin/true");
+    let original = f.read(JOBS);
+    for binding in [
+        "TOKEN = 'bad id'",
+        "TOKEN = 'sample/vars#'",
+        "'1bad' = 'sample'",
+        "TOKEN = '../bad'",
+    ] {
+        f.write(
+            JOBS,
+            &format!("{original}\n[jobs.program.secretEnv]\n{binding}\n"),
+        );
+        let before = f.durable();
+        f.reject(INSTALL);
+        assert_eq!(before, f.durable());
+    }
+    f.write(
+        JOBS,
+        &original.replace("[[jobs]]", "[[jobs]]\ntimeoutSeconds = 0"),
+    );
+    f.reject(INSTALL);
+}
+
+#[test]
+fn changed_admission_never_resolves_secrets_or_executes() {
+    for mode in ["edit", "drift"] {
+        let f = fixture(true, "exit 0");
+        let row = invoke(&f, EXEC, mode, false);
+        assert_eq!(row["processOutcome"], "failed");
+        assert!(row["child"].is_null());
+        assert_eq!(f.read("calls"), "admit\n");
+    }
+}
+
+#[test]
+fn calendar_deferral_is_not_retried_by_a_second_automatic_request() {
+    let f = configured(true, "exit 0", "");
+    assert_eq!(
+        invoke(&f, EXEC, "defer", false)["processOutcome"],
+        "deferred"
+    );
+    assert_eq!(
+        invoke(&f, EXEC, "pass", false)["processOutcome"],
+        "deduplicated"
+    );
+    assert_eq!(f.read("calls"), "admit\n");
+}

@@ -1,4 +1,4 @@
-use crate::Job;
+use crate::{Job, Program};
 use std::{
     fs::{self, File},
     io,
@@ -68,7 +68,23 @@ pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
     let stdout = open_log(&logs.join("stdout.log"))?;
     let stderr = open_log(&logs.join("stderr.log"))?;
 
-    let mut command = Command::new(job_path(root, &home, &job.program.command));
+    let payload = job_path(root, &home, &job.program.command);
+    let mut command = if job.program.secret_env.is_empty() {
+        Command::new(payload)
+    } else {
+        let mut wrapper = Command::new("asuite");
+        wrapper.args(["secrets", "exec"]);
+        for (key, reference) in &job.program.secret_env {
+            wrapper.arg("--env").arg(format!("{key}={reference}"));
+        }
+        wrapper.arg("--").arg(payload);
+        wrapper
+    };
+    #[cfg(unix)]
+    if job.timeout_seconds.is_some() {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
         .current_dir(root)
         .args(job.program.args.iter().map(|arg| job_arg(root, &home, arg)))
@@ -90,4 +106,74 @@ pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
         command.env("MARU_SCHEDULED_JOB_ID", &job.id);
     }
     command.spawn()
+}
+
+pub(crate) fn validate_secrets(program: &Program) -> anyhow::Result<()> {
+    let key = |s: &str| {
+        let mut bytes = s.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    for (name, reference) in &program.secret_env {
+        let (id, valid_key) = reference
+            .split_once('#')
+            .map_or((reference.as_str(), true), |(id, field)| (id, key(field)));
+        let segments = id.split('/');
+        let valid_id = segments.clone().count() <= 4
+            && segments.into_iter().all(|segment| {
+                let mut bytes = segment.bytes();
+                let base = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+                bytes.next().is_some_and(base)
+                    && bytes.all(|b| base(b) || matches!(b, b'.' | b'_' | b'-'))
+            });
+        anyhow::ensure!(
+            key(name) && !program.env.contains_key(name) && valid_key && valid_id,
+            "invalid or conflicting secret binding"
+        );
+    }
+    Ok(())
+}
+
+// None is a timeout. An exit without a numeric status is still a real exit.
+pub(crate) fn wait(
+    mut child: Child,
+    seconds: Option<u64>,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let Some(seconds) = seconds else {
+        return child.wait().map(Some);
+    };
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let limit = Duration::from_secs(seconds);
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            return Ok(Some(exit));
+        }
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+    #[cfg(unix)]
+    {
+        // The group leader is our unreaped child, so its PID cannot be reused.
+        // Kill the entire payload group, including descendants ignoring TERM.
+        let group = i32::try_from(child.id()).map_err(io::Error::other)?;
+        // SAFETY: process_group(0) made this child leader of a distinct group.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    child.kill()?;
+    child.wait()?;
+    Ok(None)
 }

@@ -1,6 +1,7 @@
 mod launchd;
+mod systemd;
 
-use ajob_core::{Action, Source, Workspace, execute, tick};
+use ajob_core::{Action, Job, Renderer, Source, Unit, Workspace, execute, tick};
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use launchd::LaunchAgent;
@@ -11,8 +12,25 @@ use std::{path::PathBuf, process::ExitCode};
 struct Cli {
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
+    #[arg(long, global = true, value_enum, default_value = "launchd")]
+    scheduler: Scheduler,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum Scheduler {
+    Launchd,
+    Systemd,
+}
+
+impl Renderer for Scheduler {
+    fn render(&self, root: &std::path::Path, job: Option<&Job>) -> Result<Unit> {
+        match self {
+            Self::Launchd => LaunchAgent.render(root, job),
+            Self::Systemd => systemd::render(root, job),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -31,6 +49,18 @@ enum Command {
         id: String,
     },
     Exec {
+        id: String,
+    },
+    /// Calendar occurrences strictly after a Unix timestamp, in seconds.
+    Next {
+        id: String,
+        #[arg(long)]
+        after: u64,
+        #[arg(long, default_value_t = 5)]
+        count: usize,
+    },
+    #[command(hide = true)]
+    Supervise {
         id: String,
     },
     Tick,
@@ -68,7 +98,7 @@ fn main() -> Result<ExitCode> {
     let change = |action, selection: Selection| {
         let workspace = Workspace::lock(&root)?;
         print(&workspace.change(
-            &LaunchAgent,
+            &cli.scheduler,
             action,
             &selection.ids,
             selection.confirm.as_deref(),
@@ -106,17 +136,24 @@ fn main() -> Result<ExitCode> {
             } else {
                 Source::Calendar
             };
-            let receipt = execute(&root, &LaunchAgent, id, source)?;
+            let receipt = execute(&root, &cli.scheduler, id, source)?;
             print(&receipt)?;
             if let Some(guidance) = receipt.guidance {
                 eprintln!("{id}: {guidance}");
             }
             receipt.ok()
         }
+        Command::Next { id, after, count } => {
+            print(&Workspace::lock(&root)?.next_runs(&id, after, count)?)?;
+            true
+        }
+        Command::Supervise { id } => {
+            return Ok(ajob_core::supervise(&root, &id)?.into());
+        }
         Command::Tick => {
             let mut receipts = Vec::new();
             let mut ok = true;
-            for job in tick(&root, &LaunchAgent)? {
+            for job in tick(&root, &cli.scheduler)? {
                 match job.result {
                     Ok(receipt) => {
                         if !receipt.ok() {
@@ -138,7 +175,7 @@ fn main() -> Result<ExitCode> {
             ok
         }
         Command::Status | Command::Doctor => {
-            let report = Workspace::lock(&root)?.status(&LaunchAgent)?;
+            let report = Workspace::lock(&root)?.status(&cli.scheduler)?;
             print(&report)?;
             matches!(cli.command, Command::Status) || report.healthy()
         }

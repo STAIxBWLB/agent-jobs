@@ -6,6 +6,7 @@ mod legacy;
 mod model;
 mod plan;
 mod runner;
+mod schedule;
 
 pub use health::*;
 pub use model::*;
