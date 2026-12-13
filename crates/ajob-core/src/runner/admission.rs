@@ -46,7 +46,7 @@ fn deferred(root: &Path, id: &str, ticket: Ticket) -> Result<bool> {
 }
 
 pub(super) fn launch(root: &Path, id: &str, mut r: Receipt, ticket: Ticket) -> Result<Receipt> {
-    let deferred = deferred(root, id, ticket).unwrap_or(false);
+    let admission = deferred(root, id, ticket);
     let lock = Workspace::lock(root)?;
     let ledger = lock.ledger()?;
     let row = ledger
@@ -63,13 +63,16 @@ pub(super) fn launch(root: &Path, id: &str, mut r: Receipt, ticket: Ticket) -> R
         "admitted supervisor interrupted, check status and job logs"
     );
     r.finished_at = Some(now());
-    r.process_outcome = if deferred {
-        Outcome::Deferred
-    } else {
-        Outcome::Failed
-    };
-    if deferred {
+    if matches!(admission, Ok(true)) {
+        r.process_outcome = Outcome::Deferred;
         r.exit_code = Some(75);
+    } else {
+        r.process_outcome = Outcome::Failed;
+        r.guidance = Some(concat!(
+            "Payload not started. Check that dot is installed and on the PATH ",
+            "the scheduler gives ajob, then run 'dot admit status'. ",
+            "Check for changes to the job declaration or registration."
+        ));
     }
     lock.publish(id, &mut r)?;
     Ok(r)

@@ -155,7 +155,7 @@ impl Workspace {
     fn record(&self, id: &str, receipt: &mut Receipt) -> Result<()> {
         let mut states = self.states()?;
         let state = states.entry(id.into()).or_default();
-        if receipt.process_outcome == Outcome::Deferred {
+        if receipt.process_outcome == Outcome::Deferred && receipt.source != Source::Manual {
             state.last_deferred_fire_at = receipt.scheduled_fire_at;
         }
         state.last_run_at = receipt.finished_at;

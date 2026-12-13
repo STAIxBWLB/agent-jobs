@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 const INSTALL: &[&str] = &["--scheduler", "systemd", "install"];
 const EXEC: &[&str] = &["--scheduler", "systemd", "exec", "explicit"];
+const RUN: &[&str] = &["--scheduler", "systemd", "run", "explicit"];
 const TICK: &[&str] = &["--scheduler", "systemd", "tick"];
 
 // dot's admitted command gets a process group of its own. Forward stdin
@@ -93,6 +94,10 @@ logs = {{ dir = "logs" }}
 }
 
 fn invoke(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Value {
+    output(invoke_output(f, args, mode, success))
+}
+
+fn invoke_output(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Output {
     let out = f
         .command(args)
         .env_clear()
@@ -116,7 +121,26 @@ fn invoke(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Value {
     ] {
         assert!(!f.read(file).contains(SECRET), "{file}");
     }
-    output(out)
+    out
+}
+
+fn admission_failure(f: &Fixture, args: &[&str], mode: &str) {
+    let out = invoke_output(f, args, mode, false);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("Payload not started")
+            && error.contains("dot is installed")
+            && error.contains("PATH")
+            && error.contains("scheduler")
+            && error.contains("dot admit status"),
+        "{error}"
+    );
+    let value = output(out);
+    let row = if args == TICK { &value[0] } else { &value };
+    assert_eq!(row["processOutcome"], "failed");
+    assert!(row["child"].is_null() && row["startedAt"].is_null());
+    assert!(row.get("guidance").is_none());
+    assert_eq!(row, &f.json(RECEIPTS)["explicit"][0]);
 }
 
 #[test]
@@ -151,11 +175,38 @@ fn payload_exit_75_is_an_exit_and_bad_wrapper_output_is_a_failure() {
     assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
     assert_eq!(f.json(RECEIPTS)["explicit"][0], row);
     let f = fixture(true, "exit 0");
-    assert_eq!(
-        invoke(&f, EXEC, "broken", false)["processOutcome"],
-        "failed"
-    );
+    admission_failure(&f, EXEC, "broken");
     assert_eq!(f.read("calls"), "admit\n");
+}
+
+#[test]
+fn missing_dot_reports_scheduler_path_guidance_before_launch() {
+    for args in [RUN, TICK] {
+        let f = fixture(true, "exit 0");
+        fs::remove_file(f.root().join("bin/dot")).unwrap();
+        admission_failure(&f, args, "pass");
+        assert!(!f.root().join("calls").exists());
+    }
+}
+
+#[test]
+fn manual_deferral_preserves_the_previous_automatic_fire_and_leaves_the_current_one_due() {
+    let f = fixture(true, "exit 0");
+    f.put(
+        ".ajob/state.json",
+        json!({"explicit":{"lastDeferredFireAt":1}}),
+    );
+    let manual = invoke(&f, RUN, "defer", false);
+    assert_eq!(manual["processOutcome"], "deferred");
+    assert_eq!(
+        f.json(".ajob/state.json")["explicit"]["lastDeferredFireAt"],
+        1
+    );
+    let automatic = invoke(&f, EXEC, "pass", true);
+    assert_eq!(automatic["scheduledFireAt"], manual["scheduledFireAt"]);
+    assert_eq!(automatic["source"], "calendar");
+    assert_eq!(automatic["exitCode"], 0);
+    assert_eq!(f.read("calls"), "admit\nadmit\nsecrets\npayload\n");
 }
 
 #[test]
@@ -239,9 +290,7 @@ fn invalid_secret_bindings_or_timeout_fail_before_writes() {
 fn changed_admission_never_resolves_secrets_or_executes() {
     for mode in ["edit", "drift"] {
         let f = fixture(true, "exit 0");
-        let row = invoke(&f, EXEC, mode, false);
-        assert_eq!(row["processOutcome"], "failed");
-        assert!(row["child"].is_null());
+        admission_failure(&f, EXEC, mode);
         assert_eq!(f.read("calls"), "admit\n");
     }
 }

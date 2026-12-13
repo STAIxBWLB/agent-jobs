@@ -157,10 +157,14 @@ fn main() -> Result<ExitCode> {
                 match job.result {
                     Ok(receipt) => {
                         if !receipt.ok() {
-                            eprintln!(
-                                "{}: recovery failed, see receipt {}",
-                                job.id, receipt.run_id
-                            );
+                            if let Some(guidance) = receipt.guidance {
+                                eprintln!("{}: {guidance}", job.id);
+                            } else {
+                                eprintln!(
+                                    "{}: recovery failed, see receipt {}",
+                                    job.id, receipt.run_id
+                                );
+                            }
                             ok = false;
                         }
                         receipts.push(receipt);
