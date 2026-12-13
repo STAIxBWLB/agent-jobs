@@ -533,7 +533,10 @@ fn incoherent_or_incomplete_local_success_blocks_rollback_without_writes() {
         let out = f.command(&["rollback"]).output().unwrap();
         assert!(!out.status.success(), "{pair}");
         let message = String::from_utf8_lossy(&out.stderr);
-        assert!(message.contains("incomplete or inconsistent"), "{message}");
+        assert!(
+            message.contains("Rollback blocked for sample") && message.contains("Nothing changed"),
+            "{message}"
+        );
         assert_eq!(f.durable(), before);
     }
 }
@@ -564,7 +567,10 @@ fn lost_reset_or_contradicted_local_state_blocks_rollback_without_writes() {
         let out = f.command(&["rollback"]).output().unwrap();
         assert!(!out.status.success(), "{damage}");
         let message = String::from_utf8_lossy(&out.stderr);
-        assert!(message.contains("does not match"), "{damage}: {message}");
+        assert!(
+            message.contains("Rollback blocked for sample") && message.contains("Nothing changed"),
+            "{damage}: {message}"
+        );
         assert_eq!(f.durable(), before);
     }
 }
@@ -584,4 +590,102 @@ fn unreadable_original_state_in_the_journal_blocks_rollback_without_writes() {
         assert!(message.contains("cannot be read"), "{bad}: {message}");
         assert_eq!(f.durable(), before);
     }
+}
+
+#[test]
+fn lost_state_after_eviction_blocks_rollback_at_preview_and_confirmation() {
+    for damage in ["delete file", "remove entry", "reset entry", "older copy"] {
+        let f = quick();
+        f.apply(IMPORT);
+        let imported = f.read(".ajob/state.json");
+        scheduled_success(&f);
+        manual(&f, 100, false);
+        assert!(sources(&f).iter().all(|s| s == "manual"), "success evicted");
+        let fingerprint = f.call(&["rollback"])["fingerprint"].clone();
+        let mut states = f.json(".ajob/state.json");
+        match damage {
+            "delete file" => fs::remove_file(f.root().join(".ajob/state.json")).unwrap(),
+            "remove entry" => {
+                states.as_object_mut().unwrap().remove("sample");
+                f.put(".ajob/state.json", states);
+            }
+            "reset entry" => {
+                states["sample"] = json!({});
+                f.put(".ajob/state.json", states);
+            }
+            _ => f.write(".ajob/state.json", &imported),
+        }
+        let before = f.durable();
+        for args in [
+            &["rollback"][..],
+            &["rollback", "--confirm", fingerprint.as_str().unwrap()],
+        ] {
+            let out = f.command(args).output().unwrap();
+            assert!(!out.status.success(), "{damage}");
+            let message = String::from_utf8_lossy(&out.stderr);
+            assert!(message.contains("lost or reset"), "{damage}: {message}");
+            assert_eq!(f.durable(), before, "{damage}");
+        }
+    }
+}
+
+#[test]
+fn failed_import_activation_restores_the_original_despite_newer_receipts() {
+    let f = quick();
+    f.apply(IMPORT);
+    scheduled_success(&f);
+    f.apply(&["rollback"]);
+    // Maru state older than the receipts ajob still holds.
+    f.put(
+        STATE,
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
+    );
+    let original = f.read(STATE);
+    let mut scheduler = f.json(SCHEDULER);
+    scheduler["failActivation"] = json!("sample");
+    f.put(SCHEDULER, scheduler);
+    let units = f.json(SCHEDULER)["units"].clone();
+    let preview = f.call(IMPORT);
+    let out = f
+        .command(&[
+            "import",
+            "maru",
+            "--confirm",
+            preview["fingerprint"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(message.contains("restored previous state"), "{message}");
+    assert_eq!(f.read(STATE), original);
+    assert_eq!(
+        serde_json::from_value::<Vec<ajob_core::Unit>>(f.json(SCHEDULER)["units"].clone()).unwrap(),
+        serde_json::from_value::<Vec<ajob_core::Unit>>(units).unwrap()
+    );
+    assert!(f.json(".ajob/recovery.json").as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_success_proven_by_a_maru_receipt_is_carried_on_immediate_rollback() {
+    let f = Fixture::new();
+    f.put(
+        ".maru/jobs-state/sample.receipts.json",
+        json!([{"requestId":"req","runId":"maru","source":"calendar","jobRevision":"old",
+            "scheduledFireAt":3999999999u64,"admittedAt":3999999999u64,"finishedAt":4000000000u64,
+            "verificationOutcome":"opaque","processOutcome":"exited","exitCode":0,"ledgerRecorded":true}]),
+    );
+    assert!(!f.root().join(STATE).exists());
+    f.apply(IMPORT);
+    let preview = f.call(&["rollback"]);
+    assert_eq!(preview["carried_success"]["sample"], 3999999999u64);
+    f.call(&[
+        "rollback",
+        "--confirm",
+        preview["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(
+        f.json(STATE),
+        json!({"lastSuccessAt":4000000000u64,"lastSuccessFireAt":3999999999u64})
+    );
 }

@@ -56,6 +56,9 @@ struct Change {
     // None until a rollback of this change starts.
     #[serde(default)]
     carried: Option<BTreeMap<String, Carried>>,
+    // When the change was prepared. Receipts admitted since then ran under it.
+    #[serde(default)]
+    prepared_at: Option<u64>,
 }
 
 impl Workspace {
@@ -344,8 +347,6 @@ impl Workspace {
         Ok(())
     }
 
-    // Newest provable scheduled success per migrated job, from the local
-    // ledger or an earlier interrupted rollback of this change.
     // The success ajob recorded for each migrated job, manual runs included,
     // since both runners record the covered fire at admission. Once a
     // rollback has started, the journaled result is final, so recovery after
@@ -361,10 +362,48 @@ impl Workspace {
         if let Some(carried) = &change.carried {
             return Ok(carried.clone());
         }
+        // An unapplied change admitted no run (check_recovery blocks them), so
+        // recovery from a failed activation restores the original unchanged.
+        if !change.applied {
+            return Ok(BTreeMap::new());
+        }
         let states = self.states()?;
+        let seeded: States = serde_json::from_str(&change.initial_state)?;
         let ledger = self.ledger()?;
         let mut carried = BTreeMap::new();
         for id in migration.ids() {
+            let lost = |what: &str| {
+                anyhow::anyhow!(
+                    "Rollback blocked for {id}. ajob's recorded job state {what}, so it may have been lost or reset and cannot prove which fire the job last completed. Nothing changed. Restore .ajob/state.json from the latest copy, or review it against the job's receipts, before retrying."
+                )
+            };
+            // Import always writes an entry for each migrated job.
+            let Some(local) = states.get(id) else {
+                return Err(lost("has no entry for this job"));
+            };
+            let pair = |s: &crate::runner::RunState| (s.last_success_fire_at, s.last_success_at);
+            // Every receipt that reached record() since import moved last_run_at.
+            let last_recorded = ledger
+                .rows(id)
+                .iter()
+                .filter(|r| {
+                    r.ledger_recorded
+                        && (r.executed() || r.process_outcome == crate::runner::Outcome::Deferred)
+                        && change.prepared_at.is_some_and(|at| r.admitted_at >= at)
+                })
+                .filter_map(|r| r.finished_at)
+                .max();
+            match last_recorded {
+                Some(finished) if local.last_run_at.is_none_or(|run| run < finished) => {
+                    return Err(lost("is older than its newest recorded run"));
+                }
+                // With no run since import nothing may change the seeded pair.
+                // After a run, record() may legitimately write a lower pair.
+                None if seeded.get(id).is_some_and(|seed| pair(local) != pair(seed)) => {
+                    return Err(lost("differs from the state written at import"));
+                }
+                _ => {}
+            }
             // The newest settled success still in the ledger must agree with
             // the local state, which a lost or reset state file would not.
             let receipt = ledger
@@ -376,9 +415,7 @@ impl Workspace {
                     (at >= fire).then_some(Carried { fire, at })
                 })
                 .max();
-            let local = states.get(id).map_or((None, None), |s| {
-                (s.last_success_fire_at, s.last_success_at)
-            });
+            let local = pair(local);
             let coherent = match local {
                 (Some(fire), Some(at)) if at >= fire => Some(Carried { fire, at }),
                 _ => None,
@@ -494,6 +531,7 @@ impl Snapshot {
             prior_state,
             initial_state: serde_json::to_string_pretty(&states)?,
             carried: None,
+            prepared_at: Some(now()),
             selected: plan.selected.clone(),
             applied: false,
             fingerprint: plan.fingerprint.clone(),
