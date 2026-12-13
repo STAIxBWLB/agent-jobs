@@ -351,12 +351,16 @@ impl Workspace {
     // rollback has started, the journaled result is final, so recovery after
     // an interrupted write restores the same bytes.
     fn carry(&self, change: &Change) -> Result<BTreeMap<String, Carried>> {
-        if let Some(carried) = &change.carried {
-            return Ok(carried.clone());
-        }
         let Some(migration) = &change.migration else {
             return Ok(BTreeMap::new());
         };
+        // Never restore original legacy state that the runner could not read.
+        for id in migration.ids() {
+            migration.original_pair(id)?;
+        }
+        if let Some(carried) = &change.carried {
+            return Ok(carried.clone());
+        }
         let states = self.states()?;
         let ledger = self.ledger()?;
         let mut carried = BTreeMap::new();

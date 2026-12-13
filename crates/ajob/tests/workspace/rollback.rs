@@ -568,3 +568,20 @@ fn lost_reset_or_contradicted_local_state_blocks_rollback_without_writes() {
         assert_eq!(f.durable(), before);
     }
 }
+
+#[test]
+fn unreadable_original_state_in_the_journal_blocks_rollback_without_writes() {
+    for bad in ["{bad", "[1]", r#"{"lastSuccessAt":"x"}"#] {
+        let f = quick();
+        f.apply(IMPORT);
+        let mut journal = f.json(".ajob/recovery.json");
+        journal[0]["migration"]["states"]["sample"]["before"] = json!(bad);
+        f.put(".ajob/recovery.json", journal);
+        let before = f.durable();
+        let out = f.command(&["rollback"]).output().unwrap();
+        assert!(!out.status.success(), "{bad}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("cannot be read"), "{bad}: {message}");
+        assert_eq!(f.durable(), before);
+    }
+}

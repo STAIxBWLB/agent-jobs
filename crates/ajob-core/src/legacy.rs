@@ -461,12 +461,16 @@ impl Migration {
         let Some(update) = self.states.get(id) else {
             return Ok((None, None));
         };
-        let prior: RunState = serde_json::from_str(update.before.as_deref().unwrap_or("{}"))
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Rollback blocked for {id}. The original Maru state cannot be read. Review the Maru job state before retrying."
-                )
-            })?;
+        let unreadable = || {
+            anyhow::anyhow!(
+                "Rollback blocked for {id}. The original Maru state in the recovery journal cannot be read, so restoring it could break the legacy runner. Nothing changed. Review the journal and the Maru job state before retrying."
+            )
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(update.before.as_deref().unwrap_or("{}"))
+                .map_err(|_| unreadable())?;
+        ensure!(value.is_object(), unreadable());
+        let prior: RunState = serde_json::from_value(value).map_err(|_| unreadable())?;
         Ok((prior.last_success_fire_at, prior.last_success_at))
     }
 
