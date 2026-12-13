@@ -57,7 +57,7 @@ fn fixture(heavy: bool, body: &str) -> Fixture {
     )
 }
 
-fn configured(heavy: bool, body: &str, recovery: &str) -> Fixture {
+fn declared(heavy: bool, body: &str, recovery: &str) -> Fixture {
     let f = standalone("payload");
     fs::create_dir(f.root().join("bin")).unwrap();
     let script = format!(
@@ -82,6 +82,11 @@ schedule = {{ cron = "0 0 * * *", timeZone = "UTC"{recovery} }}
 logs = {{ dir = "logs" }}
 "#));
     f.put(".ajob/state.json", json!({"explicit":{}}));
+    f
+}
+
+fn configured(heavy: bool, body: &str, recovery: &str) -> Fixture {
+    let f = declared(heavy, body, recovery);
     let plan = f.apply(INSTALL);
     assert_eq!(plan["selected"], json!(["explicit"]));
     assert_eq!(
@@ -95,6 +100,22 @@ logs = {{ dir = "logs" }}
 
 fn invoke(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Value {
     output(invoke_output(f, args, mode, success))
+}
+
+fn deferred(f: &Fixture, args: &[&str]) -> Value {
+    let out = invoke_output(f, args, "defer", false);
+    assert_eq!(out.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        message.contains("deferred") && !message.contains("failed"),
+        "{message}"
+    );
+    assert_eq!(
+        message.contains("will not be retried automatically"),
+        args != RUN
+    );
+    assert_eq!(message.contains("manually"), args != RUN);
+    output(out)
 }
 
 fn invoke_output(f: &Fixture, args: &[&str], mode: &str, success: bool) -> Output {
@@ -146,7 +167,7 @@ fn admission_failure(f: &Fixture, args: &[&str], mode: &str) {
 #[test]
 fn deferred_fire_skips_secrets_payload_and_later_recovery() {
     let f = fixture(true, "exit 0");
-    let rows = invoke(&f, TICK, "defer", false);
+    let rows = deferred(&f, TICK);
     let row = &rows[0];
     assert_eq!(row["processOutcome"], "deferred");
     assert_eq!(row["exitCode"], 75);
@@ -168,7 +189,9 @@ fn deferred_fire_skips_secrets_payload_and_later_recovery() {
 #[test]
 fn payload_exit_75_is_an_exit_and_bad_wrapper_output_is_a_failure() {
     let f = fixture(true, "exit 75");
-    let row = invoke(&f, EXEC, "pass", false);
+    let out = invoke_output(&f, EXEC, "pass", false);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("deferred"));
+    let row = output(out);
     assert_eq!(row["processOutcome"], "exited");
     assert_eq!(row["exitCode"], 75);
     assert!(row["startedAt"].is_number());
@@ -196,7 +219,7 @@ fn manual_deferral_preserves_the_previous_automatic_fire_and_leaves_the_current_
         ".ajob/state.json",
         json!({"explicit":{"lastDeferredFireAt":1}}),
     );
-    let manual = invoke(&f, RUN, "defer", false);
+    let manual = deferred(&f, RUN);
     assert_eq!(manual["processOutcome"], "deferred");
     assert_eq!(
         f.json(".ajob/state.json")["explicit"]["lastDeferredFireAt"],
@@ -207,6 +230,36 @@ fn manual_deferral_preserves_the_previous_automatic_fire_and_leaves_the_current_
     assert_eq!(automatic["source"], "calendar");
     assert_eq!(automatic["exitCode"], 0);
     assert_eq!(f.read("calls"), "admit\nadmit\nsecrets\npayload\n");
+}
+
+#[test]
+fn job_path_cannot_supply_the_secret_wrapper() {
+    for heavy in [false, true] {
+        let f = declared(heavy, r#"[ "$PATH" = "$HOME/job-bin" ]"#, "");
+        fs::create_dir(f.root().join("home/job-bin")).unwrap();
+        let fake = "home/job-bin/asuite";
+        f.write(fake, "#!/bin/sh\necho wrong-wrapper >> calls\nexit 92\n");
+        fs::set_permissions(f.root().join(fake), fs::Permissions::from_mode(0o700)).unwrap();
+        f.write(
+            JOBS,
+            &f.read(JOBS).replace(
+                "secretEnv =",
+                r#"env = { PATH = "~/job-bin" }, secretEnv ="#,
+            ),
+        );
+        f.apply(INSTALL);
+
+        let row = invoke(&f, RUN, "pass", true);
+        assert_eq!(row["exitCode"], 0);
+        let calls = if heavy { "admit\n" } else { "" };
+        assert_eq!(f.read("calls"), format!("{calls}secrets\npayload\n"));
+
+        fs::remove_file(f.root().join("bin/asuite")).unwrap();
+        let missing = invoke(&f, RUN, "pass", false);
+        assert_eq!(missing["processOutcome"], "failed");
+        assert!(missing["child"].is_null() && missing["startedAt"].is_null());
+        assert_eq!(f.read("calls"), format!("{calls}secrets\npayload\n{calls}"));
+    }
 }
 
 #[test]
@@ -298,10 +351,7 @@ fn changed_admission_never_resolves_secrets_or_executes() {
 #[test]
 fn calendar_deferral_is_not_retried_by_a_second_automatic_request() {
     let f = configured(true, "exit 0", "");
-    assert_eq!(
-        invoke(&f, EXEC, "defer", false)["processOutcome"],
-        "deferred"
-    );
+    assert_eq!(deferred(&f, EXEC)["processOutcome"], "deferred");
     assert_eq!(
         invoke(&f, EXEC, "pass", false)["processOutcome"],
         "deduplicated"

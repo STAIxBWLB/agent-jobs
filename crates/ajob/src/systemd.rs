@@ -72,14 +72,16 @@ pub fn render(root: &Path, job: Option<&Job>) -> Result<Unit> {
     let action = if let Some(job) = job {
         timer.push_str(&calendar(job)?);
         let schedule = &job.schedule;
+        let interval = schedule.recovery_interval_seconds;
+        let repeat = schedule.recovery_mode == Mode::Repeat && interval > 0;
         if schedule.run_at_load {
             timer.push_str("OnActiveSec=1s\n");
+        } else if repeat {
+            // OnUnitActiveSec has no reference point until the service first runs.
+            timer.push_str(&format!("OnActiveSec={interval}s\n"));
         }
-        if schedule.recovery_mode == Mode::Repeat && schedule.recovery_interval_seconds > 0 {
-            timer.push_str(&format!(
-                "OnUnitActiveSec={}s\n",
-                schedule.recovery_interval_seconds
-            ));
+        if repeat {
+            timer.push_str(&format!("OnUnitActiveSec={interval}s\n"));
         }
         format!("exec -- {id}")
     } else {

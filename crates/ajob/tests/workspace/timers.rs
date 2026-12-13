@@ -128,6 +128,64 @@ fn service_and_timer_are_one_confirmed_registration() {
 }
 
 #[test]
+fn repeat_and_missed_fire_triggers_match_launchd() {
+    for (mode, load, interval, triggers) in [
+        ("repeat", false, 0, ""),
+        ("repeat", true, 0, "OnActiveSec=1s\n"),
+        (
+            "repeat",
+            false,
+            90,
+            "OnActiveSec=90s\nOnUnitActiveSec=90s\n",
+        ),
+        ("repeat", true, 90, "OnActiveSec=1s\nOnUnitActiveSec=90s\n"),
+        ("missedFire", false, 90, ""),
+        ("missedFire", true, 90, "OnActiveSec=1s\n"),
+    ] {
+        let schedule = format!(
+            r#"hour = 9, minute = 5, daysOfWeek = [0, 3], recoveryMode = "{mode}", runAtLoad = {load}, recoveryIntervalSeconds = {interval}"#
+        );
+        let f = scheduled(&schedule);
+        let before = f.durable();
+        let mac = f.call(&["install"]);
+        let plist = |i: usize| -> Value {
+            plist::from_bytes(mac["units"][i]["contents"].as_str().unwrap().as_bytes()).unwrap()
+        };
+        let job = plist(0);
+        assert_eq!(job["RunAtLoad"], load);
+        assert_eq!(
+            job["StartInterval"],
+            json!((mode == "repeat" && interval > 0).then_some(interval))
+        );
+        assert_eq!(
+            job["StartCalendarInterval"],
+            json!([
+                {"Hour":9,"Minute":5,"Weekday":0}, {"Hour":9,"Minute":5,"Weekday":3}
+            ])
+        );
+        let guard = plist(1);
+        assert_eq!(guard["RunAtLoad"], true);
+        assert_eq!(guard["StartInterval"], 60);
+        assert!(guard.get("StartCalendarInterval").is_none());
+
+        let linux = f.call(INSTALL);
+        let unit = &linux["units"][0];
+        let label = unit["label"].as_str().unwrap();
+        assert_eq!(
+            unit["timer"],
+            format!(
+                "[Timer]\nUnit={label}.service\nOnCalendar=Sun,Wed *-*-* 09:05:00\n{triggers}AccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+            ),
+            "{schedule}"
+        );
+        let guard = linux["units"][1]["timer"].as_str().unwrap();
+        assert!(guard.contains("OnActiveSec=1s\nOnUnitActiveSec=60s\n"));
+        assert!(!guard.contains("OnCalendar="));
+        assert_eq!(before, f.durable());
+    }
+}
+
+#[test]
 fn systemd_preserves_disabled_and_repeat_and_binds_adapter() {
     let f = standalone("/usr/bin/true");
     let jobs = f.read(JOBS);

@@ -59,6 +59,28 @@ fn open_log(_: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+// Resolve before changing the working directory or applying the payload's PATH.
+fn asuite_path() -> io::Result<PathBuf> {
+    let path = std::env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("asuite");
+        let Ok(metadata) = candidate.metadata() else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        if metadata.is_file() {
+            return std::path::absolute(candidate);
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
     let home = std::env::home_dir()
         .filter(|path| path.is_absolute())
@@ -72,7 +94,7 @@ pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
     let mut command = if job.program.secret_env.is_empty() {
         Command::new(payload)
     } else {
-        let mut wrapper = Command::new("asuite");
+        let mut wrapper = Command::new(asuite_path()?);
         wrapper.args(["secrets", "exec"]);
         for (key, reference) in &job.program.secret_env {
             wrapper.arg("--env").arg(format!("{key}={reference}"));

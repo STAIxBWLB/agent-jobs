@@ -66,6 +66,12 @@ pub(super) fn launch(root: &Path, id: &str, mut r: Receipt, ticket: Ticket) -> R
     if matches!(admission, Ok(true)) {
         r.process_outcome = Outcome::Deferred;
         r.exit_code = Some(75);
+        r.guidance = Some(match r.source {
+            Source::Manual => "Manual run deferred. The payload did not start.",
+            Source::Calendar | Source::Recovery => {
+                "Run deferred. This fire will not be retried automatically. You can run the job manually."
+            }
+        });
     } else {
         r.process_outcome = Outcome::Failed;
         r.guidance = Some(concat!(
