@@ -24,7 +24,8 @@ ajob --workspace "$demo" next report --after 1767225600 --count 3
 ```
 
 - Use `--scheduler systemd` consistently for plans, confirmations, execution and health checks. The default is `launchd`. Each simulated Linux registration pairs `<label>.service` in `contents` with `<label>.timer` in `timer`. Confirmation covers both files, including the workspace guard. Disabled jobs stay excluded.
-- Choose either `hour` and `minute` with optional `daysOfWeek`, or a five-field numeric cron expression. Fields are minute, hour, day of month, month and weekday. Use lists, inclusive ranges, wildcards and steps on ranges or wildcards. Sunday is 0 or 7 in cron. When both day fields are restricted, either can match.
+- Choose either `hour` and `minute` with optional `daysOfWeek`, or a five-field numeric cron expression. Fields are minute, hour, day of month, month and weekday. Use lists, inclusive ranges, wildcards and steps on ranges or wildcards. Sunday is 0 or 7 in cron.
+- Following Cronie, ajob treats a day field starting with `*`, including a step such as `*/2`, as unrestricted when combining the two day fields. If either is unrestricted, the date must match both fields. If neither is unrestricted, either field can match. For example, `0 0 */2 * 1` runs at midnight on Mondays that fall on odd days of the month.
 - `timeZone` accepts an IANA name. Omission uses host local time. LaunchAgent rendering requires the original local calendar format and rejects cron or explicit zones. The `next` command returns 1 to 100 calendar timestamps in Unix seconds strictly after the given instant. It excludes interval and load triggers. Receipts and recovery use the same calendar. A skipped local minute has no occurrence and a repeated minute uses its first occurrence.
 
 ## Execution limits

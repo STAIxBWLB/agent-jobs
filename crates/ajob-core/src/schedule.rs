@@ -104,6 +104,7 @@ impl Schedule {
                     days: field(day, 1, 31)?,
                     months: field(month, 1, 12)?,
                     weekdays,
+                    // Cronie uses AND for a leading '*' in either day field, even '*/2'.
                     either_day: !day.starts_with('*') && !weekday.starts_with('*'),
                     zone,
                 }

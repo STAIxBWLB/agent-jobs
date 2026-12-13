@@ -36,6 +36,41 @@ fn fixed_clock_multiple_times_in_two_zones_and_runtime_fire() {
 }
 
 #[test]
+fn stepped_day_wildcards_require_both_fields_in_next_runs_and_timer() {
+    let after = 1767225600; // 2026-01-01 00:00 UTC
+    for (cron, expected, calendar) in [
+        (
+            "0 0 */2 * 1",
+            [1767571200, 1768780800, 1770595200], // Jan 5, Jan 19, Feb 9
+            "Mon *-*-01,03,05,07,09,11,13,15,17,19,21,23,25,27,29,31 00:00:00 UTC",
+        ),
+        (
+            "0 0 2 * */2",
+            [1775088000, 1777680000, 1780358400], // Apr 2, May 2, Jun 2
+            "Sun,Tue,Thu,Sat *-*-02 00:00:00 UTC",
+        ),
+    ] {
+        let f = scheduled(&format!(r#"cron = "{cron}", timeZone = "UTC""#));
+        let before = f.durable();
+        let jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
+        let runs = jobs.jobs[0]
+            .schedule
+            .next_runs(after, expected.len())
+            .unwrap();
+        assert_eq!(runs, expected, "{cron}");
+
+        let plan = f.call(INSTALL);
+        let timer = plan["units"][0]["timer"].as_str().unwrap();
+        let calendars: Vec<_> = timer
+            .lines()
+            .filter_map(|line| line.strip_prefix("OnCalendar="))
+            .collect();
+        assert_eq!(calendars, [calendar], "{cron}");
+        assert_eq!(before, f.durable());
+    }
+}
+
+#[test]
 fn service_and_timer_are_one_confirmed_registration() {
     let f = scheduled(r#"cron = "0-30/15 8,20 * * 1-5", timeZone = "Asia/Seoul""#);
     let before = f.durable();
