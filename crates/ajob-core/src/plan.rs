@@ -440,7 +440,9 @@ impl Workspace {
         }
         // An unapplied change admitted no run (check_recovery blocks them), so
         // recovery from a failed activation restores the original unchanged.
-        if !change.applied {
+        // The old rollback also cleared `applied`, so only a journal with
+        // evidence can tell a failed activation from an interrupted rollback.
+        if !change.applied && change.evidence.is_some() {
             return Ok(BTreeMap::new());
         }
         let states = self.states()?;
@@ -454,14 +456,16 @@ impl Workspace {
                     "Rollback blocked for {id}. {what} Nothing changed. Compare .ajob/state.json with .ajob/receipts.json and the rollback journal .ajob/recovery.json, or restore .ajob/state.json from a copy saved after the job's last run, then preview rollback again."
                 )
             };
-            let local = states.get(id).ok_or_else(|| {
-                refuse("ajob's job state has no entry for this job, so it may have been lost.")
-            })?;
+            let missing =
+                || refuse("ajob's job state has no entry for this job, so it may have been lost.");
             let seed = seeded.get(id);
             let seed_pair = seed.map(Pair::of).unwrap_or_default();
             let best = match change.evidence.as_ref().map(|e| e.get(id)) {
                 // A journal from before success evidence: accept only when no
-                // run has been recorded since import.
+                // run has been recorded since import. Eviction drops executed
+                // rows last, so a run since import leaves a newer row. A
+                // missing entry is fine, since activation or the old rollback
+                // may not have left one.
                 None => {
                     let since = seed.and_then(|s| s.last_run_at);
                     let ran = ledger.rows(id).iter().any(|r| {
@@ -470,7 +474,10 @@ impl Workspace {
                                 || r.process_outcome == crate::runner::Outcome::Deferred)
                             && r.finished_at.is_some_and(|at| since.is_none_or(|s| at > s))
                     });
-                    if ran || Pair::of(local) != seed_pair {
+                    let changed = states.get(id).is_some_and(|local| {
+                        Pair::of(local) != seed_pair || local.last_run_at != since
+                    });
+                    if ran || changed {
                         return Err(refuse(
                             "This rollback journal predates success evidence and the job has run since import, so ajob cannot prove no success was lost.",
                         ));
@@ -488,9 +495,21 @@ impl Workspace {
                             "The rollback journal uses an unsupported success evidence version.",
                         ));
                     }
+                    let local = states.get(id).ok_or_else(missing)?;
                     if Pair::of(local) != evidence.last.unwrap_or(seed_pair) {
                         return Err(refuse(
                             "ajob's job state does not match the success evidence recorded since import, so a success may have been lost or the state replaced.",
+                        ));
+                    }
+                    // The latest success must be tied to the installed job
+                    // with coherent times, and never be stronger than best.
+                    if let Some(last) = evidence.last
+                        && last
+                            .coherent()
+                            .is_none_or(|last| evidence.best.is_none_or(|best| best < last))
+                    {
+                        return Err(refuse(
+                            "The latest success recorded since import cannot be tied to the installed job or has inconsistent times, so ajob cannot prove which fire it covers.",
                         ));
                     }
                     let receipt = ledger
@@ -508,7 +527,10 @@ impl Workspace {
                         })
                         .max();
                     if let Some(receipt) = receipt
-                        && evidence.best.is_none_or(|best| best < receipt)
+                        && evidence
+                            .best
+                            .max(seed_pair.coherent())
+                            .is_none_or(|known| known < receipt)
                         && migration.would_carry(id, receipt)?
                     {
                         return Err(refuse(

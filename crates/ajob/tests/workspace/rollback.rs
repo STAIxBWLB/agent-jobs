@@ -895,3 +895,89 @@ fn interrupted_terminal_publication_converges_without_replay() {
         rollback_covers(&f, fire);
     }
 }
+
+#[test]
+fn a_latest_success_not_tied_to_the_installed_job_fails_closed() {
+    // A: `last` stronger than `best`, incoherent, or without any `best`.
+    for case in ["stronger", "incoherent", "no best"] {
+        let f = quick();
+        f.apply(IMPORT);
+        let fire = scheduled_success(&f);
+        let at = f.json(".ajob/state.json")["sample"]["lastSuccessAt"]
+            .as_u64()
+            .unwrap();
+        let (last_fire, last_at) = match case {
+            "stronger" => (fire + 7 * 86400, at + 7 * 86400),
+            "incoherent" => (fire + 10, fire + 5),
+            _ => (fire, at),
+        };
+        let mut journal = f.json(".ajob/recovery.json");
+        let evidence = &mut journal[0]["evidence"]["sample"];
+        evidence["last"] = json!({"fire":last_fire,"at":last_at});
+        if case == "no best" {
+            evidence["best"] = Value::Null;
+        }
+        f.put(".ajob/recovery.json", journal);
+        let mut states = f.json(".ajob/state.json");
+        states["sample"]["lastSuccessFireAt"] = json!(last_fire);
+        states["sample"]["lastSuccessAt"] = json!(last_at);
+        f.put(".ajob/state.json", states);
+        refuses(&f, "stale", "cannot be tied to the installed job");
+    }
+}
+
+fn strip_evidence(f: &Fixture, applied: bool) {
+    let mut journal = f.json(".ajob/recovery.json");
+    journal[0].as_object_mut().unwrap().remove("evidence");
+    journal[0]["applied"] = json!(applied);
+    f.put(".ajob/recovery.json", journal);
+}
+
+#[test]
+fn an_old_unapplied_journal_is_not_assumed_to_be_a_failed_activation() {
+    // B: an interrupted old rollback after a success refuses.
+    let f = quick();
+    f.apply(IMPORT);
+    scheduled_success(&f);
+    strip_evidence(&f, false);
+    refuses(&f, "stale", "predates success evidence");
+
+    // B: a failed old activation with no runs recovers, even without a
+    // local entry.
+    let f = quick();
+    let original = f.read(STATE);
+    f.apply(IMPORT);
+    strip_evidence(&f, false);
+    let mut states = f.json(".ajob/state.json");
+    states.as_object_mut().unwrap().remove("sample");
+    f.put(".ajob/state.json", states);
+    f.apply(&["rollback"]);
+    assert_eq!(f.read(STATE), original);
+}
+
+#[test]
+fn an_old_journal_refuses_a_run_hidden_by_a_lost_receipts_file() {
+    // C: a failed run changes only last_run_at, then the receipts are lost.
+    let f = quick();
+    f.apply(IMPORT);
+    manual(&f, 1, false);
+    strip_evidence(&f, true);
+    fs::remove_file(f.root().join(RECEIPTS)).unwrap();
+    refuses(&f, "stale", "predates success evidence");
+}
+
+#[test]
+fn a_receipt_already_in_the_seed_follows_the_due_fire_rule() {
+    // D: a success from before a re-import, kept in ajob's state and the
+    // seed but absent from Maru's state.
+    let f = quick();
+    f.apply(IMPORT);
+    scheduled_success(&f);
+    f.apply(&["rollback"]);
+    f.put(
+        STATE,
+        json!({"agentEnabled":true,"lastSuccessAt":12,"lastSuccessFireAt":10}),
+    );
+    f.apply(IMPORT);
+    refuses(&f, "stale", "does not record");
+}
