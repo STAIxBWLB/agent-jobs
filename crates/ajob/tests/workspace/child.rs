@@ -161,3 +161,27 @@ fn child_log_open_failure_records_failure_before_spawn() {
         assert_eq!(f.read("target-file"), SECRET);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn signal_exit_keeps_receipt_code_null_and_records_failure_in_state() {
+    let f = standalone("/bin/sh");
+    let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
+    jobs.jobs[0].program.args = vec!["-c".into(), "kill -KILL $$".into()];
+    f.write(JOBS, &toml::to_string(&jobs).unwrap());
+    f.put(
+        ".ajob/state.json",
+        json!({"explicit":{"lastExitCode":23,"lastSuccessAt":10}}),
+    );
+    f.apply(&["install"]);
+    let out = f.command(&["run", "explicit"]).output().unwrap();
+    assert!(!out.status.success());
+    let row = output(out);
+    assert_eq!(row["processOutcome"], "exited");
+    assert!(row["exitCode"].is_null());
+    assert_eq!(row["ledgerRecorded"], true);
+    assert_eq!(row, f.json(RECEIPTS)["explicit"][0]);
+    let state = &f.json(".ajob/state.json")["explicit"];
+    assert_eq!(state["lastExitCode"], -1);
+    assert_eq!(state["lastSuccessAt"], 10);
+}

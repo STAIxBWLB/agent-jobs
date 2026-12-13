@@ -175,7 +175,12 @@ impl Workspace {
         let mut states = self.states()?;
         let state = states.entry(id.into()).or_default();
         state.last_run_at = receipt.finished_at;
-        state.last_exit_code = receipt.exit_code;
+        // Maru records a signal exit as -1 in state. The receipt keeps the
+        // native exit code absent, including when reconciling a lost write.
+        state.last_exit_code = match (receipt.process_outcome, receipt.exit_code) {
+            (Outcome::Exited, None) => Some(-1),
+            (_, code) => code,
+        };
         if receipt.exit_code == Some(0) {
             state.last_success_at = receipt.finished_at;
             state.last_success_fire_at = receipt.scheduled_fire_at;
@@ -470,7 +475,7 @@ impl Workspace {
             ensure!(
                 state.scheduler.for_id(id) == [&renderer.render(self.root(), Some(&job))?]
                     && state.guard_ok(&renderer.render(self.root(), None)?),
-                "unit drift, review doctor"
+                "unit drift, review doctor. If edited, restore the installed declaration, roll back, then edit and reinstall."
             );
         }
         let evictions = state.ledger.evictions(id)?;

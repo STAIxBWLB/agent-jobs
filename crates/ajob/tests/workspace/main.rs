@@ -184,7 +184,7 @@ fn lock_holder_process() {
     };
     let _held: Vec<_> = std::env::split_paths(&paths)
         .map(|path| {
-            let file = fs::File::create(path).unwrap();
+            let file = fs::File::open(path).unwrap();
             file.lock().unwrap();
             file
         })
@@ -198,11 +198,15 @@ fn lock_holder_process() {
 impl Fixture {
     fn hold(&self, locks: &[&str]) -> Holder {
         use std::io::Read;
-        let paths = std::env::join_paths(
-            locks
-                .iter()
-                .map(|l| self.root().join(format!(".maru/jobs-state/{l}.lock"))),
-        )
+        let paths = std::env::join_paths(locks.iter().map(|l| {
+            let path = self.root().join(format!(".maru/jobs-state/{l}.lock"));
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            path
+        }))
         .unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", HOLDER_TEST, "--nocapture", "--test-threads=1"])

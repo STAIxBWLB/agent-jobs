@@ -225,12 +225,18 @@ fn busy_legacy_lock_stops_confirmation_and_preview_creates_no_locks() {
     );
     let fingerprint = preview["fingerprint"].as_str().unwrap();
     let confirm = ["import", "maru", "--confirm", fingerprint];
-    for kind in ["run", "state", "receipts", "manual-requests"] {
+    for kind in ["receipts", "state", "run", "manual-requests"] {
         let lock = format!("sample.{kind}");
         let before = f.durable();
         let holder = f.hold(&[&lock]);
-        f.reject(&confirm);
+        let locks = f.lock_files();
+        let out = f.command(&confirm).output().unwrap();
+        assert!(!out.status.success());
+        check_redaction(&out);
+        let reason = String::from_utf8_lossy(&out.stderr);
+        assert!(reason.contains(kind) && reason.contains("busy") && reason.contains("Retry"));
         assert_eq!(f.durable(), before, "{kind} lock held");
+        assert_eq!(f.lock_files(), locks);
         drop(holder);
     }
     // The same confirmation succeeds once the legacy writer releases.
@@ -238,7 +244,31 @@ fn busy_legacy_lock_stops_confirmation_and_preview_creates_no_locks() {
 }
 
 #[test]
+fn first_import_creates_missing_legacy_lock_directory_only_after_confirmation() {
+    let f = Fixture::new();
+    let dir = f.root().join(".maru/jobs-state");
+    fs::remove_dir(&dir).unwrap();
+    let preview = f.call(IMPORT);
+    f.reject(&["import", "maru", "--confirm", "stale"]);
+    assert!(!dir.exists());
+    let fingerprint = preview["fingerprint"].as_str().unwrap();
+    assert_eq!(
+        f.call(&["import", "maru", "--confirm", fingerprint])["applied"],
+        true
+    );
+    assert_eq!(f.lock_files().len(), 4);
+    assert_eq!(f.apply(&["rollback"])["applied"], true);
+    assert!(!f.root().join(STATE).exists());
+}
+
+#[test]
 fn completion_or_request_after_preview_is_never_lost() {
+    // Get the current fire from an isolated copy of the same schedule.
+    let reference = external();
+    reference.apply(&["install"]);
+    let success = reference.call(&["run", "sample"]);
+    let fire = success["scheduledFireAt"].as_u64().unwrap();
+    let done = success["finishedAt"].as_u64().unwrap();
     let f = Fixture::new();
     let preview = f.call(IMPORT);
     let confirm = [
@@ -251,8 +281,6 @@ fn completion_or_request_after_preview_is_never_lost() {
     // between our preview and confirmation.
     let holder = f.hold(&["sample.run", "sample.state", "sample.receipts"]);
     f.reject(&confirm);
-    let fire = 3999999999u64;
-    let done = 4000000000u64;
     f.put(
         STATE,
         json!({"lastSuccessAt":done,"lastSuccessFireAt":fire,"lastExitCode":0}),
@@ -273,7 +301,7 @@ fn completion_or_request_after_preview_is_never_lost() {
     // A manual request arriving after preview also stops the stale attempt.
     f.apply(&["rollback"]);
     let preview = f.call(IMPORT);
-    let holder = f.hold(&["sample.manual-requests"]);
+    let holder = f.hold(&["sample.manual-requests", "sample.state"]);
     fs::create_dir(f.root().join(".maru/jobs-state/sample.manual-requests")).unwrap();
     f.write(".maru/jobs-state/sample.manual-requests/request", "pending");
     drop(holder);

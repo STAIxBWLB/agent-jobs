@@ -221,7 +221,10 @@ impl Workspace {
                         continue;
                     }
                     if prior.iter().any(|u| u.owner == Owner::Ajob && *u != &unit) {
-                        plan.excluded.insert(id, "replacement differs");
+                        plan.excluded.insert(
+                            id,
+                            "replacement differs. If edited, restore the installed declaration, roll back, then edit and reinstall.",
+                        );
                         continue;
                     }
                     plan.retire.extend(
@@ -267,7 +270,7 @@ impl Workspace {
                 Some(migration) => migration.matches(state, change.applied)?,
                 None => change.declarations == state.declarations_hash()?,
             },
-            "declarations changed, reconcile before rollback"
+            "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
         );
         let original: Scheduler = serde_json::from_str(&change.before)?;
         let retired: Scheduler = serde_json::from_str(&change.retired)?;

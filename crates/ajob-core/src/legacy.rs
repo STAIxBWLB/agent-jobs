@@ -16,39 +16,63 @@ pub(crate) fn legacy_path(id: &str) -> String {
     format!(".maru/jobs-state/{id}.json")
 }
 
-// The legacy writer's per-job locks, in one fixed order. Maru holds the run lock
-// across a child and takes the short state, receipt and manual-request locks
-// to publish. Writers that bypass these locks are outside this contract.
-const LEGACY_LOCKS: [&str; 4] = ["run", "manual-requests", "receipts", "state"];
+// Maru checks manual requests under run, enqueues under manual-requests
+// then state, and saves reconciled receipts under state then receipts.
+const LEGACY_LOCKS: [&str; 4] = ["run", "manual-requests", "state", "receipts"];
 
-/// Held legacy locks. Dropping releases every lock at once.
-pub(crate) struct LegacyLocks(#[allow(dead_code)] Vec<File>);
+pub(crate) struct LegacyLocks {
+    _files: Vec<File>,
+}
 
 impl Workspace {
-    /// Take every legacy lock for the sorted IDs without waiting. Any busy lock
-    /// releases those already taken and stops the change, so two callers in
-    /// opposite orders cannot deadlock or hold a partial set.
     pub(crate) fn legacy_locks(&self, ids: &[String]) -> anyhow::Result<LegacyLocks> {
-        let mut ids: Vec<&String> = ids.iter().collect();
-        ids.sort();
+        let mut ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        ids.sort_unstable();
         ids.dedup();
+        ensure!(ids.iter().all(|id| valid_id(id)), "invalid legacy job ID");
+        if !ids.is_empty() {
+            fs::create_dir_all(self.root().join(".maru/jobs-state"))
+                .context("cannot create legacy lock directory")?;
+        }
+
+        // Detect a busy writer before creating any missing lock files. If some
+        // are absent, reacquire the entire set in order, still without waiting.
+        let mut files = self.try_legacy_locks(&ids, false)?;
+        if files.len() != ids.len() * LEGACY_LOCKS.len() {
+            drop(files);
+            files = self.try_legacy_locks(&ids, true)?;
+        }
+        Ok(LegacyLocks { _files: files })
+    }
+
+    fn try_legacy_locks(&self, ids: &[&str], create: bool) -> anyhow::Result<Vec<File>> {
         let mut held = Vec::new();
         for id in ids {
-            ensure!(valid_id(id), "invalid legacy job ID");
             for kind in LEGACY_LOCKS {
                 let name = format!(".maru/jobs-state/{id}.{kind}.lock");
                 let path = self.root().join(&name);
                 ensure!(!path.is_symlink(), "refusing linked lock file {name}");
-                let file = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(&path)
-                    .with_context(|| format!("cannot open {name}"))?;
+                let mut options = File::options();
+                options.write(true).create(create);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let file = match options.open(path) {
+                    Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => result.with_context(|| format!("cannot open {name}"))?,
+                };
+                ensure!(
+                    file.metadata()?.is_file(),
+                    "expected a regular lock file {name}"
+                );
                 match file.try_lock() {
                     Ok(()) => held.push(file),
                     Err(TryLockError::WouldBlock) => anyhow::bail!(
-                        "Legacy job {id} is busy ({kind} lock held). Nothing changed. Retry after it settles."
+                        "Legacy job {id} is busy ({kind} lock held). Retry after the writer finishes."
                     ),
                     Err(TryLockError::Error(e)) => {
                         return Err(e).with_context(|| format!("cannot lock {name}"));
@@ -56,7 +80,7 @@ impl Workspace {
                 }
             }
         }
-        Ok(LegacyLocks(held))
+        Ok(held)
     }
 }
 

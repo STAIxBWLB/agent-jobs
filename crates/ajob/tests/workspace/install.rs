@@ -112,3 +112,34 @@ fn external_ownership_requires_the_exact_declared_units_and_no_drift_on_rollback
     ]);
     assert_eq!(f.json(SCHEDULER), now);
 }
+
+#[test]
+fn edited_declaration_explains_how_to_restore_then_reinstall() {
+    let f = standalone("/usr/bin/true");
+    let original = f.read(JOBS);
+    let edited = original.replace("Explicit schedule", "Edited");
+    f.apply(&["install"]);
+    f.write(JOBS, &edited);
+    let check = |message: &str| {
+        assert!(
+            message.contains("restore the installed declaration")
+                && message.contains("roll back")
+                && message.contains("edit and reinstall"),
+            "{message}"
+        );
+    };
+    for args in [&["exec", "explicit"][..], &["rollback"]] {
+        let out = f.command(args).output().unwrap();
+        assert!(!out.status.success());
+        check_redaction(&out);
+        check(&String::from_utf8_lossy(&out.stderr));
+    }
+    let preview = f.call(&["install"]);
+    check(preview["excluded"]["explicit"].as_str().unwrap());
+    assert_eq!(preview["selected"], json!([]));
+    f.write(JOBS, &original);
+    f.apply(&["rollback"]);
+    f.write(JOBS, &edited);
+    assert_eq!(f.apply(&["install"])["applied"], true);
+    assert_eq!(f.call(&["exec", "explicit"])["exitCode"], 0);
+}

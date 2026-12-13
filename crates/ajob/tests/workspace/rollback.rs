@@ -249,17 +249,19 @@ fn two_jobs_in_either_lock_order_never_leave_partial_ownership() {
         preview["fingerprint"].as_str().unwrap(),
     ];
     let before = f.durable();
-    // A writer holds the later job first, then the earlier one.
-    for locks in [["other.state", "sample.run"], ["sample.state", "other.run"]] {
-        for lock in locks {
-            let holder = f.hold(&[lock]);
-            f.reject(&confirm);
-            assert_eq!(f.durable(), before, "{lock} held");
-            drop(holder);
-        }
-        // Nothing stays held: a writer can take every lock at once afterwards.
-        drop(f.hold(&["sample.run", "sample.state", "other.run", "other.state"]));
+    // The writer acquires locks in either order, including opposite to the plan.
+    for locks in [["other.state", "sample.run"], ["sample.run", "other.state"]] {
+        let holder = f.hold(&locks);
+        f.reject(&confirm);
+        assert_eq!(f.durable(), before, "{locks:?} held");
+        drop(holder);
     }
+    // Contention on the final job must release the first job's locks too.
+    let holder = f.hold(&["sample.receipts"]);
+    f.reject(&confirm);
+    assert_eq!(f.durable(), before);
+    drop(holder);
+    drop(f.hold(&["sample.run", "sample.state", "other.run", "other.state"]));
     // Injected activation failure still restores both jobs under the locks.
     let mut scheduler = f.json(SCHEDULER);
     scheduler["failActivation"] = json!("other");
