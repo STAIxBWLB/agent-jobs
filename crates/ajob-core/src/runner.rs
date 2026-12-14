@@ -169,6 +169,9 @@ impl Workspace {
             state.last_success_at = receipt.finished_at;
             state.last_success_fire_at = receipt.scheduled_fire_at;
         }
+        // The rollback evidence is durable before the state, and both before
+        // the settled marker, so an unsettled receipt cannot be evicted.
+        self.record_evidence(id, receipt)?;
         self.save(STATE, &states)?;
         receipt.ledger_recorded = true;
         Ok(())

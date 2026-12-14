@@ -1,6 +1,6 @@
 use crate::{
     Workspace, digest,
-    legacy::Migration,
+    legacy::{Carried, MANUAL_RECOVERY, Migration},
     model::*,
     runner::{RunState, STATE, States, now},
 };
@@ -30,6 +30,10 @@ pub struct Plan {
     pub fingerprint: String,
     pub applied: bool,
     pub declaration_hash: Option<String>,
+    /// Rollback only: the scheduled fire ajob completed that the restored
+    /// legacy state records, so the legacy runner skips that same fire.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub carried_success: BTreeMap<String, u64>,
 }
 
 // A migration also journals both legacy flags and the projected declarations.
@@ -47,6 +51,53 @@ struct Change {
     agent: bool,
     prior_state: Option<String>,
     initial_state: String,
+    // Journaled before rollback writes, so recovery keeps the evidence even
+    // after the local state file has been restored.
+    // None until a rollback of this change starts.
+    #[serde(default)]
+    carried: Option<BTreeMap<String, Carried>>,
+    // Success evidence per migrated job since this import. None marks a
+    // journal written before this record existed.
+    #[serde(default)]
+    evidence: Option<BTreeMap<String, ImportEvidence>>,
+}
+
+const EVIDENCE_VERSION: u32 = 1;
+
+/// A success pair exactly as record() writes it to the job state.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Pair {
+    fire: Option<u64>,
+    at: Option<u64>,
+}
+
+impl Pair {
+    fn of(state: &RunState) -> Self {
+        Self {
+            fire: state.last_success_fire_at,
+            at: state.last_success_at,
+        }
+    }
+
+    fn coherent(self) -> Option<Carried> {
+        let (fire, at) = self.fire.zip(self.at)?;
+        (at >= fire).then_some(Carried { fire, at })
+    }
+}
+
+/// Success evidence for one job of one import, bound to its installed
+/// revision. Only a successful run changes it. `last` mirrors the pair the
+/// latest success wrote to the job state, `best` keeps the strongest coherent
+/// pair of a run with the installed revision. Both None: no success yet.
+#[derive(Serialize, Deserialize, Clone)]
+struct ImportEvidence {
+    version: u32,
+    revision: String,
+    // Explicit null means no success. A missing field is an incomplete record.
+    #[serde(deserialize_with = "Option::deserialize")]
+    best: Option<Carried>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    last: Option<Pair>,
 }
 
 impl Workspace {
@@ -54,7 +105,8 @@ impl Workspace {
         Ok(self
             .read(RECOVERY)?
             .map(|s| serde_json::from_str(&s))
-            .transpose()?
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("Invalid recovery journal. {MANUAL_RECOVERY}"))?
             .unwrap_or_default())
     }
 
@@ -154,6 +206,7 @@ impl Workspace {
             retire: vec![],
             fingerprint: String::new(),
             applied: false,
+            carried_success: BTreeMap::new(),
         };
         let state = self.snapshot()?;
         ensure!(
@@ -271,10 +324,92 @@ impl Workspace {
         self.write(SCHEDULER, change.after.as_bytes())
     }
 
+    // The legacy import boundary: an import rolls back only with a complete,
+    // valid success record. Checked before every other rollback decision,
+    // including the unapplied and journaled-carry shortcuts.
+    fn check_evidence(&self, change: &Change) -> Result<()> {
+        let Some(migration) = &change.migration else {
+            return Ok(());
+        };
+        let Some(evidence) = &change.evidence else {
+            bail!(
+                "Rollback blocked. This import was journaled before ajob recorded success evidence, so ajob cannot prove that a completed fire would not run again. {MANUAL_RECOVERY}"
+            );
+        };
+        let invalid = |what: String| {
+            anyhow::anyhow!(
+                "Rollback blocked. The success evidence in the rollback journal is invalid: {what}. {MANUAL_RECOVERY}"
+            )
+        };
+        if !evidence.keys().eq(migration.ids()) || !evidence.keys().eq(&change.selected) {
+            return Err(invalid(
+                "it does not cover exactly the migrated jobs".into(),
+            ));
+        }
+        let installed = migration.installed_jobs()?;
+        for (id, record) in evidence {
+            if record.version != EVIDENCE_VERSION {
+                return Err(invalid(format!(
+                    "{id} uses unsupported version {}",
+                    record.version
+                )));
+            }
+            let job = installed.get(id).ok_or_else(|| {
+                invalid(format!("{id} is missing from the installed declarations"))
+            })?;
+            if record.revision != digest(job)? {
+                return Err(invalid(format!(
+                    "{id} is not bound to its installed revision"
+                )));
+            }
+            if let Some(best) = record.best
+                && (best.at < best.fire || record.last.is_none())
+            {
+                return Err(invalid(format!(
+                    "{id} has an inconsistent strongest success"
+                )));
+            }
+            if let Some(last) = record.last
+                && last
+                    .coherent()
+                    .is_none_or(|last| record.best.is_none_or(|best| best < last))
+            {
+                return Err(invalid(format!(
+                    "the latest success for {id} cannot be tied to the installed job or has inconsistent times"
+                )));
+            }
+        }
+        // rollback() writes every best pair and clears applied in the same write.
+        // An interrupted activation has neither a decision nor any runs.
+        if let Some(carried) = &change.carried {
+            let best = evidence
+                .iter()
+                .filter_map(|(id, record)| record.best.as_ref().map(|pair| (id, pair)));
+            if change.applied || !carried.iter().eq(best) {
+                return Err(invalid(
+                    "the journaled decision differs from the recorded successes or rollback phase"
+                        .into(),
+                ));
+            }
+        } else if !change.applied && evidence.values().any(|record| record.best.is_some()) {
+            return Err(invalid(
+                "an unapplied import has a success but no rollback decision".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
+        self.check_evidence(change)?;
         ensure!(
             match &change.migration {
-                Some(migration) => migration.matches(state, change.applied)?,
+                Some(migration) => {
+                    migration.matches(
+                        state,
+                        change.applied,
+                        &change.carried.clone().unwrap_or_default(),
+                    )?
+                }
                 None => change.declarations == state.declarations_hash()?,
             },
             "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
@@ -295,6 +430,12 @@ impl Workspace {
                     "Check the active run and job logs. Retry rollback once the run has settled.",
                 );
                 bail!("Rollback blocked for {id}. {guidance}");
+            }
+        }
+        if let Some(migration) = &change.migration {
+            let carried = self.carry(change)?;
+            for id in migration.carries(&carried)? {
+                plan.carried_success.insert(id.clone(), carried[&id].fire);
             }
         }
         plan.selected.clone_from(&change.selected);
@@ -322,8 +463,159 @@ impl Workspace {
         Ok(())
     }
 
+    /// Advance the owning import's evidence for a successful run. Called by
+    /// record() under the workspace lock before the job state is written.
+    pub(crate) fn record_evidence(&self, id: &str, receipt: &crate::Receipt) -> Result<()> {
+        if receipt.exit_code != Some(0) {
+            return Ok(());
+        }
+        let mut history = self.history()?;
+        let Some(evidence) = history
+            .iter_mut()
+            .rev()
+            .find(|c| {
+                c.migration
+                    .as_ref()
+                    .is_some_and(|m| m.ids().any(|i| i == id))
+            })
+            .and_then(|c| c.evidence.as_mut())
+            .and_then(|e| e.get_mut(id))
+        else {
+            return Ok(());
+        };
+        let pair = Pair {
+            fire: receipt.scheduled_fire_at,
+            at: receipt.finished_at,
+        };
+        let mut changed = evidence.last != Some(pair);
+        evidence.last = Some(pair);
+        if receipt.job_revision == evidence.revision
+            && let Some(new) = pair.coherent()
+            && evidence.best.is_none_or(|best| best < new)
+        {
+            evidence.best = Some(new);
+            changed = true;
+        }
+        if changed {
+            self.save(RECOVERY, &history)?;
+        }
+        Ok(())
+    }
+
+    // Decide which success each migrated job carries into the restored legacy
+    // state. Once a rollback has started, the journaled decision is final, so
+    // recovery after an interrupted write restores the same bytes.
+    fn carry(&self, change: &Change) -> Result<BTreeMap<String, Carried>> {
+        let Some(migration) = &change.migration else {
+            return Ok(BTreeMap::new());
+        };
+        // Never restore original legacy state that the runner could not read.
+        for id in migration.ids() {
+            migration.original_pair(id)?;
+        }
+        if let Some(carried) = &change.carried {
+            return Ok(carried.clone());
+        }
+        // An unapplied change admitted no run (check_recovery blocks them), so
+        // recovery from a failed activation restores the original unchanged.
+        if !change.applied {
+            return Ok(BTreeMap::new());
+        }
+        let states = self.states()?;
+        let seeded: States = serde_json::from_str(&change.initial_state)?;
+        let ledger = self.ledger()?;
+        let snapshot = self.snapshot()?;
+        let mut carried = BTreeMap::new();
+        for id in migration.ids() {
+            let refuse =
+                |what: &str| anyhow::anyhow!("Rollback blocked for {id}. {what} {MANUAL_RECOVERY}");
+            let missing =
+                || refuse("ajob's job state has no entry for this job, so it may have been lost.");
+            let seed = seeded.get(id);
+            let seed_pair = seed.map(Pair::of).unwrap_or_default();
+            let evidence = change
+                .evidence
+                .as_ref()
+                .and_then(|map| map.get(id))
+                .ok_or_else(|| {
+                    refuse("The rollback journal has no success evidence for this job.")
+                })?;
+            let local = states.get(id).ok_or_else(missing)?;
+            if Pair::of(local) != evidence.last.unwrap_or(seed_pair) {
+                return Err(refuse(
+                    "ajob's job state does not match the success evidence recorded since import, so a success may have been lost or the state replaced.",
+                ));
+            }
+            let receipt = ledger
+                .rows(id)
+                .iter()
+                .filter(|r| r.ok() && r.ledger_recorded && r.job_revision == evidence.revision)
+                .filter_map(|r| {
+                    Pair {
+                        fire: r.scheduled_fire_at,
+                        at: r.finished_at,
+                    }
+                    .coherent()
+                })
+                .max();
+            if let Some(receipt) = receipt
+                && evidence
+                    .best
+                    .max(seed_pair.coherent())
+                    .is_none_or(|known| known < receipt)
+                && migration.would_carry(id, receipt)?
+            {
+                return Err(refuse(
+                    "A recorded receipt shows a stronger success than the evidence recorded since import.",
+                ));
+            }
+            let best = evidence.best;
+            if let Some(best) = best {
+                carried.insert(id.clone(), best);
+            }
+            // Success seeded at import from Maru's receipts is not a new
+            // success. Restoring the original must not drop the coverage of
+            // the most recent due fire while it still matters.
+            if let Some(seed) = seed_pair.coherent()
+                && best.is_none_or(|best| best < seed)
+                && migration.would_carry(id, seed)?
+            {
+                let job = snapshot.jobs.get(id).ok_or_else(|| {
+                    refuse("Its installed declaration is missing, so its schedule cannot be established.")
+                })?;
+                let due = job.schedule.fire(now()).ok_or_else(|| {
+                    refuse("Its most recent due fire cannot be established from the schedule.")
+                })?;
+                let mut restored = migration.original_state(id)?;
+                if let Some(best) = best
+                    && migration.would_carry(id, best)?
+                {
+                    restored.last_success_fire_at = Some(best.fire);
+                    restored.last_success_at = Some(best.at);
+                }
+                let seeded_covers = RunState {
+                    last_success_fire_at: Some(seed.fire),
+                    last_success_at: Some(seed.at),
+                    ..RunState::default()
+                }
+                .covers(due);
+                if seeded_covers && !restored.covers(due) {
+                    return Err(refuse(&format!(
+                        "Maru's receipts showed a success covering fire {due} that the original Maru state does not record. Restoring it now could let Maru repeat that fire. Retry after the next scheduled fire is due."
+                    )));
+                }
+            }
+        }
+        Ok(carried)
+    }
+
     fn rollback(&self, history: &mut Vec<Change>) -> Result<()> {
+        let carried = self.carry(history.last().unwrap())?;
         let change = history.last_mut().unwrap();
+        if let Some(migration) = &change.migration {
+            migration.carries(&carried)?;
+        }
+        change.carried = Some(carried);
         change.applied = false;
         self.save(RECOVERY, history)?;
         let change = history.pop().unwrap();
@@ -338,7 +630,7 @@ impl Workspace {
             self.restore(STATE, change.prior_state.as_deref())?;
         }
         if let Some(migration) = &change.migration {
-            migration.restore(self)?;
+            migration.restore(self, &change.carried.unwrap_or_default())?;
         }
         current.units = original.units;
         self.save(SCHEDULER, &current)?;
@@ -381,6 +673,31 @@ impl Snapshot {
                 });
             }
         }
+        let evidence = match &migration {
+            Some(_) => {
+                let mut map = BTreeMap::new();
+                for id in &plan.selected {
+                    let mut job = self
+                        .legacy
+                        .get(id)
+                        .context("missing legacy declaration")?
+                        .clone();
+                    // The installed declaration, as projected into jobs.toml.
+                    job.enabled = true;
+                    map.insert(
+                        id.clone(),
+                        ImportEvidence {
+                            version: EVIDENCE_VERSION,
+                            revision: digest(&job)?,
+                            best: None,
+                            last: None,
+                        },
+                    );
+                }
+                Some(map)
+            }
+            None => None,
+        };
         self.scheduler
             .units
             .retain(|u| !plan.retire.contains(&u.label));
@@ -400,6 +717,8 @@ impl Snapshot {
             after,
             prior_state,
             initial_state: serde_json::to_string_pretty(&states)?,
+            carried: None,
+            evidence,
             selected: plan.selected.clone(),
             applied: false,
             fingerprint: plan.fingerprint.clone(),

@@ -12,6 +12,16 @@ use std::{
     path::Path,
 };
 
+/// What to do when rollback cannot prove that a completed fire would not run
+/// again. Never advise running the payload or bypassing the guard.
+pub(crate) const MANUAL_RECOVERY: &str = concat!(
+    "Nothing changed. For manual recovery, keep the original files and backups. ",
+    "Compare .ajob/recovery.json, .ajob/state.json, .maru/jobs-state, both receipt histories ",
+    "and the job's external effects. Check registrations to verify which runner owns the job. ",
+    "Reconcile discrepancies before reactivating either runner. ",
+    "Never execute the payload to recreate evidence and never bypass the guard."
+);
+
 pub(crate) fn legacy_path(id: &str) -> String {
     format!(".maru/jobs-state/{id}.json")
 }
@@ -381,7 +391,13 @@ impl Snapshot {
 }
 
 impl Migration {
-    pub fn matches(&self, snapshot: &Snapshot, applied: bool) -> anyhow::Result<bool> {
+    /// An interrupted rollback may already have written the carried state.
+    pub fn matches(
+        &self,
+        snapshot: &Snapshot,
+        applied: bool,
+        carried: &BTreeMap<String, Carried>,
+    ) -> anyhow::Result<bool> {
         if !self.manifest.matches(&snapshot.files.maru, applied)
             || !self.jobs.matches(&snapshot.files.jobs, applied)
         {
@@ -397,6 +413,19 @@ impl Migration {
                 );
             }
             if !update.matches(&evidence.state, applied) {
+                // An existing original state never disappears during recovery.
+                if update.before.is_some() && evidence.state.is_none() {
+                    anyhow::bail!(
+                        "Rollback blocked for {id}. Its original Maru state file is missing although it existed before the import, which is not a state recovery can produce. {MANUAL_RECOVERY}"
+                    );
+                }
+                // Only an unapplied change may already hold the carried state.
+                if !applied
+                    && let Some(saved) = update.carry(id, carried.get(id).copied())?
+                    && evidence.state.as_ref() == Some(&saved)
+                {
+                    continue;
+                }
                 return Ok(false);
             }
         }
@@ -411,12 +440,162 @@ impl Migration {
         workspace.write(JOBS, self.jobs.after.as_bytes())
     }
 
-    pub fn restore(&self, workspace: &Workspace) -> anyhow::Result<()> {
+    /// Restore the original files. A carried success replaces only the legacy
+    /// success pair in the original state and keeps every other field.
+    pub fn restore(
+        &self,
+        workspace: &Workspace,
+        carried: &BTreeMap<String, Carried>,
+    ) -> anyhow::Result<()> {
         workspace.restore(JOBS, self.jobs.before.as_deref())?;
         for (id, update) in &self.states {
             ensure!(valid_id(id), "invalid legacy journal ID");
-            workspace.restore(&legacy_path(id), update.before.as_deref())?;
+            match update.carry(id, carried.get(id).copied())? {
+                Some(text) => workspace.write(&legacy_path(id), text.as_bytes())?,
+                None => workspace.restore(&legacy_path(id), update.before.as_deref())?,
+            }
         }
         workspace.restore(MARU, self.manifest.before.as_deref())
+    }
+
+    /// The selected jobs whose restored legacy state gains a carried success.
+    pub fn carries(&self, carried: &BTreeMap<String, Carried>) -> anyhow::Result<Vec<String>> {
+        let mut out = vec![];
+        for (id, update) in &self.states {
+            if update.carry(id, carried.get(id).copied())?.is_some() {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this success would change the restored legacy state for `id`.
+    pub fn would_carry(&self, id: &str, carried: Carried) -> anyhow::Result<bool> {
+        match self.states.get(id) {
+            Some(update) => Ok(update.carry(id, Some(carried))?.is_some()),
+            None => Ok(false),
+        }
+    }
+
+    /// The installed declarations this import projected into jobs.toml.
+    pub fn installed_jobs(&self) -> anyhow::Result<Jobs> {
+        toml::from_str(&self.jobs.after).map_err(|_| {
+            anyhow::anyhow!("Rollback blocked. Unreadable projected declarations in the journal. {MANUAL_RECOVERY}")
+        })
+    }
+
+    /// The raw success pair in the original legacy state for `id`.
+    pub fn original_pair(&self, id: &str) -> anyhow::Result<(Option<u64>, Option<u64>)> {
+        let prior = self.original_state(id)?;
+        Ok((prior.last_success_fire_at, prior.last_success_at))
+    }
+
+    /// The original legacy run state for `id`, as the legacy runner reads it.
+    pub fn original_state(&self, id: &str) -> anyhow::Result<RunState> {
+        let Some(update) = self.states.get(id) else {
+            return Ok(RunState::default());
+        };
+        let unreadable = || {
+            anyhow::anyhow!(
+                "Rollback blocked for {id}. The original Maru state in the recovery journal cannot be read. {MANUAL_RECOVERY}"
+            )
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(update.before.as_deref().unwrap_or("{}"))
+                .map_err(|_| unreadable())?;
+        ensure!(value.is_object(), unreadable());
+        serde_json::from_value(value).map_err(|_| unreadable())
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.states.keys()
+    }
+}
+
+/// A fire covered by a successful ajob run, with its completion time.
+/// Ordered by fire, then completion, like the legacy success pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Carried {
+    pub fire: u64,
+    pub at: u64,
+}
+
+impl Replacement {
+    /// The original legacy state with a strictly newer success pair, or None to
+    /// restore the original bytes unchanged.
+    fn carry(&self, id: &str, carried: Option<Carried>) -> anyhow::Result<Option<String>> {
+        let Some(carried) = carried else {
+            return Ok(None);
+        };
+        let refuse = || {
+            anyhow::anyhow!(
+                "Rollback blocked for {id}. ajob completed scheduled fire {} but the original Maru state cannot record it. Review the Maru job state before retrying.",
+                carried.fire
+            )
+        };
+        let mut state: serde_json::Value =
+            serde_json::from_str(self.before.as_deref().unwrap_or("{}")).map_err(|_| refuse())?;
+        ensure!(state.is_object(), refuse());
+        let prior: RunState = serde_json::from_value(state.clone()).map_err(|_| refuse())?;
+        let prior = prior
+            .last_success_fire_at
+            .zip(prior.last_success_at)
+            .filter(|(fire, at)| at >= fire)
+            .map(|(fire, at)| Carried { fire, at });
+        if prior.is_some_and(|prior| prior >= carried) {
+            return Ok(None);
+        }
+        state["lastSuccessAt"] = carried.at.into();
+        state["lastSuccessFireAt"] = carried.fire.into();
+        Ok(Some(serde_json::to_string_pretty(&state)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replacement(before: Option<&str>) -> Replacement {
+        Replacement {
+            before: before.map(str::to_owned),
+            after: String::new(),
+        }
+    }
+
+    #[test]
+    fn carry_never_regresses_or_invents_legacy_success() {
+        let new = Some(Carried { fire: 100, at: 130 });
+        // No ajob success keeps the original bytes.
+        assert!(replacement(Some("{}")).carry("a", None).unwrap().is_none());
+        // Newer or equal legacy success wins.
+        for prior in [
+            r#"{"lastSuccessAt":300,"lastSuccessFireAt":200}"#,
+            r#"{"lastSuccessAt":130,"lastSuccessFireAt":100}"#,
+        ] {
+            assert!(replacement(Some(prior)).carry("a", new).unwrap().is_none());
+        }
+        // An older or incoherent pair is replaced, other fields kept.
+        for prior in [
+            Some(r#"{"lastSuccessAt":90,"lastSuccessFireAt":80,"x":{"y":1},"agentEnabled":true}"#),
+            Some(r#"{"lastSuccessAt":1,"lastSuccessFireAt":500,"x":{"y":1},"agentEnabled":true}"#),
+        ] {
+            let text = replacement(prior).carry("a", new).unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["lastSuccessAt"], 130);
+            assert_eq!(v["lastSuccessFireAt"], 100);
+            assert_eq!(v["x"]["y"], 1);
+            assert_eq!(v["agentEnabled"], true);
+        }
+        // A missing original state gains only the pair.
+        let text = replacement(None).carry("a", new).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({"lastSuccessAt":130,"lastSuccessFireAt":100})
+        );
+        // Unreadable originals refuse rather than guess.
+        for prior in ["not json", "[1]", r#"{"lastSuccessAt":"x"}"#] {
+            let err = replacement(Some(prior)).carry("a", new).unwrap_err();
+            assert!(err.to_string().contains("Rollback blocked for a"));
+        }
     }
 }
