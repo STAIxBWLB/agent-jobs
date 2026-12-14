@@ -1,0 +1,186 @@
+use super::*;
+use std::os::unix::process::ExitStatusExt;
+use std::time::{Duration, Instant};
+
+fn until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out awaiting fixture");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stopped(pid: u32) -> bool {
+    let ps = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&ps.stdout);
+    state.trim().is_empty() || state.trim().starts_with('Z')
+}
+
+fn interrupt(heavy: bool, signal: &str, number: i32, tick: bool) {
+    let f = declared(
+        heavy,
+        r#"if [ -f ready ]; then exit 0; fi
+trap '' TERM
+/bin/sleep 15 &
+echo "$$ $!" > pids
+: > ready
+wait"#,
+        r#", recoveryMode = "missedFire", recoveryIntervalSeconds = 30"#,
+    );
+    let mut jobs = f
+        .read(JOBS)
+        .replace("timeoutSeconds = 1\n", "timeoutSeconds = 12\n");
+    if tick {
+        let second = jobs[jobs.find("[[jobs]]").unwrap()..].replace("explicit", "second");
+        jobs.push_str(&second);
+        f.put(".ajob/state.json", json!({"explicit":{}, "second":{}}));
+    }
+    f.write(JOBS, &jobs);
+    f.apply(INSTALL);
+    let mut runner = f
+        .command(if tick { TICK } else { EXEC })
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .spawn()
+        .unwrap();
+    until(|| f.root().join("ready").exists());
+    let pids: Vec<u32> = f
+        .read("pids")
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    // Block publication, not signal delivery or the waiter.
+    let lock = ajob_core::Workspace::lock(f.root()).unwrap();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-s", signal, &runner.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    until(|| pids.iter().all(|pid| stopped(*pid)));
+    assert!(runner.try_wait().unwrap().is_none());
+    drop(lock);
+    assert_eq!(runner.wait().unwrap().signal(), Some(number));
+    let ledger = f.json(RECEIPTS);
+    assert!(ledger.get("second").is_none());
+    let row = &ledger["explicit"][0];
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+    assert_eq!(row["ledgerRecorded"], false);
+    assert_eq!(row["child"]["pid"], pids[0]);
+    assert!(!row["child"]["start"].as_str().unwrap().is_empty());
+    let held = invoke(&f, EXEC, "pass", false);
+    assert_eq!(held["processOutcome"], "interrupted");
+    assert_eq!(held["coalescedInto"], row["runId"]);
+    assert_eq!(invoke(&f, RUN, "pass", true)["exitCode"], 0);
+    assert_eq!(f.read("calls").matches("payload").count(), 2);
+}
+
+#[test]
+fn runner_signals_interrupt_the_timed_group_and_hold_the_fire() {
+    for heavy in [false, true] {
+        for (signal, number) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
+            interrupt(heavy, signal, number, false);
+        }
+    }
+}
+
+#[test]
+fn interrupted_tick_never_admits_the_second_due_job() {
+    interrupt(false, "TERM", 15, true);
+}
+
+#[test]
+fn inherited_ignored_hup_stays_ignored_in_runner_and_child() {
+    let f = fixture(
+        false,
+        r#"kill -HUP "$PPID"
+kill -HUP "$$"
+exit 0"#,
+    );
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' HUP; exec \"$@\"",
+            "fixture",
+            AJOB,
+            "--workspace",
+        ])
+        .arg(f.root())
+        .args(EXEC)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(output(out)["exitCode"], 0);
+}
+
+#[test]
+fn payload_signalling_the_runner_then_exiting_keeps_the_interruption() {
+    let f = fixture(false, r#"kill -TERM "$PPID"; exit 0"#);
+    let out = invoke_output(&f, EXEC, "pass", false);
+    assert_eq!(out.status.signal(), Some(15));
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["child"]["pid"].is_number());
+    assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+    assert_eq!(row["ledgerRecorded"], false);
+}
+
+#[test]
+fn signal_while_publishing_does_not_replace_an_observed_exit() {
+    let f = declared(
+        false,
+        r#"echo $$ > pid
+: > ready
+while [ ! -f finish ]; do /bin/sleep 0.02; done
+exit 19"#,
+        "",
+    );
+    f.write(
+        JOBS,
+        &f.read(JOBS)
+            .replace("timeoutSeconds = 1", "timeoutSeconds = 12"),
+    );
+    f.apply(INSTALL);
+    let mut runner = f
+        .command(EXEC)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .spawn()
+        .unwrap();
+    until(|| f.root().join("ready").exists());
+    let lock = ajob_core::Workspace::lock(f.root()).unwrap();
+    f.write("finish", "");
+    // Wait for reaping, not just a zombie. Publication is still blocked.
+    until(|| {
+        !Command::new("/bin/kill")
+            .args(["-0", f.read("pid").trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    });
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &runner.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(lock);
+    assert_eq!(runner.wait().unwrap().signal(), Some(15));
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    assert_eq!(row["processOutcome"], "exited");
+    assert_eq!(row["exitCode"], 19);
+    assert_eq!(row["ledgerRecorded"], true);
+}

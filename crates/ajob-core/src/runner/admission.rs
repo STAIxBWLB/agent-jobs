@@ -24,11 +24,11 @@ fn binding(r: &Receipt, ticket: &Ticket, scheduler: &Scheduler, id: &str) -> Res
     ))
 }
 
-fn deferred(root: &Path, id: &str, ticket: Ticket) -> Result<bool> {
+fn deferred(root: &Path, id: &str, ticket: Ticket, timed: bool) -> Result<bool> {
     let (read, mut write) = std::io::pipe()?;
     write.write_all(&ticket)?;
     drop(write);
-    let output = Command::new("dot")
+    let mut dot = Command::new(crate::child::tool_path("dot", false)?)
         .current_dir(root)
         .args(["admit", "--json", "--wait", "0s", "--"])
         .arg(std::env::current_exe()?)
@@ -37,16 +37,46 @@ fn deferred(root: &Path, id: &str, ticket: Ticket) -> Result<bool> {
         .args(["supervise", "--", id])
         .stdin(read)
         .stderr(Stdio::null())
-        .output()?;
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = dot.stdout.take().unwrap();
+    let mut output = Vec::new();
+    let status = std::thread::scope(|scope| -> std::io::Result<_> {
+        // Drain concurrently so even a large diagnostic cannot block forwarding.
+        let reader = scope.spawn(|| pipe.read_to_end(&mut output));
+        #[cfg(unix)]
+        if timed {
+            // A signal during spawn is already pending. Only signal an
+            // unreaped dot, which forwards to the admitted supervisor group.
+            while dot.try_wait()?.is_none() {
+                let signal = crate::child::pending_signal();
+                if signal != 0 {
+                    // SAFETY: this thread alone reaps the direct child.
+                    unsafe { libc::kill(dot.id() as libc::pid_t, signal) };
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let status = dot.wait()?;
+        reader.join().expect("admission reader panicked")?;
+        Ok(status)
+    })?;
     // dot also exits 75 for a payload exit of 75. Only a real deferral
     // produces this stdout record. Never echo diagnostics or wrapper output.
-    Ok(output.status.code() == Some(75)
-        && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+    Ok(status.code() == Some(75)
+        && serde_json::from_slice::<serde_json::Value>(&output)
             .is_ok_and(|v| v["outcome"] == "deferred"))
 }
 
-pub(super) fn launch(root: &Path, id: &str, mut r: Receipt, ticket: Ticket) -> Result<Receipt> {
-    let admission = deferred(root, id, ticket);
+pub(super) fn launch(
+    root: &Path,
+    id: &str,
+    mut r: Receipt,
+    ticket: Ticket,
+    timed: bool,
+) -> Result<Receipt> {
+    let admission = deferred(root, id, ticket, timed);
     let lock = Workspace::lock(root)?;
     let ledger = lock.ledger()?;
     let row = ledger
@@ -113,8 +143,10 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
     lock.publish(id, &mut r)?;
     let root = lock.root().to_path_buf();
     drop(lock);
-    let result = run_admitted(&root, job, r, |receipt| {
-        Workspace::lock(&root)?.publish(id, receipt)
+    let result = crate::child::with_termination(job.timeout_seconds.is_some(), || {
+        run_admitted(&root, job, r, |receipt| {
+            Workspace::lock(&root)?.publish(id, receipt)
+        })
     })?;
     Ok(result
         .exit_code

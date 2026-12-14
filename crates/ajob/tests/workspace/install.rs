@@ -143,3 +143,60 @@ fn edited_declaration_explains_how_to_restore_then_reinstall() {
     assert_eq!(f.apply(&["install"])["applied"], true);
     assert_eq!(f.call(&["exec", "explicit"])["exitCode"], 0);
 }
+
+#[test]
+fn every_per_job_validation_error_identifies_the_job_and_redacts_references() {
+    let f = standalone("payload");
+    let good = f.read(JOBS);
+    let duplicate = format!("{good}{}", good.trim_start_matches("schema = 2"));
+    for (invalid, id, reason) in [
+        (good.replace("explicit", "bad.id"), "bad.id", "invalid"),
+        (duplicate, "explicit", "duplicate"),
+        (good.replace("explicit", "guard"), "guard", "reserved"),
+        (good.replace("payload", " "), "explicit", "missing program"),
+        (
+            good.replace("agentId", "externalGuard"),
+            "explicit",
+            "explicit owner",
+        ),
+        (
+            good.replace("hour = 0", "hour = 24"),
+            "explicit",
+            "schedule",
+        ),
+        (
+            good.replace("[[jobs]]", "[[jobs]]\ntimeoutSeconds = 0"),
+            "explicit",
+            "timeoutSeconds",
+        ),
+        (
+            good.replace(
+                "command =",
+                &format!("secretEnv = {{ KEY = '{SECRET}#bad field' }}, command ="),
+            ),
+            "explicit",
+            "secret binding",
+        ),
+        (
+            good.replace(
+                "recoveryIntervalSeconds = 60",
+                "recoveryMode = 'missedFire'",
+            ),
+            "explicit",
+            "positive interval",
+        ),
+    ] {
+        f.write(JOBS, &invalid);
+        let out = f.command(&["install"]).output().unwrap();
+        check_redaction(&out);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(id) && error.contains(reason),
+            "{id} {reason}: {error}"
+        );
+    }
+    f.write(JOBS, &format!("{good}timeoutSeconds = '{SECRET}'"));
+    let out = f.command(&["install"]).output().unwrap();
+    check_redaction(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid .ajob/jobs.toml"));
+}

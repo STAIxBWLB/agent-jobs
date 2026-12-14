@@ -23,7 +23,9 @@ pub enum Action {
 pub struct Plan {
     pub action: Action,
     pub selected: Vec<String>,
-    pub excluded: BTreeMap<String, &'static str>,
+    pub excluded: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warnings: BTreeMap<String, Vec<String>>,
     pub units: Vec<Unit>,
     pub retire: Vec<String>,
     pub environment_keys: BTreeMap<String, Vec<String>>,
@@ -201,6 +203,7 @@ impl Workspace {
             declaration_hash: None,
             selected: vec![],
             excluded: BTreeMap::new(),
+            warnings: BTreeMap::new(),
             units: vec![],
             environment_keys: BTreeMap::new(),
             retire: vec![],
@@ -258,9 +261,33 @@ impl Workspace {
             };
             match decision {
                 Err(reason) => {
-                    plan.excluded.insert(id, reason);
+                    plan.excluded.insert(id, reason.into());
                 }
                 Ok(job) => {
+                    let mut replacement = job.clone();
+                    if plan.action == Action::Import {
+                        replacement.enabled = true;
+                    }
+                    let unit = match renderer.render(self.root(), Some(&replacement)) {
+                        Ok(unit) => unit,
+                        Err(error) if ids.is_empty() => {
+                            plan.excluded.insert(id, error.to_string());
+                            continue;
+                        }
+                        Err(error) => bail!("cannot render job {id}: {error}"),
+                    };
+                    let prior = state.scheduler.for_id(&id);
+                    if prior == [&unit] && !guard_missing {
+                        plan.excluded.insert(id, "already active".into());
+                        continue;
+                    }
+                    if prior.iter().any(|u| u.owner == Owner::Ajob && *u != &unit) {
+                        plan.excluded.insert(
+                            id,
+                            "replacement differs. If edited, restore the installed declaration, roll back, then edit and reinstall.".into(),
+                        );
+                        continue;
+                    }
                     plan.environment_keys.insert(
                         id.clone(),
                         job.program
@@ -270,22 +297,16 @@ impl Workspace {
                             .cloned()
                             .collect(),
                     );
-                    let mut replacement = job.clone();
-                    if plan.action == Action::Import {
-                        replacement.enabled = true;
-                    }
-                    let unit = renderer.render(self.root(), Some(&replacement))?;
-                    let prior = state.scheduler.for_id(&id);
-                    if prior == [&unit] && !guard_missing {
-                        plan.excluded.insert(id, "already active");
-                        continue;
-                    }
-                    if prior.iter().any(|u| u.owner == Owner::Ajob && *u != &unit) {
-                        plan.excluded.insert(
-                            id,
-                            "replacement differs. If edited, restore the installed declaration, roll back, then edit and reinstall.",
-                        );
-                        continue;
+                    for (tool, needed) in [
+                        ("dot", job.heavy == Some(true)),
+                        ("asuite", !job.program.secret_env.is_empty()),
+                    ] {
+                        if needed && crate::child::tool_path(tool, true).is_err() {
+                            plan.warnings
+                                .entry(id.clone())
+                                .or_default()
+                                .push(format!("{tool} not found in scheduler search paths"));
+                        }
                     }
                     plan.retire.extend(
                         prior
