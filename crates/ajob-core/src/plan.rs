@@ -21,6 +21,10 @@ pub enum Action {
 
 #[derive(Serialize)]
 pub struct Plan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: BTreeMap<String, Observation>,
     pub action: Action,
     pub selected: Vec<String>,
     pub excluded: BTreeMap<String, String>,
@@ -41,6 +45,8 @@ pub struct Plan {
 // A migration also journals both legacy flags and the projected declarations.
 #[derive(Serialize, Deserialize)]
 struct Change {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<Live>,
     declarations: String,
     #[serde(default)]
     migration: Option<Migration>,
@@ -62,6 +68,62 @@ struct Change {
     // journal written before this record existed.
     #[serde(default)]
     evidence: Option<BTreeMap<String, ImportEvidence>>,
+}
+
+// A prefix is journaled before each registration. Never remove a later
+// unit whose registration was not even attempted.
+#[derive(Serialize, Deserialize)]
+struct Live {
+    backend: Backend,
+    paths: BTreeMap<String, Vec<std::path::PathBuf>>,
+    attempted: usize,
+}
+
+impl Change {
+    fn original(&self) -> Result<Scheduler> {
+        if self.before.is_empty() && self.live.is_some() {
+            return Ok(Scheduler {
+                backend: self.live.as_ref().map(|l| l.backend),
+                ..Scheduler::default()
+            });
+        }
+        Ok(serde_json::from_str(&self.before)?)
+    }
+
+    fn additions(&self) -> Result<Vec<Unit>> {
+        let original = self.original()?;
+        let after: Scheduler = serde_json::from_str(&self.after)?;
+        after.validate()?;
+        let live = self.live.as_ref().context("missing live journal")?;
+        let added: Vec<_> = after
+            .units
+            .into_iter()
+            .filter(|u| !original.units.contains(u))
+            .collect();
+        ensure!(
+            after.backend == Some(live.backend)
+                && original.backend == after.backend
+                && self.migration.is_none()
+                && added.len() == live.paths.len()
+                && added.iter().all(|u| live.paths.contains_key(&u.label))
+                && live.attempted <= added.len()
+                && (!self.applied || live.attempted == added.len()),
+            "inconsistent live recovery journal"
+        );
+        Ok(added)
+    }
+}
+
+impl Live {
+    fn inspect(&self, host: &dyn Host, unit: &Unit) -> Result<Observation> {
+        let observed = host.observe(unit)?;
+        ensure!(
+            self.paths[&unit.label].iter().eq(observed.files.keys()),
+            "registration paths changed for {}",
+            unit.label
+        );
+        Ok(observed)
+    }
 }
 
 const EVIDENCE_VERSION: u32 = 1;
@@ -173,18 +235,22 @@ impl Workspace {
             (state, plan) = (fresh_state, fresh);
         }
         if action == Action::Rollback {
-            self.rollback(&mut history)?;
+            self.rollback(&mut history, renderer.host())?;
         } else {
             let change = state.prepare(&plan, agent, self.read(STATE)?)?;
             history.push(change);
             self.save(RECOVERY, &history)?;
-            if let Err(error) = self.activate(&state.scheduler, history.last().unwrap()) {
-                self.rollback(&mut history)
-                    .context("activation failed, review rollback")?;
+            let activation = self
+                .activate(&state.scheduler, &mut history, renderer.host())
+                .and_then(|()| {
+                    history.last_mut().unwrap().applied = true;
+                    self.save(RECOVERY, &history)
+                });
+            if let Err(error) = activation {
+                self.rollback(&mut history, renderer.host())
+                    .with_context(|| format!("activation failed ({error:#}), review rollback"))?;
                 return Err(error).context("activation failed, restored previous state");
             }
-            history.last_mut().unwrap().applied = true;
-            self.save(RECOVERY, &history)?;
         }
         plan.applied = true;
         Ok(plan)
@@ -198,7 +264,21 @@ impl Workspace {
         agent: bool,
         history: &[Change],
     ) -> Result<(Snapshot, Plan)> {
+        let host = renderer.host();
+        let backend = host.map(Host::backend);
+        ensure!(
+            backend.is_none() || action != Action::Import,
+            "live import is unsupported"
+        );
+        if let Some(last) = history.last() {
+            ensure!(
+                last.live.as_ref().map(|l| l.backend) == backend,
+                "rollback journal requires the original mode and scheduler"
+            );
+        }
         let mut plan = Plan {
+            backend,
+            registrations: BTreeMap::new(),
             action,
             declaration_hash: None,
             selected: vec![],
@@ -211,7 +291,12 @@ impl Workspace {
             applied: false,
             carried_success: BTreeMap::new(),
         };
-        let state = self.snapshot()?;
+        let first = history.is_empty() && matches!(action, Action::Install | Action::Start)
+            || history
+                .last()
+                .is_some_and(|c| !c.applied && c.before.is_empty());
+        let state = self.snapshot_for(backend.filter(|_| first))?;
+        state.scheduler.check_mode(renderer)?;
         ensure!(
             action != Action::Import || !state.invalid_legacy,
             "invalid or unreadable schema 2 manifest"
@@ -219,10 +304,51 @@ impl Workspace {
         if action == Action::Rollback {
             if let Some(change) = history.last() {
                 self.review_restore(&state, change, &mut plan)?;
+                if let (Some(host), Some(live)) = (host, &change.live) {
+                    for unit in change.additions()?.into_iter().take(live.attempted) {
+                        // A copied workspace must not remove another workspace's units.
+                        let job = if unit.guard {
+                            None
+                        } else {
+                            Some(state.jobs.get(&unit.id).context("missing live job")?)
+                        };
+                        ensure!(
+                            renderer.render(self.root(), job)?.label == unit.label,
+                            "registration belongs to a different workspace"
+                        );
+                        let observed = live.inspect(host, &unit)?;
+                        observed.check_removal(&unit)?;
+                        plan.registrations.insert(unit.label, observed);
+                    }
+                    plan.retire
+                        .retain(|label| plan.registrations.contains_key(label));
+                }
             }
         } else {
             self.check_recovery()?;
             self.preview(renderer, &state, ids, &mut plan)?;
+            if let Some(host) = host {
+                for unit in &plan.units {
+                    let observed = host.observe(unit)?;
+                    ensure!(
+                        observed.absent(),
+                        "foreign file or loaded label for {}",
+                        unit.label
+                    );
+                    plan.registrations.insert(unit.label.clone(), observed);
+                }
+                if !plan.units.is_empty() {
+                    if let Some(guard) = state.scheduler.for_id("guard").first() {
+                        ensure!(host.observe(guard)?.loaded(), "workspace guard drift");
+                    }
+                    if let Some(message) = host.warning() {
+                        plan.warnings
+                            .entry("workspace".into())
+                            .or_default()
+                            .push(message);
+                    }
+                }
+            }
         }
         plan.fingerprint = digest(&(
             self.root(),
@@ -329,8 +455,36 @@ impl Workspace {
         Ok(())
     }
 
-    fn activate(&self, scheduler: &Scheduler, change: &Change) -> Result<()> {
-        self.write(SCHEDULER, change.retired.as_bytes())?;
+    fn activate(
+        &self,
+        scheduler: &Scheduler,
+        history: &mut [Change],
+        host: Option<&dyn Host>,
+    ) -> Result<()> {
+        if let Some(host) = host {
+            let i = history.len() - 1;
+            let units = history[i].additions()?;
+            for (index, unit) in units.iter().enumerate() {
+                let live = history[i].live.as_mut().unwrap();
+                ensure!(
+                    live.inspect(host, unit)?.absent(),
+                    "registration changed for {}",
+                    unit.label
+                );
+                live.attempted = index + 1;
+                self.save(RECOVERY, &history)?;
+                host.register(unit)?;
+                ensure!(
+                    host.observe(unit)?.loaded(),
+                    "{} was not loaded",
+                    unit.label
+                );
+            }
+        }
+        let change = history.last().unwrap();
+        if host.is_none() {
+            self.write(SCHEDULER, change.retired.as_bytes())?;
+        }
         if let Some(migration) = &change.migration {
             migration.publish(self)?;
         }
@@ -435,7 +589,7 @@ impl Workspace {
             },
             "declarations changed. First restore the installed declaration, roll back later changes and this installation in reverse order, then edit and reinstall."
         );
-        let original: Scheduler = serde_json::from_str(&change.before)?;
+        let original = change.original()?;
         let retired: Scheduler = serde_json::from_str(&change.retired)?;
         let expected: Scheduler = serde_json::from_str(&change.after)?;
         ensure!(
@@ -630,7 +784,7 @@ impl Workspace {
         Ok(carried)
     }
 
-    fn rollback(&self, history: &mut Vec<Change>) -> Result<()> {
+    fn rollback(&self, history: &mut Vec<Change>, host: Option<&dyn Host>) -> Result<()> {
         let carried = self.carry(history.last().unwrap())?;
         let change = history.last_mut().unwrap();
         if let Some(migration) = &change.migration {
@@ -640,9 +794,29 @@ impl Workspace {
         change.applied = false;
         self.save(RECOVERY, history)?;
         let change = history.pop().unwrap();
+        if let Some(live) = &change.live {
+            let host = host.context("live rollback requires --live")?;
+            for unit in change.additions()?.into_iter().take(live.attempted).rev() {
+                live.inspect(host, &unit)?.check_removal(&unit)?;
+                host.remove(&unit)?;
+                ensure!(
+                    host.observe(&unit)?.absent(),
+                    "{} is still registered",
+                    unit.label
+                );
+            }
+            if self.read(STATE)?.as_ref() == Some(&change.initial_state) {
+                self.restore(STATE, change.prior_state.as_deref())?;
+            }
+            self.restore(
+                SCHEDULER,
+                (!change.before.is_empty()).then_some(&change.before),
+            )?;
+            return self.save(RECOVERY, history);
+        }
         let mut current: Scheduler =
             serde_json::from_str(&self.read(SCHEDULER)?.context("scheduler missing")?)?;
-        let original: Scheduler = serde_json::from_str(&change.before)?;
+        let original = change.original()?;
         current
             .units
             .retain(|u| u.owner != Owner::Ajob || original.units.contains(u));
@@ -731,6 +905,15 @@ impl Snapshot {
         self.scheduler.validate()?;
         let after = serde_json::to_string_pretty(&self.scheduler)?;
         Ok(Change {
+            live: plan.backend.map(|backend| Live {
+                backend,
+                paths: plan
+                    .registrations
+                    .iter()
+                    .map(|(label, o)| (label.clone(), o.files.keys().cloned().collect()))
+                    .collect(),
+                attempted: 0,
+            }),
             before: self.files.scheduler.clone(),
             declarations: self.declarations_hash()?,
             migration,

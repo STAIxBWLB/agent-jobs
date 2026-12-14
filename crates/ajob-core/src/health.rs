@@ -19,6 +19,7 @@ impl Report {
 impl Workspace {
     pub fn status(&self, renderer: &impl Renderer) -> Result<Report> {
         let state = self.snapshot()?;
+        state.scheduler.check_mode(renderer)?;
         let mut report = Report::default();
         let states = self.states()?;
         if self.check_recovery().is_err() {
@@ -36,9 +37,28 @@ impl Workspace {
                 "missing or mismatched workspace guard".into(),
             );
         }
+        if let Some(host) = renderer.host() {
+            for unit in &state.scheduler.units {
+                let reason = match host.observe(unit) {
+                    Ok(o) if o.loaded() => continue,
+                    Ok(o) if o.files.values().any(Option::is_none) => {
+                        "registration file missing".into()
+                    }
+                    Ok(o) if o.files.values().any(|v| *v == Some(false)) => {
+                        "registration file differs".into()
+                    }
+                    Ok(_) => "registration not loaded".into(),
+                    Err(error) => error.to_string(),
+                };
+                report.drift.insert(unit.id.clone(), reason);
+            }
+        }
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         for id in ids {
+            if report.drift.contains_key(&id) {
+                continue;
+            }
             let units = state.scheduler.for_id(&id);
             let registered = units.iter().any(|u| u.owner == Owner::Ajob);
             let Some(job) = state.jobs.get(&id) else {
@@ -91,7 +111,13 @@ impl Workspace {
                             s.last_success_at == r.finished_at && s.last_exit_code == Some(0)
                         }) =>
                 {
-                    if state.scheduler.health.get(&id) == Some(&r.run_id) {
+                    if state.scheduler.backend.is_some() {
+                        match r.source {
+                            crate::Source::Manual => "scheduled success required",
+                            _ if report.drift.contains_key("guard") => "workspace guard drift",
+                            _ => "healthy",
+                        }
+                    } else if state.scheduler.health.get(&id) == Some(&r.run_id) {
                         "healthy"
                     } else {
                         "missing matching health evidence"

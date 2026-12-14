@@ -8,6 +8,7 @@ mod plan;
 mod runner;
 mod schedule;
 
+pub use child::wait as wait_child;
 pub use health::*;
 pub use model::*;
 pub use plan::*;
