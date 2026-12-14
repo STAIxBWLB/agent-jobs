@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Collect target-specific linked notices and the pinned Rust distribution notice."""
+"""Collect target-specific linked notices and the vendored Rust distribution notice."""
 
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,19 +18,10 @@ def cargo(*args):
 
 
 rust = re.search(r'channel = "(.+)"', (root / "rust-toolchain.toml").read_text())[1]
-name = f"rust-standard-library-{rust}"
-url, expected = (root / "licenses" / f"{name}.source").read_text().splitlines()
-notice = root / "target" / "licenses" / name
-if not notice.exists():
-    data = subprocess.check_output(["curl", "-fsS", "--max-time", "60", "--retry", "2", url])
-    if hashlib.sha256(data).hexdigest() != expected:
-        sys.exit("Unexpected Rust notice digest")
-    notice.parent.mkdir(parents=True, exist_ok=True)
-    notice.write_bytes(data)
-if hashlib.sha256(notice.read_bytes()).hexdigest() != expected:
-    sys.exit("Invalid cached Rust notice")
-
-notices = {notice.read_text(): [f"Rust standard library {rust}"]}
+notice = root / "licenses" / f"rust-standard-library-{rust}"
+if not notice.is_file():
+    sys.exit(f"Add the Rust standard library notice at licenses/{notice.name}")
+notices = {notice.read_text(encoding="utf-8"): [f"Rust standard library {rust}"]}
 packages = {(p["name"], "v" + p["version"]): p for p in
             json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))["packages"]}
 tree = cargo("tree", "-p", "ajob", "-e", "normal,no-proc-macro", "--target", target,
@@ -52,4 +42,4 @@ for crate, version in sorted({tuple(line.split()[:2]) for line in tree.splitline
 
 print("\najob contains the following software under these notices.")
 for text, names in notices.items():
-    print(f"\n{'-' * 80}\n{', '.join(names)}\n\n{text.strip()}")
+    print(f"\n{'-' * 80}\n{', '.join(names)}\n\n{text}")
