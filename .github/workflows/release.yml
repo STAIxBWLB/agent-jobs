@@ -1,0 +1,228 @@
+name: Release archives
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "licenses/**"
+      - "LICENSE"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+# A distinct group for every run also prevents replacement of pending releases.
+concurrency:
+  group: release-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Require matching version and successful CI on the same tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-ci.sh "$GITHUB_REF_NAME"
+
+  build:
+    needs: gate
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' || needs.gate.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare the locked build
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal --target "$TARGET"
+          cargo fetch --locked
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 -m venv "$RUNNER_TEMP/tools"
+            "$RUNNER_TEMP/tools/bin/pip" install cargo-zigbuild==0.23.4 ziglang==0.16.0
+            echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build ajob
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/build"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo zigbuild --locked --offline --release --bin ajob --target "$TARGET.2.17"
+          else
+            cargo build --locked --offline --release --bin ajob --target "$TARGET"
+          fi
+      - name: Sign and notarize a tagged macOS binary when configured
+        id: sign
+        if: github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/sign-macos-release.sh "target/$TARGET/release/ajob"
+      - name: Package the CLI and notices
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed || 'false' }}
+        run: |
+          tag=$(scripts/check-versions.sh)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag="$GITHUB_REF_NAME"; fi
+          scripts/package-release.sh "$tag" "$TARGET" "target/$TARGET/release/ajob" package/dist
+          printf '%s\n' "$SIGNED" > package/signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: package/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    if: "!cancelled() && needs.build.result == 'success'"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: package
+      - name: Verify and smoke test the archive on its native platform
+        run: |
+          base=$(scripts/check-versions.sh)
+          tag=$base
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag="$GITHUB_REF_NAME"; fi
+          sum=$(scripts/verify-release.py "$tag" package/dist --target "$TARGET")
+          mkdir unpacked
+          tar -xzf "package/dist/ajob-$tag-$TARGET.tar.gz" -C unpacked
+          scripts/smoke.sh "$PWD/unpacked/ajob" "${base#v}"
+          echo "SUM=$sum" >> "$GITHUB_ENV"
+          echo "VERSION=${base#v}" >> "$GITHUB_ENV"
+      - name: Test offline with glibc 2.17
+        if: runner.os == 'Linux'
+        run: |
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              image=quay.io/pypa/manylinux2014_x86_64@sha256:87d00d62fe5a878c2ac82a1b6dd025b930ff665db6204298eff11f5d13cd0c35 ;;
+            aarch64-unknown-linux-gnu)
+              image=quay.io/pypa/manylinux2014_aarch64@sha256:3f24d3bca8d61e80cd0fe38806b5f437115066c743d535629ab5c8fa81c4092c ;;
+            *) exit 2 ;;
+          esac
+          docker run --rm --network none -e VERSION \
+            --volume "$PWD/unpacked/ajob:/opt/ajob:ro" \
+            --volume "$PWD/scripts/smoke.sh:/opt/smoke.sh:ro" \
+            "$image" /bin/sh -ec '
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+              /bin/sh /opt/smoke.sh /opt/ajob "$VERSION"
+            '
+      - name: Verify tagged signatures and record the tested digest
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          signed=$(cat package/signed)
+          if [[ "$signed" == true ]]; then
+            test "$RUNNER_OS" = macOS
+            scripts/sign-macos-release.sh --verify-archive "package/dist/ajob-$GITHUB_REF_NAME-$TARGET.tar.gz"
+          else
+            test "$signed" = false
+          fi
+          mkdir -p package/evidence
+          printf '%s signed=%s\n' "$SUM" "$signed" > "package/evidence/$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: tested-${{ matrix.target }}
+          path: |
+            package/dist
+            package/evidence
+          if-no-files-found: error
+
+  release:
+    needs: [gate, smoke]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          merge-multiple: true
+          path: tested
+      - name: Require exactly four tested archives with matching checksums
+        id: policy
+        run: scripts/verify-release.py "$GITHUB_REF_NAME" tested/dist --evidence tested/evidence >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: tested/dist/*.tar.gz
+      - name: Create and compare the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.policy.outputs.macos_signed }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')" = "$(git rev-parse HEAD)"
+          echo "Linux requires glibc 2.17 or later." > notes.md
+          if [[ "$SIGNED" != true ]]; then
+            echo "Draft only. One or both macOS builds lack verified Developer ID signing and notarization." >> notes.md
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file notes.md tested/dist/*
+          gh release download "$GITHUB_REF_NAME" --dir draft
+          scripts/verify-release.py "$GITHUB_REF_NAME" tested/dist --draft draft
+      - name: Publish a stable release with both macOS signatures verified
+        if: steps.policy.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')" = "$(git rev-parse HEAD)"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

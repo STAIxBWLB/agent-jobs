@@ -8,6 +8,7 @@ use launchd::LaunchAgent;
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
+#[command(version)]
 #[command(about = "Inspect and exercise jobs in a simulated scheduler workspace")]
 struct Cli {
     #[arg(long, global = true)]

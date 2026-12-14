@@ -1,0 +1,39 @@
+#!/bin/sh
+# This script also runs without network or Python inside the glibc 2.17 image.
+set -eu
+binary=${1:?absolute binary path required}
+version=${2:?expected workspace version required}
+case "$binary" in /*) ;; *) exit 2 ;; esac
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/.ajob" "$work/home" "$work/bin"
+run() {
+  env -i HOME="$work/home" PATH="$work/bin" "$binary" --workspace "$work" "$@"
+}
+[ "$(run --version)" = "ajob $version" ]
+run --help | grep -q 'install'
+printf '%s\n' '{"units":[]}' > "$work/.ajob/scheduler.json"
+cat > "$work/.ajob/jobs.toml" <<'TOML'
+schema = 2
+[[jobs]]
+id = "smoke"
+title = "Archive smoke test"
+program = { command = "/bin/sh", args = ["-c", "echo ran >> result"] }
+schedule = { hour = 1, minute = 2 }
+logs = { dir = "logs" }
+TOML
+apply() {
+  run "$1" > "$work/plan"
+  fingerprint=$(sed -n 's/.*"fingerprint": "\([a-f0-9]*\)".*/\1/p' "$work/plan")
+  [ "${#fingerprint}" -eq 64 ]
+  run "$1" --confirm "$fingerprint" > "$work/applied"
+  grep -q '"applied": true' "$work/applied"
+}
+apply install
+[ ! -e "$work/result" ]
+run run smoke > "$work/receipt"
+grep -q '"exitCode": 0' "$work/receipt"
+[ "$(cat "$work/result")" = ran ]
+apply rollback
+grep -Fq '"units": []' "$work/.ajob/scheduler.json"
+echo "Simulated install, run and rollback passed for ajob $version"
