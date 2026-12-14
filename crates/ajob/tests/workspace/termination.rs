@@ -124,6 +124,18 @@ exit 0"#,
 }
 
 #[test]
+fn payload_signalling_the_runner_then_exiting_keeps_the_interruption() {
+    let f = fixture(false, r#"kill -TERM "$PPID"; exit 0"#);
+    let out = invoke_output(&f, EXEC, "pass", false);
+    assert_eq!(out.status.signal(), Some(15));
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["child"]["pid"].is_number());
+    assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+    assert_eq!(row["ledgerRecorded"], false);
+}
+
+#[test]
 fn signal_while_publishing_does_not_replace_an_observed_exit() {
     let f = declared(
         false,

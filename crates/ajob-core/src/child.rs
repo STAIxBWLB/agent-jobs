@@ -260,7 +260,9 @@ pub(crate) fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcom
         // SAFETY: process_group(0) made this child leader of a distinct group.
         if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
+            // macOS can return EPERM when only the exited leader remains.
+            // Reap it without replacing the interruption or timeout we observed.
+            if child.try_wait()?.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);
