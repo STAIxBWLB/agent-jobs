@@ -106,8 +106,23 @@ case "$APPLE_API_KEY" in
 esac
 grep -Fx -- '-----BEGIN PRIVATE KEY-----' "$work/notary-key.p8" >/dev/null
 ditto -c -k --keepParent "$binary" "$work/ajob.zip"
-xcrun notarytool submit "$work/ajob.zip" \
-  --key "$work/notary-key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
-  --wait --output-format json >"$work/notary-result.json"
-jq -e '.status == "Accepted"' "$work/notary-result.json" >/dev/null
+result="$work/notary-result.json"
+if ! xcrun notarytool submit "$work/ajob.zip" \
+    --key "$work/notary-key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+    --wait --output-format json >"$result" 2>/dev/null ||
+    ! jq -e '.status == "Accepted"' "$result" >/dev/null 2>&1; then
+  # Tool errors and free-form messages can contain signing arguments.
+  submission=$(jq -r '.id' "$result" 2>/dev/null || true)
+  status=$(jq -r '.status' "$result" 2>/dev/null || true)
+  case "$status" in
+    Accepted|Invalid|Rejected|"In Progress") ;;
+    *) status=unavailable ;;
+  esac
+  if [[ "$submission" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+    echo "Notarization status: $status. Fetch the log with xcrun notarytool log $submission" >&2
+  else
+    echo "Notarization status: $status. Find the submission ID with xcrun notarytool history and use it with xcrun notarytool log." >&2
+  fi
+  exit 1
+fi
 output signed=true

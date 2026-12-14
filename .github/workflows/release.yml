@@ -206,23 +206,58 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: tested/dist/*.tar.gz
-      - name: Create and compare the draft
+      - name: Create or refresh the draft, compare assets and publish if eligible
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNED: ${{ steps.policy.outputs.macos_signed }}
+          PUBLISH: ${{ steps.policy.outputs.publish }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')" = "$(git rev-parse HEAD)"
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          repo=repos/$GITHUB_REPOSITORY
+          head=$(git rev-parse HEAD)
+          # Tag reads and release writes are separate requests. A move between
+          # them can briefly expose a release, and a later move is undetectable.
+          check_tag() {
+            local actual
+            actual=$(gh api "$repo/commits/$tag" --jq '.sha') && [[ "$actual" == "$head" ]] ||
+              { echo "Release tag moved or could not be verified" >&2; return 1; }
+          }
+          # GraphQL also finds drafts by pending tag. A lookup failure must stop the run.
+          # shellcheck disable=SC2016
+          id=$(gh api graphql -F owner='{owner}' -F name='{repo}' -f tag="$tag" -f query='
+            query($owner:String!, $name:String!, $tag:String!) {
+              repository(owner:$owner, name:$name) { release(tagName:$tag) { databaseId isDraft } }
+            }' --jq '.data.repository.release | if . == null then "absent" elif .isDraft then .databaseId else "published" end')
           echo "Linux requires glibc 2.17 or later." > notes.md
           if [[ "$SIGNED" != true ]]; then
             echo "Draft only. One or both macOS builds lack verified Developer ID signing and notarization." >> notes.md
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file notes.md tested/dist/*
-          gh release download "$GITHUB_REF_NAME" --dir draft
-          scripts/verify-release.py "$GITHUB_REF_NAME" tested/dist --draft draft
-      - name: Publish a stable release with both macOS signatures verified
-        if: steps.policy.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')" = "$(git rev-parse HEAD)"
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          check_tag
+          if [[ "$id" == absent ]]; then
+            gh release create "$tag" --verify-tag --draft --notes-file notes.md
+          elif [[ "$id" =~ ^[0-9]+$ ]]; then
+            gh api --silent -X PATCH "$repo/releases/$id" -F body=@notes.md
+          else
+            echo "Expected an unpublished draft. Check the existing release before retrying." >&2
+            exit 1
+          fi
+          check_tag
+          draft=$(gh release view "$tag" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          [[ "$draft" =~ ^[0-9]+$ && ( "$id" == absent || "$id" == "$draft" ) ]]
+          gh release upload "$tag" tested/dist/* --clobber
+          check_tag
+          gh release download "$tag" --dir draft
+          scripts/verify-release.py "$tag" tested/dist --draft draft
+          if [[ "$PUBLISH" == true ]]; then
+            check_tag
+            # Even a lost response can mean the publication went through.
+            rc=0
+            gh api --silent -X PATCH "$repo/releases/$draft" -F draft=false || rc=$?
+            if ! check_tag; then
+              gh api --silent -X PATCH "$repo/releases/$draft" -F draft=true
+              exit 1
+            fi
+            exit "$rc"
+          fi

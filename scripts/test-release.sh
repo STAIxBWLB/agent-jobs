@@ -50,6 +50,27 @@ reject ci none "$tag"
 reject ci other "$tag"
 test "$(env -i PATH="$PATH" scripts/sign-macos-release.sh "$binary")" = signed=false
 
+# Exercise just the submission block without signing or touching a keychain.
+sed -n '/^result=".*notary-result.json"/,/^fi$/p' scripts/sign-macos-release.sh > "$work/submit"
+cat > "$work/bin/xcrun" <<'STUB'
+#!/bin/sh
+echo "private diagnostics" >&2
+if [ "$CASE" = failed ]; then exit 1; fi
+echo '{"id":"00000000-0000-0000-0000-000000000001","status":"Invalid","message":"private diagnostics"}'
+STUB
+chmod +x "$work/bin/xcrun"
+ln -s "$(command -v jq)" "$work/bin/jq"
+for scenario in rejected failed; do
+  reject env -i PATH="$work/bin" work="$work" CASE="$scenario" "$BASH" -e "$work/submit"
+  if grep -q private "$work/log"; then exit 1; fi
+  grep -q 'xcrun notarytool log' "$work/log"
+  if [[ "$scenario" == rejected ]]; then
+    grep -q 'Invalid.*log 00000000-0000-0000-0000-000000000001' "$work/log"
+  else
+    grep -q unavailable "$work/log"
+  fi
+done
+
 dist=$work/dist
 proof=$work/proof
 targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
@@ -77,6 +98,68 @@ archive=$dist/$stem.tar.gz
 cp "$dist"/* "$work/draft/"
 draft() { scripts/verify-release.py "$tag" "$dist" --draft "$work/draft"; }
 draft
+
+# Run the workflow's draft step against local assets and a fake release API.
+awk '/^        id: draft$/ {step=1} step && /^        run: \|$/ {run=1; next}
+     run && /^      - / {exit}
+     run && /^          / {print substr($0,11)}' .github/workflows/release.yml > "$work/release"
+cat > "$work/bin/gh" <<'STUB'
+#!/bin/sh
+set -eu
+case "$*" in
+  "api graphql "*)
+    case "$CASE" in
+      fresh) echo absent ;;
+      published) echo published ;;
+      *) echo 42 ;;
+    esac ;;
+  api\ */commits/*)
+    if [ -f moved ]; then echo changed; else git rev-parse HEAD; fi ;;
+  "release view "*) echo 42 ;;
+  "release create "*" --draft "*) echo create >> writes ;;
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -F body=@notes.md") echo refresh >> writes ;;
+  "release upload "*" --clobber")
+    echo upload >> writes
+    cp tested/dist/* assets/
+    if [ "$CASE" = moved_draft ]; then touch moved; fi ;;
+  "release download "*) cp -R assets draft ;;
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -F draft=false")
+    echo publish >> writes
+    if [ "$CASE" = moved_public ]; then touch moved; fi
+    if [ "$CASE" = lost_response ]; then touch moved; exit 1; fi ;;
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -F draft=true") echo redraft >> writes ;;
+  *) exit 1 ;;
+esac
+STUB
+mkdir -p "$work/job/tested"
+ln -s "$dist" "$work/job/tested/dist"
+ln -s "$PWD/scripts" "$work/job/scripts"
+for tool in bash cp dirname git python3 sed touch; do
+  ln -s "$(command -v "$tool")" "$work/bin/$tool"
+done
+git_dir=$(git rev-parse --absolute-git-dir)
+release() (
+  cd "$work/job" || exit 1
+  rm -rf draft moved assets
+  mkdir assets
+  : > writes
+  if [[ "$1" != fresh ]]; then echo partial > "assets/$stem.tar.gz"; fi
+  env -i PATH="$work/bin" GIT_DIR="$git_dir" GITHUB_REPOSITORY=fixture/repo \
+    GITHUB_REF_NAME="$tag" CASE="$1" SIGNED=true PUBLISH=true bash ../release
+)
+release fresh
+grep -qx create "$work/job/writes"
+release retry
+test "$(cat "$work/job/writes")" = $'refresh\nupload\npublish'
+reject release published
+test ! -s "$work/job/writes"
+reject release moved_draft
+test "$(cat "$work/job/writes")" = $'refresh\nupload'
+for scenario in moved_public lost_response; do
+  reject release "$scenario"
+  test "$(cat "$work/job/writes")" = $'refresh\nupload\npublish\nredraft'
+done
+
 mv "$work/draft/$stem.tar.gz" "$work/draft/extra.tar.gz"
 reject draft
 mv "$work/draft/extra.tar.gz" "$work/draft/$stem.tar.gz"
