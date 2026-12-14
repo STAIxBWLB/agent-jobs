@@ -40,6 +40,30 @@ ajob --workspace "$demo" next report --after 1767225600 --count 3
 
 ## Install
 
+### Verify a release archive
+
+When a release is available, download the matching `ajob-<tag>-<target>.tar.gz` and `.sha256` from [Releases](https://github.com/STAIxBWLB/agent-jobs/releases). Choose `aarch64` for arm64 or `x86_64` for Intel/AMD. The platform suffix is `apple-darwin` for macOS or `unknown-linux-gnu` for Linux with glibc 2.17 or later.
+
+Set `tag` and `target` to the downloaded version and platform. In the download directory verify both the checksum and GitHub attestation, then install the CLI in a directory on your PATH.
+
+```sh
+set -eu
+stem="ajob-${tag}-${target}"
+if command -v sha256sum >/dev/null; then
+  sha256sum -c "$stem.sha256"
+else
+  shasum -a 256 -c "$stem.sha256"
+fi
+gh attestation verify "$stem.tar.gz" --repo STAIxBWLB/agent-jobs
+unpack=$(mktemp -d)
+tar -xzf "$stem.tar.gz" -C "$unpack"
+mkdir -p "$HOME/.local/bin"
+install -m 755 "$unpack/ajob" "$HOME/.local/bin/ajob"
+"$HOME/.local/bin/ajob" --version
+```
+
+Keep the included `LICENSE` with the binary when redistributing it.
+
 ### Standalone from source
 
 Use Rust 1.93 or later from the repository root. Put Cargo's binary directory (normally `$HOME/.cargo/bin`) on `PATH`.
@@ -52,7 +76,14 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `ajob`. If you have Suite installed, check `asuite list` for the IDs supported by your version. Use the source build until a release and catalog entry are available.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `ajob`. Release archives contain the standalone CLI. The Suite manifest and catalog entry are separate work.
+
+### Cut a release
+
+1. Update the workspace version and lockfile together. Review the build and smoke jobs for all four targets on the workflow PR. For local checks, run `cargo fetch --locked`, `cargo build --locked --release --bin ajob` and `scripts/test-release.sh target/release/ajob`. These checks use synthetic CI and signing results. Packaging reads the linked crates' notices and the Rust standard library notice offline. When changing the toolchain, update the matching notice in `licenses/`.
+2. The release requires a successful `ci.yml` run on the same Git tree. PR CI tests the PR head. If `main` moved after PR CI, run `ci.yml` on the commit to be tagged first. After separate release approval, tag the reviewed commit with `v` followed by the workspace version and push that tag. A suffix such as `-rc.1` keeps the draft unpublished.
+3. Never move a release tag once pushed. The workflow builds and tests each archive, including offline Linux checks on glibc 2.17. It verifies the tested digests, attests the archives, uploads a draft and compares all eight downloaded files byte for byte. Retry a partial upload by rerunning the workflow for the same tag. It replaces matching draft assets and stops if the release is already published.
+4. Only a stable tag with both macOS binaries signed and notarized can publish automatically. Without Apple signing values, the notes explain why the release remains a draft. Partial signing configuration fails the build. Pull requests run read-only builds and smoke tests without signing.
 
 ## Register user timers
 
