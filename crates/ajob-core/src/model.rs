@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) const JOBS: &str = ".ajob/jobs.toml";
@@ -11,7 +11,60 @@ pub(crate) const MARU: &str = ".maru/jobs.json";
 pub(crate) const SCHEDULER: &str = ".ajob/scheduler.json";
 pub(crate) const LEDGER: &str = ".ajob/receipts.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Launchd,
+    Systemd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Observation {
+    // None means absent. A present file must match the expected bytes.
+    pub files: BTreeMap<PathBuf, Option<bool>>,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+impl Observation {
+    pub fn loaded(&self) -> bool {
+        self.enabled && self.active && self.files.values().all(|v| *v == Some(true))
+    }
+
+    pub fn absent(&self) -> bool {
+        !self.enabled && !self.active && self.files.values().all(Option::is_none)
+    }
+
+    pub fn check_removal(&self, unit: &Unit) -> Result<()> {
+        ensure!(
+            !self.files.values().any(|v| *v == Some(false)),
+            "foreign file for {}",
+            unit.label
+        );
+        ensure!(
+            !(self.enabled || self.active) || self.files.values().all(Option::is_some),
+            "unowned loaded label {}",
+            unit.label
+        );
+        Ok(())
+    }
+}
+
+pub trait Host {
+    fn backend(&self) -> Backend;
+    fn observe(&self, unit: &Unit) -> Result<Observation>;
+    fn register(&self, unit: &Unit) -> Result<()>;
+    fn remove(&self, unit: &Unit) -> Result<()>;
+    fn warning(&self) -> Option<String> {
+        None
+    }
+}
+
 pub trait Renderer {
+    fn host(&self) -> Option<&dyn Host> {
+        None
+    }
+
     fn render(&self, root: &Path, job: Option<&Job>) -> Result<Unit>;
 }
 
@@ -67,9 +120,10 @@ impl Unit {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Scheduler {
+    pub backend: Option<Backend>,
     pub units: Vec<Unit>,
     #[serde(default)]
     pub health: BTreeMap<String, String>,
@@ -77,7 +131,33 @@ pub struct Scheduler {
     pub fail_activation: Option<String>,
 }
 
+// Preserve the original simulation fields, including empty health and null
+// failActivation. Neither field is allowed in a live inventory.
+impl Serialize for Scheduler {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out =
+            serializer.serialize_struct("Scheduler", if self.backend.is_some() { 2 } else { 3 })?;
+        out.serialize_field("units", &self.units)?;
+        if let Some(backend) = self.backend {
+            out.serialize_field("backend", &backend)?;
+        } else {
+            out.serialize_field("health", &self.health)?;
+            out.serialize_field("failActivation", &self.fail_activation)?;
+        }
+        out.end()
+    }
+}
+
 impl Scheduler {
+    pub(crate) fn check_mode(&self, renderer: &impl Renderer) -> Result<()> {
+        ensure!(
+            self.backend == renderer.host().map(Host::backend),
+            "inventory mode or scheduler mismatch, use --live and the matching scheduler only for live inventories"
+        );
+        Ok(())
+    }
+
     pub(crate) fn for_id(&self, id: &str) -> Vec<&Unit> {
         self.units.iter().filter(|u| u.id == id).collect()
     }
@@ -85,6 +165,12 @@ impl Scheduler {
     pub(crate) fn validate(&self) -> Result<()> {
         let mut labels = BTreeSet::new();
         for unit in &self.units {
+            if self.backend.is_some() {
+                ensure!(
+                    unit.owner == Owner::Ajob && unit.observed.is_none(),
+                    "foreign unit in live inventory"
+                );
+            }
             ensure!(
                 (unit.id == "guard" || valid_id(&unit.id))
                     && !unit.label.is_empty()
@@ -119,19 +205,42 @@ pub(crate) struct Snapshot {
 }
 
 impl Workspace {
+    pub fn check_mode(&self, renderer: &impl Renderer) -> Result<()> {
+        self.snapshot()?.scheduler.check_mode(renderer)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+        self.snapshot_for(None)
+    }
+
+    pub(crate) fn snapshot_for(&self, first: Option<Backend>) -> Result<Snapshot> {
+        let inventory = self.read(SCHEDULER)?;
+        let scheduler = if let Some(text) = &inventory {
+            let parsed: Scheduler = serde_json::from_str(text)
+                .map_err(|_| anyhow::anyhow!("invalid scheduler inventory"))?;
+            if parsed.backend.is_some() {
+                let raw: serde_json::Value = serde_json::from_str(text)
+                    .map_err(|_| anyhow::anyhow!("invalid scheduler inventory"))?;
+                ensure!(
+                    raw.get("health").is_none() && raw.get("failActivation").is_none(),
+                    "live inventory cannot contain simulation fields"
+                );
+            }
+            parsed
+        } else {
+            Scheduler {
+                backend: Some(first.context("missing scheduler inventory")?),
+                ..Scheduler::default()
+            }
+        };
+        scheduler.validate()?;
         let manifest = self.read(MARU);
         let mut invalid_legacy = manifest.is_err();
         let files = Files {
-            scheduler: self
-                .read(SCHEDULER)?
-                .context("supply a simulated .ajob/scheduler.json")?,
+            scheduler: inventory.unwrap_or_default(),
             jobs: self.read(JOBS)?,
             maru: manifest.ok().flatten(),
         };
-        let scheduler: Scheduler = serde_json::from_str(&files.scheduler)
-            .map_err(|_| anyhow::anyhow!("invalid simulated scheduler inventory"))?;
-        scheduler.validate()?;
         // A broken legacy manifest must not stop independent explicit jobs.
         // Imports require a valid manifest, and cutovers retain their dependency
         // in the journal even when the source disappears.
@@ -149,6 +258,14 @@ impl Workspace {
             None => Jobs::default(),
         };
         jobs.validate()?;
+        if scheduler.backend.is_some() {
+            ensure!(
+                jobs.jobs
+                    .iter()
+                    .all(|j| j.external_label.is_none() && j.external_guard.is_none()),
+                "external ownership is unsupported in live mode"
+            );
+        }
         let evidence = self.evidence(&legacy);
         let ledger = self.ledger()?;
         Ok(Snapshot {

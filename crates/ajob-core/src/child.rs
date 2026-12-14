@@ -232,7 +232,7 @@ pub(crate) fn with_termination(
     run()
 }
 
-pub(crate) fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcome, Option<i32>)> {
+pub fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcome, Option<i32>)> {
     let Some(seconds) = seconds else {
         return Ok((Outcome::Exited, child.wait()?.code()));
     };

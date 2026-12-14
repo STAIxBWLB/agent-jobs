@@ -9,6 +9,7 @@ dependencies = [
  "ajob-core",
  "anyhow",
  "clap",
+ "libc",
  "plist",
  "serde",
  "serde_json",
