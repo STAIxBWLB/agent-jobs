@@ -253,11 +253,14 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
         return Ok(r);
     }
 
-    if let Some(ticket) = ticket {
-        return admission::launch(&root, id, r, ticket);
-    }
-    run_admitted(&root, &job, r, |receipt| {
-        Workspace::lock(&root)?.publish(id, receipt)
+    let timed = job.timeout_seconds.is_some();
+    crate::child::with_termination(timed, || {
+        if let Some(ticket) = ticket {
+            return admission::launch(&root, id, r, ticket, timed);
+        }
+        run_admitted(&root, &job, r, |receipt| {
+            Workspace::lock(&root)?.publish(id, receipt)
+        })
     })
 }
 
@@ -290,15 +293,11 @@ fn run_admitted(
             }
         }
     };
-    match result {
-        Ok(Some(exit)) => {
-            r.process_outcome = Outcome::Exited;
-            r.exit_code = exit.code();
-        }
-        Ok(None) => r.process_outcome = Outcome::TimedOut,
-        Err(_) => r.process_outcome = Outcome::Failed,
+    (r.process_outcome, r.exit_code) = result.unwrap_or((Outcome::Failed, None));
+    // Leave interruption settlement to reconciliation after both owners are gone.
+    if r.process_outcome != Outcome::Interrupted {
+        r.finished_at = Some(now());
     }
-    r.finished_at = Some(now());
     // A transient running-write failure must not discard a known exit.
     let terminal = publish(&mut r).context("cannot publish terminal receipt");
     if let Err(error) = running {

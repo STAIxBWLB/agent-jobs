@@ -1,4 +1,5 @@
-use crate::{Job, Program};
+use crate::{Job, Outcome, Program, Receipt};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::{
     fs::{self, File},
     io,
@@ -60,10 +61,22 @@ fn open_log(_: &Path) -> io::Result<File> {
 }
 
 // Resolve before changing the working directory or applying the payload's PATH.
-fn asuite_path() -> io::Result<PathBuf> {
-    let path = std::env::var_os("PATH").ok_or(io::ErrorKind::NotFound)?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("asuite");
+pub(crate) fn tool_path(name: &str, scheduler: bool) -> io::Result<PathBuf> {
+    let path = if scheduler {
+        Some("/usr/bin:/bin".into())
+    } else {
+        std::env::var_os("PATH")
+    };
+    let home = std::env::home_dir()
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".local/bin"));
+    let dirs = path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .chain(home)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    for dir in dirs {
+        let candidate = dir.join(name);
         let Ok(metadata) = candidate.metadata() else {
             continue;
         };
@@ -94,7 +107,7 @@ pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
     let mut command = if job.program.secret_env.is_empty() {
         Command::new(payload)
     } else {
-        let mut wrapper = Command::new(asuite_path()?);
+        let mut wrapper = Command::new(tool_path("asuite", false)?);
         wrapper.args(["secrets", "exec"]);
         for (key, reference) in &job.program.secret_env {
             wrapper.arg("--env").arg(format!("{key}={reference}"));
@@ -158,27 +171,87 @@ pub(crate) fn validate_secrets(program: &Program) -> anyhow::Result<()> {
     Ok(())
 }
 
-// None is a timeout. An exit without a numeric status is still a real exit.
-pub(crate) fn wait(
-    mut child: Child,
-    seconds: Option<u64>,
-) -> io::Result<Option<std::process::ExitStatus>> {
+// One CLI invocation owns one timed run at a time, including sequential ticks.
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) fn pending_signal() -> i32 {
+    SIGNAL.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_signal(signal: libc::c_int) {
+    // Only save the first signal. The waiter owns the unreaped child.
+    let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub(crate) fn with_termination(
+    timed: bool,
+    run: impl FnOnce() -> anyhow::Result<Receipt>,
+) -> anyhow::Result<Receipt> {
+    #[cfg(unix)]
+    if timed {
+        let mut saved = Vec::new();
+        let result = (|| {
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: query the current disposition before changing it.
+                // exec resets caught signals to default and preserves SIG_IGN.
+                unsafe {
+                    let mut old = std::mem::zeroed::<libc::sigaction>();
+                    if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                        return Err(io::Error::last_os_error().into());
+                    }
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                    let mut action = std::mem::zeroed::<libc::sigaction>();
+                    libc::sigemptyset(&mut action.sa_mask);
+                    action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESTART;
+                    if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error().into());
+                    }
+                    saved.push((sig, old));
+                }
+            }
+            run()
+        })();
+        // SAFETY: all waiters have joined and terminal publication was attempted.
+        // Restore dispositions between jobs so an untimed job stays untouched.
+        unsafe {
+            for (sig, old) in saved {
+                libc::sigaction(sig, &old, std::ptr::null_mut());
+            }
+            let sig = pending_signal();
+            if sig != 0 {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+        return result;
+    }
+    run()
+}
+
+pub(crate) fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcome, Option<i32>)> {
     let Some(seconds) = seconds else {
-        return child.wait().map(Some);
+        return Ok((Outcome::Exited, child.wait()?.code()));
     };
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let limit = Duration::from_secs(seconds);
-    loop {
+    let outcome = loop {
+        if pending_signal() != 0 {
+            break Outcome::Interrupted;
+        }
         if let Some(exit) = child.try_wait()? {
-            return Ok(Some(exit));
+            return Ok((Outcome::Exited, exit.code()));
         }
         let left = limit.saturating_sub(start.elapsed());
         if left.is_zero() {
-            break;
+            break Outcome::TimedOut;
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
-    }
+    };
     #[cfg(unix)]
     {
         // The group leader is our unreaped child, so its PID cannot be reused.
@@ -197,5 +270,5 @@ pub(crate) fn wait(
     #[cfg(not(unix))]
     child.kill()?;
     child.wait()?;
-    Ok(None)
+    Ok((outcome, None))
 }

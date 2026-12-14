@@ -22,7 +22,7 @@ fn fixed_clock_multiple_times_in_two_zones_and_runtime_fire() {
         let before = f.durable();
         let next = f.call(&["next", "explicit", "--after", "1767225600", "--count", "3"]);
         assert_eq!(next, json!(expected));
-        f.reject(&["install"]);
+        f.reject(&["install", "--id", "explicit"]);
         assert_eq!(before, f.durable());
         f.apply(INSTALL);
         let row = f.call(&["--scheduler", "systemd", "exec", "explicit"]);
@@ -226,7 +226,53 @@ fn invalid_schedules_are_read_only() {
         assert_eq!(before, f.durable());
     }
     let f = scheduled(r#"hour = 2, minute = 0, timeZone = "Asia/Seoul""#);
-    f.reject(&["install"]);
+    f.reject(&["install", "--id", "explicit"]);
+}
+
+#[test]
+fn launchd_isolates_an_unsupported_calendar() {
+    let f = scheduled(r#"cron = "0 9 * * *""#);
+    let local = standalone("/usr/bin/true").read(JOBS);
+    f.write(
+        JOBS,
+        &format!(
+            "{}{}",
+            f.read(JOBS),
+            local
+                .trim_start_matches("schema = 2")
+                .replace("explicit", "local")
+        ),
+    );
+    let before = f.durable();
+    let named = f
+        .command(&["install", "--id", "explicit"])
+        .output()
+        .unwrap();
+    assert!(!named.status.success());
+    let message = String::from_utf8_lossy(&named.stderr);
+    assert!(message.contains("explicit") && message.contains("launchd"));
+    let plan = f.call(&["install"]);
+    assert_eq!(plan["selected"], json!(["local"]));
+    let reason = &plan["excluded"]["explicit"];
+    assert!(reason.as_str().unwrap().contains("launchd"));
+    assert_eq!(plan["environment_keys"], json!({"local":[]}));
+    assert_eq!(before, f.durable());
+    let applied = f.call(&[
+        "install",
+        "--confirm",
+        plan["fingerprint"].as_str().unwrap(),
+    ]);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["selected"], plan["selected"]);
+    assert_eq!(applied["excluded"], plan["excluded"]);
+    assert_eq!(f.json(SCHEDULER)["units"].as_array().unwrap().len(), 2);
+    for command in ["status", "doctor"] {
+        let out = f.command(&[command]).output().unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(command == "doctor")));
+        let report = output(out);
+        assert_eq!(report["drift"]["explicit"], *reason);
+        assert_eq!(report["confirmed"]["local"], "successful run required");
+    }
 }
 
 #[test]

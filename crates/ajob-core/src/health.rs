@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 pub struct Report {
     pub confirmed: BTreeMap<String, &'static str>,
     pub deferred: BTreeMap<String, &'static str>,
-    pub drift: BTreeMap<String, &'static str>,
+    pub drift: BTreeMap<String, String>,
 }
 
 impl Report {
@@ -22,17 +22,19 @@ impl Workspace {
         let mut report = Report::default();
         let states = self.states()?;
         if self.check_recovery().is_err() {
-            report
-                .drift
-                .insert("workspace".into(), "unfinished change, review rollback");
+            report.drift.insert(
+                "workspace".into(),
+                "unfinished change, review rollback".into(),
+            );
         }
         if !state.guard_ok(&renderer.render(self.root(), None)?)
             && (!state.scheduler.for_id("guard").is_empty()
                 || state.scheduler.units.iter().any(|u| u.owner == Owner::Ajob))
         {
-            report
-                .drift
-                .insert("guard".into(), "missing or mismatched workspace guard");
+            report.drift.insert(
+                "guard".into(),
+                "missing or mismatched workspace guard".into(),
+            );
         }
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
@@ -41,7 +43,9 @@ impl Workspace {
             let registered = units.iter().any(|u| u.owner == Owner::Ajob);
             let Some(job) = state.jobs.get(&id) else {
                 if registered || state.legacy.get(&id).is_none() {
-                    report.drift.insert(id, "orphaned unit, receipt or state");
+                    report
+                        .drift
+                        .insert(id, "orphaned unit, receipt or state".into());
                 } else {
                     let reason = state
                         .candidate(self.root(), &id, crate::Action::Import)
@@ -53,21 +57,27 @@ impl Workspace {
             };
             if let Some(reason) = state.hold(job) {
                 if registered {
-                    report.drift.insert(id, reason);
+                    report.drift.insert(id, reason.into());
                 } else {
                     report.deferred.insert(id, reason);
                 }
                 continue;
             }
-            let expected = renderer.render(self.root(), Some(job))?;
+            let expected = match renderer.render(self.root(), Some(job)) {
+                Ok(unit) => unit,
+                Err(error) => {
+                    report.drift.insert(id, error.to_string());
+                    continue;
+                }
+            };
             if units != [&expected] {
                 report
                     .drift
-                    .insert(id, "missing, duplicate or mismatched unit");
+                    .insert(id, "missing, duplicate or mismatched unit".into());
                 continue;
             }
             if state.ledger.interrupted(&id) {
-                report.drift.insert(id, "active or incomplete run");
+                report.drift.insert(id, "active or incomplete run".into());
                 continue;
             }
             let revision = digest(job)?;

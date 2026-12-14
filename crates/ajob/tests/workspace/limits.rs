@@ -9,7 +9,7 @@ const TICK: &[&str] = &["--scheduler", "systemd", "tick"];
 // dot's admitted command gets a process group of its own. Forward stdin
 // unchanged and keep the wrapper's JSON streams separate from the payload.
 const DOT: &str = r#"#!/usr/bin/python3
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 assert sys.argv[1:6] == ["admit","--json","--wait","0s","--"]
 assert "TOKEN" not in os.environ
 with open("calls","a") as f:
@@ -33,7 +33,11 @@ if mode == "drift":
     path.write_text(json.dumps(data))
 if mode == "slow":
     time.sleep(1.2)
-rc = subprocess.call(sys.argv[6:], preexec_fn=os.setpgrp)
+child = subprocess.Popen(sys.argv[6:], preexec_fn=os.setpgrp)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    if signal.getsignal(sig) != signal.SIG_IGN:
+        signal.signal(sig, lambda sig, frame: os.killpg(child.pid, sig))
+rc = child.wait()
 print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
 sys.exit(rc)
 "#;
@@ -203,10 +207,11 @@ fn payload_exit_75_is_an_exit_and_bad_wrapper_output_is_a_failure() {
 }
 
 #[test]
-fn missing_dot_reports_scheduler_path_guidance_before_launch() {
+fn unavailable_dot_reports_scheduler_path_guidance_before_launch() {
     for args in [RUN, TICK] {
         let f = fixture(true, "exit 0");
-        fs::remove_file(f.root().join("bin/dot")).unwrap();
+        // A missing interpreter forces ENOENT without invoking a host fallback.
+        f.write("bin/dot", "#!/nonexistent/fixture-interpreter\n");
         admission_failure(&f, args, "pass");
         assert!(!f.root().join("calls").exists());
     }
@@ -254,7 +259,7 @@ fn job_path_cannot_supply_the_secret_wrapper() {
         let calls = if heavy { "admit\n" } else { "" };
         assert_eq!(f.read("calls"), format!("{calls}secrets\npayload\n"));
 
-        fs::remove_file(f.root().join("bin/asuite")).unwrap();
+        f.write("bin/asuite", "#!/nonexistent/fixture-interpreter\n");
         let missing = invoke(&f, RUN, "pass", false);
         assert_eq!(missing["processOutcome"], "failed");
         assert!(missing["child"].is_null() && missing["startedAt"].is_null());
@@ -326,7 +331,10 @@ fn invalid_secret_bindings_or_timeout_fail_before_writes() {
     ] {
         f.write(
             JOBS,
-            &format!("{original}\n[jobs.program.secretEnv]\n{binding}\n"),
+            &original.replace(
+                "command =",
+                &format!("secretEnv = {{ {binding} }}, command ="),
+            ),
         );
         let before = f.durable();
         f.reject(INSTALL);
@@ -358,3 +366,51 @@ fn calendar_deferral_is_not_retried_by_a_second_automatic_request() {
     );
     assert_eq!(f.read("calls"), "admit\n");
 }
+
+#[test]
+fn minimal_path_uses_home_tools_and_warns_only_for_missing_scheduler_tools() {
+    let f = declared(true, "exit 0", "");
+    let minimal = |args: &[&str]| {
+        let out = f
+            .command(args)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        output(out)
+    };
+    let initial = minimal(INSTALL);
+    // Interactive PATH contains both stubs, but scheduler warnings ignore it.
+    let interactive = f
+        .command(INSTALL)
+        .env("PATH", f.root().join("bin"))
+        .output()
+        .unwrap();
+    assert_eq!(output(interactive), initial);
+    let warnings = &initial["warnings"]["explicit"];
+    for tool in ["dot", "asuite"] {
+        let installed = ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+            .iter()
+            .any(|dir| {
+                fs::metadata(Path::new(dir).join(tool))
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            });
+        assert_eq!(warnings.to_string().contains(tool), !installed);
+    }
+    assert!(!f.root().join("calls").exists());
+    fs::create_dir(f.root().join("home/.local")).unwrap();
+    fs::rename(f.root().join("bin"), f.root().join("home/.local/bin")).unwrap();
+    let preview = minimal(INSTALL);
+    assert!(preview.get("warnings").is_none());
+    assert_eq!(initial["units"], preview["units"]);
+    let fp = preview["fingerprint"].as_str().unwrap();
+    assert_eq!(
+        minimal(&[INSTALL, &["--confirm", fp]].concat())["applied"],
+        true
+    );
+    assert_eq!(minimal(EXEC)["exitCode"], 0);
+    assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
+}
+
+#[path = "termination.rs"]
+mod termination;

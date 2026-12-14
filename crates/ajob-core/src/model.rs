@@ -346,7 +346,8 @@ impl Jobs {
         for j in &self.jobs {
             ensure!(
                 valid_id(&j.id) && seen.insert(&j.id),
-                "invalid, duplicate or reserved job ID"
+                "job {}: invalid, duplicate or reserved job ID",
+                j.id
             );
             ensure!(
                 !j.program.command.trim().is_empty(),
@@ -355,19 +356,22 @@ impl Jobs {
             );
             ensure!(
                 j.external_label.is_some() || j.external_guard.is_none(),
-                "external guard requires an explicit owner"
+                "job {}: external guard requires an explicit owner",
+                j.id
             );
             let s = &j.schedule;
             s.calendar()
                 .map_err(|_| anyhow::anyhow!("invalid schedule for {}", j.id))?;
             ensure!(
                 j.timeout_seconds != Some(0),
-                "timeoutSeconds must be positive"
+                "job {}: timeoutSeconds must be positive",
+                j.id
             );
-            crate::child::validate_secrets(&j.program)?;
+            crate::child::validate_secrets(&j.program).with_context(|| format!("job {}", j.id))?;
             ensure!(
                 s.recovery_mode != Mode::MissedFire || s.recovery_interval_seconds > 0,
-                "missedFire requires a positive interval"
+                "job {}: missedFire requires a positive interval",
+                j.id
             );
         }
         Ok(())
