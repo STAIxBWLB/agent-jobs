@@ -136,12 +136,17 @@ impl Host for LaunchAgent {
         Ok(())
     }
 
+    fn removal_guidance(&self, unit: &Unit, _: &Observation) -> String {
+        format!("launchctl bootout {}/{}", domain(), unit.label)
+    }
+
     fn remove(&self, unit: &Unit) -> Result<()> {
         let before = self.observe(unit)?;
-        before.check_removal(unit)?;
+        before.check_removal(unit, self)?;
         if before.active {
             let target = format!("{}/{}", domain(), unit.label);
-            host::call("launchctl", &["bootout", &target], &[113])?;
+            // Already gone or still stopping. Only print can confirm removal.
+            host::call("launchctl", &["bootout", &target], &[3, 36, 113])?;
             let deadline = Instant::now() + Duration::from_secs(5);
             while loaded(unit)? {
                 ensure!(

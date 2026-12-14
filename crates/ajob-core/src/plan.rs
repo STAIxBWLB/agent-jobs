@@ -317,7 +317,7 @@ impl Workspace {
                             "registration belongs to a different workspace"
                         );
                         let observed = live.inspect(host, &unit)?;
-                        observed.check_removal(&unit)?;
+                        observed.check_removal(&unit, host)?;
                         plan.registrations.insert(unit.label, observed);
                     }
                     plan.retire
@@ -797,7 +797,7 @@ impl Workspace {
         if let Some(live) = &change.live {
             let host = host.context("live rollback requires --live")?;
             for unit in change.additions()?.into_iter().take(live.attempted).rev() {
-                live.inspect(host, &unit)?.check_removal(&unit)?;
+                live.inspect(host, &unit)?.check_removal(&unit, host)?;
                 host.remove(&unit)?;
                 ensure!(
                     host.observe(&unit)?.absent(),
