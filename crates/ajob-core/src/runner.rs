@@ -319,6 +319,7 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
     let lock = Workspace::lock(root)?;
     lock.check_recovery()?;
     let state = lock.snapshot()?;
+    state.scheduler.check_mode(renderer)?;
     ensure!(
         state.guard_ok(&renderer.render(lock.root(), None)?),
         "workspace guard differs, review doctor"
@@ -477,6 +478,7 @@ impl Workspace {
     ) -> Result<(Job, Receipt, Option<admission::Ticket>)> {
         self.check_recovery()?;
         let mut state = self.snapshot()?;
+        state.scheduler.check_mode(renderer)?;
         let job = state.jobs.get(id).context("unknown job")?.clone();
         let mut r = Receipt::new(&job, source)?;
         if !job.enabled || job.retired {

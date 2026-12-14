@@ -1,7 +1,8 @@
-//! Render only. The serialized registration contains both files.
-use ajob_core::{Job, Mode, Unit, digest};
+//! The user service and timer form a single registration.
+use crate::host;
+use ajob_core::{Backend, Host, Job, Mode, Observation, Unit, digest};
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn argument(path: &Path) -> Result<String> {
     let path = path.to_str().context("unsupported systemd path")?;
@@ -58,7 +59,7 @@ fn calendar(job: &Job) -> Result<String> {
     })
 }
 
-pub fn render(root: &Path, job: Option<&Job>) -> Result<Unit> {
+pub fn render(root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
     let id = job.map_or("guard", |j| j.id.as_str());
     let label = format!(
         "ajob-{}-{id}",
@@ -91,12 +92,108 @@ pub fn render(root: &Path, job: Option<&Job>) -> Result<Unit> {
     timer.push_str("AccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n");
     // ':' disables environment substitution in ExecStart. Percent specifiers
     // and quoted arguments still require systemd escaping.
+    let live_flag = if live { " --live" } else { "" };
     let service = format!(
-        "[Service]\nType=oneshot\nExecStart=:{} --workspace {} --scheduler systemd {action}\n",
+        "[Service]\nType=oneshot\nExecStart=:{} --workspace {} --scheduler systemd{live_flag} {action}\n",
         argument(&std::env::current_exe()?)?,
         argument(root)?
     );
     let mut unit = Unit::replacement(id, label, service, job)?;
     unit.timer = Some(timer);
     Ok(unit)
+}
+
+pub struct Systemd;
+
+fn directory() -> Result<PathBuf> {
+    let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => host::home()?.join(".config"),
+    };
+    Ok(config.join("systemd/user"))
+}
+
+impl Host for Systemd {
+    fn backend(&self) -> Backend {
+        Backend::Systemd
+    }
+
+    fn warning(&self) -> Option<String> {
+        // No change to lingering. An unavailable marker also warrants a warning.
+        let linger = std::env::var("USER").ok().is_some_and(|user| {
+            !user.contains('/') && Path::new("/var/lib/systemd/linger").join(user).is_file()
+        });
+        (!linger).then(|| "Lingering not detected. User timers may stop at logout.".into())
+    }
+
+    fn observe(&self, unit: &Unit) -> Result<Observation> {
+        ensure!(unit.timer.is_some(), "missing timer in systemd inventory");
+        let dir = directory()?;
+        let files = host::files(&dir, unit)?;
+        let timer = format!("{}.timer", unit.label);
+        let wants = dir.join("timers.target.wants");
+        let link = wants.join(&timer);
+        ensure!(!wants.is_symlink(), "refusing symlink {}", wants.display());
+        if link.symlink_metadata().is_ok() {
+            ensure!(
+                files[&dir.join(&timer)] == Some(true)
+                    && link
+                        .read_link()
+                        .is_ok_and(|p| p == dir.join(&timer) || p == Path::new("..").join(&timer)),
+                "foreign timer link {}",
+                link.display()
+            );
+        }
+        let service = format!("{}.service", unit.label);
+        if files[&dir.join(&service)].is_none() {
+            ensure!(
+                !host::call("systemctl", &["--user", "is-active", &service], &[3, 4])?
+                    && !host::call("systemctl", &["--user", "is-enabled", &service], &[1, 4])?,
+                "foreign service {service}"
+            );
+        }
+        let enabled = host::call("systemctl", &["--user", "is-enabled", &timer], &[1, 4])?;
+        let active = host::call("systemctl", &["--user", "is-active", &timer], &[3, 4])?;
+        Ok(Observation {
+            files,
+            enabled,
+            active,
+        })
+    }
+
+    fn register(&self, unit: &Unit) -> Result<()> {
+        let before = self.observe(unit)?;
+        ensure!(
+            before.absent(),
+            "foreign systemd registration {}",
+            unit.label
+        );
+        let dir = directory()?;
+        let timer = format!("{}.timer", unit.label);
+        host::write(&dir.join(format!("{}.service", unit.label)), &unit.contents)?;
+        host::write(&dir.join(&timer), unit.timer.as_ref().unwrap())?;
+        host::call("systemctl", &["--user", "daemon-reload"], &[])?;
+        host::call("systemctl", &["--user", "enable", "--now", &timer], &[])?;
+        Ok(())
+    }
+
+    fn remove(&self, unit: &Unit) -> Result<()> {
+        let before = self.observe(unit)?;
+        before.check_removal(unit)?;
+        let dir = directory()?;
+        let timer = format!("{}.timer", unit.label);
+        if before.active || before.enabled {
+            host::call("systemctl", &["--user", "disable", "--now", &timer], &[])?;
+            let after = self.observe(unit)?;
+            ensure!(
+                !after.enabled && !after.active,
+                "timer {timer} is still registered"
+            );
+        }
+        host::delete(&dir.join(&timer), unit.timer.as_ref().unwrap())?;
+        host::delete(&dir.join(format!("{}.service", unit.label)), &unit.contents)?;
+        // Also reload when a previous attempt stopped just after file removal.
+        host::call("systemctl", &["--user", "daemon-reload"], &[])?;
+        Ok(())
+    }
 }

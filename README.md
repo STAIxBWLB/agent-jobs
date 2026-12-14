@@ -1,6 +1,6 @@
 # Agent Jobs
 
-ajob previews macOS LaunchAgents and Linux systemd user services and timers. Confirmation changes only a simulated scheduler inventory inside the workspace. It never calls `launchctl` or `systemctl`. The runner does execute local programs, so use trusted synthetic fixtures.
+ajob previews macOS LaunchAgents and Linux systemd user timers. Simulation is the default. Only `--live` uses the host scheduler. The runner executes local programs even in simulation, so use trusted fixtures.
 
 ## Preview a Linux user timer
 
@@ -54,6 +54,21 @@ ajob --help
 
 The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `ajob`. If you have Suite installed, check `asuite list` for the IDs supported by your version. Use the source build until a release and catalog entry are available.
 
+## Register user timers
+
+Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler inventory for the first live installation. An existing inventory with no `backend` is simulated. There is no conversion between modes. Keep the executable and workspace at stable paths.
+
+1. On macOS preview with `ajob --workspace "$workspace" --live --scheduler launchd install`. On Linux use `--scheduler systemd`. Use `--id` to restrict the selection. `start` follows the same procedure.
+2. Check the units, file paths, observed registrations, warnings and exclusions. The preview queries the manager without changing it. To register the jobs, repeat the command with `--confirm` followed by its fingerprint. A changed observation requires a fresh preview. A job may start immediately after confirmation.
+3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift. Both check files, loaded state and the installed executable path. Moving the binary causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
+4. Preview `rollback` with the same flags and confirm its fingerprint to remove the most recent installation. Roll back stacked changes in reverse order. Active and uncertain runs must be reconciled first.
+
+The manager must be available on `PATH`. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
+
+Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
+
+Live mode excludes Maru imports, external registrations and simulation-only health or failure injection. Tests use fake managers and temporary homes. Real scheduler activation needs separate verification.
+
 ## Migrate synthetic schedules
 
 - Run `import maru` with an explicit `--workspace` and optionally repeat `--id` to restrict the selection. Inspect the units, exclusions and fingerprint. Only a matching `--confirm` applies the reviewed selection.
@@ -65,7 +80,7 @@ The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/cat
 
 ## Check the workspace
 
-Run `scripts/check.sh` with Rust 1.93.0, rustfmt and Clippy. The integration tests create temporary workspaces, run synthetic commands and exercise the CLI across process boundaries.
+Run `scripts/check.sh` with Rust 1.93.0, rustfmt and Clippy. CI runs the same checks on macOS and Ubuntu. The integration tests create temporary workspaces, run synthetic commands and exercise the CLI across process boundaries.
 
 ## Try an explicit job
 

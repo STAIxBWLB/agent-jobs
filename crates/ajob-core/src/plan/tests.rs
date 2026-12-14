@@ -407,3 +407,217 @@ fn only_successes_of_the_installed_revision_advance_the_owning_import() {
         })
     );
 }
+
+#[test]
+fn simulated_inventory_and_plan_keep_their_wire_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::lock(tmp.path()).unwrap();
+    let inventory = serde_json::to_string(&Scheduler::default()).unwrap();
+    assert_eq!(
+        inventory,
+        r#"{"units":[],"health":{},"failActivation":null}"#
+    );
+    workspace.write(SCHEDULER, inventory.as_bytes()).unwrap();
+    workspace
+        .write(
+            JOBS,
+            br#"schema = 2
+[[jobs]]
+id = "demo"
+title = "Fixture"
+program = {command = "fixture"}
+schedule = {hour = 2, minute = 3}
+logs = {dir = "logs"}
+"#,
+        )
+        .unwrap();
+    let (state, mut plan) = workspace
+        .assess(&Simulated, Action::Install, &[], false, &[])
+        .unwrap();
+    // Normalize the random workspace root in the base commit's fingerprint input.
+    plan.fingerprint.clear();
+    let fixed = digest(&(
+        Path::new("/fixture"),
+        &plan,
+        Vec::<String>::new(),
+        &state.files,
+        &state.evidence,
+        workspace.read(STATE).unwrap(),
+        workspace.read(LEDGER).unwrap(),
+        workspace.read(RECOVERY).unwrap(),
+        false,
+    ))
+    .unwrap();
+    assert_eq!(
+        fixed,
+        "c8863c49af78f51655505ab39f533f9b81e2b1a5dc64831d0fb0f1c5cd337b8b"
+    );
+}
+
+use std::cell::{Cell, RefCell};
+
+#[derive(Default)]
+struct MemoryHost {
+    units: RefCell<BTreeMap<String, (bool, bool)>>,
+    step: Cell<usize>,
+    fault: Cell<usize>,
+    crash: Cell<bool>,
+}
+
+impl Renderer for MemoryHost {
+    fn host(&self) -> Option<&dyn Host> {
+        Some(self)
+    }
+    fn render(&self, root: &Path, job: Option<&Job>) -> Result<Unit> {
+        Simulated.render(root, job)
+    }
+}
+
+impl MemoryHost {
+    fn step(&self) -> Result<()> {
+        let step = self.step.get() + 1;
+        self.step.set(step);
+        if step == self.fault.get() {
+            if self.crash.get() {
+                panic!("simulated stop")
+            }
+            bail!("injected host error")
+        }
+        Ok(())
+    }
+}
+
+impl Host for MemoryHost {
+    fn backend(&self) -> Backend {
+        Backend::Launchd
+    }
+    fn observe(&self, u: &Unit) -> Result<Observation> {
+        self.step()?;
+        let (file, loaded) = self.units.borrow().get(&u.id).copied().unwrap_or_default();
+        Ok(Observation {
+            files: BTreeMap::from([(u.label.clone().into(), file.then_some(true))]),
+            active: loaded,
+            enabled: loaded,
+        })
+    }
+    fn register(&self, u: &Unit) -> Result<()> {
+        assert_eq!(self.units.borrow().contains_key("demo"), u.guard);
+        self.units.borrow_mut().insert(u.id.clone(), (true, false));
+        self.step()?;
+        self.units.borrow_mut().insert(u.id.clone(), (true, true));
+        self.step()
+    }
+    fn remove(&self, u: &Unit) -> Result<()> {
+        self.units.borrow_mut().entry(u.id.clone()).or_default().1 = false;
+        self.step()?;
+        self.units.borrow_mut().remove(&u.id);
+        self.step()
+    }
+}
+
+fn live_fixture() -> (tempfile::TempDir, Workspace) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::lock(tmp.path()).unwrap();
+    ws.write(
+        JOBS,
+        br#"schema = 2
+[[jobs]]
+id = "demo"
+title = "Fixture"
+program = {command = "fixture"}
+schedule = {hour = 2, minute = 3}
+logs = {dir = "logs"}
+"#,
+    )
+    .unwrap();
+    (tmp, ws)
+}
+
+fn confirmed(ws: &Workspace, host: &MemoryHost, action: Action) -> Result<()> {
+    let preview = ws.change(host, action, &[], None, false)?;
+    ws.change(host, action, &[], Some(&preview.fingerprint), false)?;
+    Ok(())
+}
+
+fn finish_live_recovery(tmp: &tempfile::TempDir, host: &MemoryHost) {
+    let ws = Workspace::lock(tmp.path()).unwrap();
+    host.fault.set(0);
+    if !host.units.borrow().is_empty() {
+        assert!(!ws.history().unwrap().is_empty(), "untracked registration");
+    }
+    if !ws.history().unwrap().is_empty() {
+        confirmed(&ws, host, Action::Rollback).unwrap();
+    }
+    assert!(host.units.borrow().is_empty());
+    assert!(ws.read(SCHEDULER).unwrap().is_none());
+    assert!(ws.history().unwrap().is_empty());
+}
+
+#[test]
+fn live_host_failures_and_stops_at_every_step_are_recoverable() {
+    for action in [Action::Install, Action::Rollback] {
+        for crash in [false, true] {
+            for index in 1..40 {
+                let (tmp, ws) = live_fixture();
+                let host = MemoryHost::default();
+                if action == Action::Rollback {
+                    confirmed(&ws, &host, Action::Install).unwrap();
+                }
+                host.step.set(0);
+                host.crash.set(crash);
+                host.fault.set(index);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    confirmed(&ws, &host, action)
+                }));
+                let finished = matches!(result, Ok(Ok(())));
+                if finished {
+                    assert_eq!(host.step.get() + 1, index);
+                } else if crash {
+                    assert_eq!(
+                        *result.unwrap_err().downcast::<&str>().unwrap(),
+                        "simulated stop"
+                    );
+                } else {
+                    assert!(
+                        format!("{:#}", result.unwrap().unwrap_err())
+                            .contains("injected host error")
+                    );
+                    if action == Action::Install {
+                        assert!(host.units.borrow().is_empty());
+                    }
+                }
+                drop(ws);
+                finish_live_recovery(&tmp, &host);
+                if finished {
+                    break;
+                }
+                assert!(index < 39);
+            }
+        }
+    }
+}
+
+#[test]
+fn live_workspace_publication_can_stop_at_each_write() {
+    for action in [Action::Install, Action::Rollback] {
+        for index in 1..12 {
+            let (tmp, ws) = live_fixture();
+            let host = MemoryHost::default();
+            if action == Action::Rollback {
+                confirmed(&ws, &host, Action::Install).unwrap();
+            }
+            ws.interrupt_after.set(index);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                confirmed(&ws, &host, action).unwrap()
+            }));
+            drop(ws);
+            finish_live_recovery(&tmp, &host);
+            if result.is_ok() {
+                break;
+            }
+            let name = result.unwrap_err().downcast::<String>().unwrap();
+            assert!([STATE, RECOVERY, SCHEDULER].contains(&name.as_str()));
+            assert!(index < 11);
+        }
+    }
+}
