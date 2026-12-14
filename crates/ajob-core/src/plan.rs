@@ -1,6 +1,6 @@
 use crate::{
     Workspace, digest,
-    legacy::{Carried, Migration},
+    legacy::{Carried, MANUAL_RECOVERY, Migration},
     model::*,
     runner::{RunState, STATE, States, now},
 };
@@ -322,7 +322,65 @@ impl Workspace {
         self.write(SCHEDULER, change.after.as_bytes())
     }
 
+    // The legacy import boundary: an import rolls back only with a complete,
+    // valid success record. Checked before every other rollback decision,
+    // including the unapplied and journaled-carry shortcuts.
+    fn check_evidence(&self, change: &Change) -> Result<()> {
+        let Some(migration) = &change.migration else {
+            return Ok(());
+        };
+        let Some(evidence) = &change.evidence else {
+            bail!(
+                "Rollback blocked. This import was journaled before ajob recorded success evidence, so ajob cannot prove that a completed fire would not run again. {MANUAL_RECOVERY}"
+            );
+        };
+        let invalid = |what: String| {
+            anyhow::anyhow!(
+                "Rollback blocked. The success evidence in the rollback journal is invalid: {what}. {MANUAL_RECOVERY}"
+            )
+        };
+        let ids: Vec<&String> = migration.ids().collect();
+        if !evidence.keys().eq(ids.iter().copied()) {
+            return Err(invalid(
+                "it does not cover exactly the migrated jobs".into(),
+            ));
+        }
+        let installed = migration.installed_jobs()?;
+        for (id, record) in evidence {
+            if record.version != EVIDENCE_VERSION {
+                return Err(invalid(format!(
+                    "{id} uses unsupported version {}",
+                    record.version
+                )));
+            }
+            let job = installed.get(id).ok_or_else(|| {
+                invalid(format!("{id} is missing from the installed declarations"))
+            })?;
+            if record.revision != digest(job)? {
+                return Err(invalid(format!(
+                    "{id} is not bound to its installed revision"
+                )));
+            }
+            if let Some(best) = record.best
+                && (best.at < best.fire || record.last.is_none())
+            {
+                return Err(invalid(format!(
+                    "{id} has an inconsistent strongest success"
+                )));
+            }
+            if let Some(carried) = &change.carried
+                && carried.get(id).copied() != record.best
+            {
+                return Err(invalid(format!(
+                    "{id} has a journaled decision that differs from its evidence"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn review_restore(&self, state: &Snapshot, change: &Change, plan: &mut Plan) -> Result<()> {
+        self.check_evidence(change)?;
         ensure!(
             match &change.migration {
                 Some(migration) => {
@@ -451,39 +509,15 @@ impl Workspace {
         let snapshot = self.snapshot()?;
         let mut carried = BTreeMap::new();
         for id in migration.ids() {
-            let refuse = |what: &str| {
-                anyhow::anyhow!(
-                    "Rollback blocked for {id}. {what} Nothing changed. Compare .ajob/state.json with .ajob/receipts.json and the rollback journal .ajob/recovery.json, or restore .ajob/state.json from a copy saved after the job's last run, then preview rollback again."
-                )
-            };
+            let refuse =
+                |what: &str| anyhow::anyhow!("Rollback blocked for {id}. {what} {MANUAL_RECOVERY}");
             let missing =
                 || refuse("ajob's job state has no entry for this job, so it may have been lost.");
             let seed = seeded.get(id);
             let seed_pair = seed.map(Pair::of).unwrap_or_default();
             let best = match change.evidence.as_ref().map(|e| e.get(id)) {
-                // A journal from before success evidence: accept only when no
-                // run has been recorded since import. Eviction drops executed
-                // rows last, so a run since import leaves a newer row. A
-                // missing entry is fine, since activation or the old rollback
-                // may not have left one.
-                None => {
-                    let since = seed.and_then(|s| s.last_run_at);
-                    let ran = ledger.rows(id).iter().any(|r| {
-                        r.ledger_recorded
-                            && (r.executed()
-                                || r.process_outcome == crate::runner::Outcome::Deferred)
-                            && r.finished_at.is_some_and(|at| since.is_none_or(|s| at > s))
-                    });
-                    let changed = states.get(id).is_some_and(|local| {
-                        Pair::of(local) != seed_pair || local.last_run_at != since
-                    });
-                    if ran || changed {
-                        return Err(refuse(
-                            "This rollback journal predates success evidence and the job has run since import, so ajob cannot prove no success was lost.",
-                        ));
-                    }
-                    None
-                }
+                // check_evidence refuses these before any decision.
+                None => return Err(refuse("The rollback journal has no success evidence.")),
                 Some(None) => {
                     return Err(refuse(
                         "The rollback journal has no success evidence for this job.",

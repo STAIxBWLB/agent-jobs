@@ -12,6 +12,10 @@ use std::{
     path::Path,
 };
 
+/// What to do when rollback cannot prove that a completed fire would not run
+/// again. Never advise running the payload or bypassing the guard.
+pub(crate) const MANUAL_RECOVERY: &str = "Nothing changed. Recover by hand: keep the original files and any backups, compare the rollback journal .ajob/recovery.json with .ajob/state.json, the Maru job state in .maru/jobs-state, both receipt histories and any external effects of the job, verify which runner owns the job, and reconcile them before reactivating either runner. Never execute the job's payload to regenerate evidence and never bypass the guard.";
+
 pub(crate) fn legacy_path(id: &str) -> String {
     format!(".maru/jobs-state/{id}.json")
 }
@@ -402,10 +406,21 @@ impl Migration {
                     "Rollback blocked for {id} ({reason}). Review Maru job state before retrying."
                 );
             }
-            if !update.matches(&evidence.state, applied)
-                && (applied || evidence.state != update.carry(id, carried.get(id).copied())?)
-            {
-                return Ok(false);
+            if !update.matches(&evidence.state, applied) {
+                // An existing original state never disappears during recovery.
+                if !applied && update.before.is_some() && evidence.state.is_none() {
+                    anyhow::bail!(
+                        "Rollback blocked for {id}. Its original Maru state file is missing although it existed before the import, which is not a state recovery can produce. {MANUAL_RECOVERY}"
+                    );
+                }
+                // Only an unapplied change may already hold the carried state.
+                let carried = match applied {
+                    true => None,
+                    false => update.carry(id, carried.get(id).copied())?,
+                };
+                if carried.is_none() || evidence.state != carried {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -454,6 +469,11 @@ impl Migration {
             Some(update) => Ok(update.carry(id, Some(carried))?.is_some()),
             None => Ok(false),
         }
+    }
+
+    /// The installed declarations this import projected into jobs.toml.
+    pub fn installed_jobs(&self) -> anyhow::Result<Jobs> {
+        toml::from_str(&self.jobs.after).context("unreadable projected declarations in the journal")
     }
 
     /// The raw success pair in the original legacy state for `id`.

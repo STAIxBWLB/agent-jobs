@@ -708,7 +708,7 @@ fn missing_or_empty_evidence_blocks_rollback() {
                     .unwrap()
                     .remove("sample");
                 f.put(".ajob/recovery.json", journal);
-                "no success evidence"
+                "does not cover exactly the migrated jobs"
             }
             "missing job" => {
                 let mut states = f.json(".ajob/state.json");
@@ -765,44 +765,6 @@ fn a_pre_import_receipt_alone_never_becomes_a_new_success() {
         preview["fingerprint"].as_str().unwrap(),
     ]);
     assert!(!f.root().join(STATE).exists());
-}
-
-#[test]
-fn old_journals_accept_only_unambiguous_evidence() {
-    let strip = |f: &Fixture| {
-        let mut journal = f.json(".ajob/recovery.json");
-        journal[0].as_object_mut().unwrap().remove("evidence");
-        f.put(".ajob/recovery.json", journal);
-    };
-    // No run since import: the original bytes come back.
-    let f = quick();
-    let original = f.read(STATE);
-    f.apply(IMPORT);
-    strip(&f);
-    f.apply(&["rollback"]);
-    assert_eq!(f.read(STATE), original);
-
-    // Any recorded run since import, even with a state equal to the seed.
-    let f = quick();
-    f.apply(IMPORT);
-    let imported = f.read(".ajob/state.json");
-    scheduled_success(&f);
-    strip(&f);
-    let fingerprint = f.call(&["tick"]);
-    assert_eq!(fingerprint, json!([]));
-    f.write(".ajob/state.json", &imported);
-    refuses(&f, "stale", "predates success evidence");
-
-    // An interrupted import that never applied restores the original.
-    let f = quick();
-    let original = f.read(STATE);
-    f.apply(IMPORT);
-    let mut journal = f.json(".ajob/recovery.json");
-    journal[0].as_object_mut().unwrap().remove("evidence");
-    journal[0]["applied"] = json!(false);
-    f.put(".ajob/recovery.json", journal);
-    f.apply(&["rollback"]);
-    assert_eq!(f.read(STATE), original);
 }
 
 #[test]
@@ -934,39 +896,6 @@ fn strip_evidence(f: &Fixture, applied: bool) {
 }
 
 #[test]
-fn an_old_unapplied_journal_is_not_assumed_to_be_a_failed_activation() {
-    // B: an interrupted old rollback after a success refuses.
-    let f = quick();
-    f.apply(IMPORT);
-    scheduled_success(&f);
-    strip_evidence(&f, false);
-    refuses(&f, "stale", "predates success evidence");
-
-    // B: a failed old activation with no runs recovers, even without a
-    // local entry.
-    let f = quick();
-    let original = f.read(STATE);
-    f.apply(IMPORT);
-    strip_evidence(&f, false);
-    let mut states = f.json(".ajob/state.json");
-    states.as_object_mut().unwrap().remove("sample");
-    f.put(".ajob/state.json", states);
-    f.apply(&["rollback"]);
-    assert_eq!(f.read(STATE), original);
-}
-
-#[test]
-fn an_old_journal_refuses_a_run_hidden_by_a_lost_receipts_file() {
-    // C: a failed run changes only last_run_at, then the receipts are lost.
-    let f = quick();
-    f.apply(IMPORT);
-    manual(&f, 1, false);
-    strip_evidence(&f, true);
-    fs::remove_file(f.root().join(RECEIPTS)).unwrap();
-    refuses(&f, "stale", "predates success evidence");
-}
-
-#[test]
 fn a_receipt_already_in_the_seed_follows_the_due_fire_rule() {
     // D: a success from before a re-import, kept in ajob's state and the
     // seed but absent from Maru's state.
@@ -980,4 +909,148 @@ fn a_receipt_already_in_the_seed_follows_the_due_fire_rule() {
     );
     f.apply(IMPORT);
     refuses(&f, "stale", "does not record");
+}
+
+#[test]
+fn every_old_import_journal_refuses_with_manual_guidance() {
+    // AC7: no inference from snapshots, receipts, wall time or flags.
+    for kind in [
+        "applied",
+        "applied after a run",
+        "unapplied",
+        "interrupted rollback",
+        "stored carry",
+    ] {
+        for missing in ["nothing", "state", "receipts", "state and receipts"] {
+            let f = quick();
+            f.apply(IMPORT);
+            if kind == "applied after a run" || kind == "stored carry" {
+                scheduled_success(&f);
+            }
+            let mut journal = f.json(".ajob/recovery.json");
+            let best = journal[0]["evidence"]["sample"]["best"].clone();
+            journal[0].as_object_mut().unwrap().remove("evidence");
+            match kind {
+                "unapplied" => journal[0]["applied"] = json!(false),
+                "interrupted rollback" => {
+                    journal[0]["applied"] = json!(false);
+                    journal[0]["carried"] = json!({});
+                }
+                "stored carry" => {
+                    journal[0]["applied"] = json!(false);
+                    journal[0]["carried"] = json!({"sample": best});
+                }
+                _ => {}
+            }
+            f.put(".ajob/recovery.json", journal);
+            if missing.contains("state") {
+                let _ = fs::remove_file(f.root().join(".ajob/state.json"));
+            }
+            if missing.contains("receipts") {
+                let _ = fs::remove_file(f.root().join(RECEIPTS));
+            }
+            refuses(
+                &f,
+                "stale",
+                "journaled before ajob recorded success evidence",
+            );
+            let out = f.command(&["rollback"]).output().unwrap();
+            let message = String::from_utf8_lossy(&out.stderr);
+            for step in [
+                "keep the original files",
+                "verify which runner owns the job",
+                "never bypass the guard",
+            ] {
+                assert!(message.contains(step), "{kind}/{missing}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_success_evidence_refuses_rollback() {
+    for case in [
+        "revision",
+        "inverted best",
+        "best without last",
+        "carried differs",
+        "version",
+    ] {
+        let f = quick();
+        f.apply(IMPORT);
+        scheduled_success(&f);
+        let mut journal = f.json(".ajob/recovery.json");
+        let record = &mut journal[0]["evidence"]["sample"];
+        let expected = match case {
+            "revision" => {
+                record["revision"] = json!("0".repeat(64));
+                "not bound to its installed revision"
+            }
+            "inverted best" => {
+                let fire = record["best"]["fire"].as_u64().unwrap();
+                record["best"]["at"] = json!(fire - 1);
+                "inconsistent strongest success"
+            }
+            "best without last" => {
+                record["last"] = Value::Null;
+                "inconsistent strongest success"
+            }
+            "version" => {
+                record["version"] = json!(99);
+                "unsupported version"
+            }
+            _ => {
+                journal[0]["applied"] = json!(false);
+                journal[0]["carried"] = json!({});
+                "journaled decision that differs"
+            }
+        };
+        f.put(".ajob/recovery.json", journal);
+        refuses(&f, "stale", expected);
+    }
+}
+
+#[test]
+fn a_deleted_original_state_during_recovery_refuses() {
+    let f = quick();
+    f.apply(IMPORT);
+    let mut journal = f.json(".ajob/recovery.json");
+    journal[0]["applied"] = json!(false);
+    journal[0]["carried"] = json!({});
+    f.put(".ajob/recovery.json", journal);
+    fs::remove_file(f.root().join(STATE)).unwrap();
+    refuses(&f, "stale", "original Maru state file is missing");
+
+    // An original that was absent stays a valid intermediate state.
+    let f = quick_with(None);
+    f.apply(IMPORT);
+    let mut journal = f.json(".ajob/recovery.json");
+    journal[0]["applied"] = json!(false);
+    journal[0]["carried"] = json!({});
+    f.put(".ajob/recovery.json", journal);
+    fs::remove_file(f.root().join(STATE)).unwrap();
+    f.apply(&["rollback"]);
+    assert!(!f.root().join(STATE).exists());
+}
+
+#[test]
+fn a_new_interrupted_rollback_resumes_from_its_decision() {
+    let f = quick();
+    f.apply(IMPORT);
+    let fire = scheduled_success(&f);
+    let preview = f.call(&["rollback"]);
+    // Rebuild the durable prefix after the decision was journaled and the
+    // carried legacy state written, before the journal entry was removed.
+    let mut journal = f.json(".ajob/recovery.json");
+    let best = journal[0]["evidence"]["sample"]["best"].clone();
+    journal[0]["applied"] = json!(false);
+    journal[0]["carried"] = json!({"sample": best});
+    f.put(".ajob/recovery.json", journal);
+    assert_ne!(f.call(&["rollback"])["fingerprint"], preview["fingerprint"]);
+    let restored = {
+        f.apply(&["rollback"]);
+        f.json(STATE)
+    };
+    assert!(legacy_covers(&restored, fire));
+    assert!(!legacy_covers(&restored, fire + 7 * 86400));
 }
