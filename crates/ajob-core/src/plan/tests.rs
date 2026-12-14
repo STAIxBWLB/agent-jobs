@@ -11,6 +11,21 @@ impl Renderer for Simulated {
     }
 }
 
+fn assert_journaled_carry(workspace: &Workspace, success: Option<(&str, u64)>) {
+    let history = workspace.history().unwrap();
+    let change = history.last().unwrap();
+    assert!(!change.applied);
+    let carried = change.carried.as_ref().unwrap();
+    let evidence = change.evidence.as_ref().unwrap();
+    assert_eq!(carried.len(), usize::from(success.is_some()));
+    for (id, record) in evidence {
+        assert_eq!(carried.get(id).copied(), record.best);
+    }
+    if let Some((id, fire)) = success {
+        assert_eq!(carried[id].fire, fire);
+    }
+}
+
 #[test]
 fn interrupted_import_recovers_after_every_durable_publication() {
     // Interrupt the actual writer, including between per-job flag writes.
@@ -102,6 +117,29 @@ fn interrupted_import_recovers_after_every_durable_publication() {
                 );
             }
         }
+        let preview = workspace
+            .change(&Simulated, Action::Rollback, &[], None, false)
+            .unwrap();
+        // Interrupt the actual rollback before it restores anything. Even
+        // the incomplete activations must save an explicit empty decision.
+        assert!(preview.carried_success.is_empty());
+        workspace.interrupt_after.set(1);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            workspace
+                .change(
+                    &Simulated,
+                    Action::Rollback,
+                    &[],
+                    Some(&preview.fingerprint),
+                    false,
+                )
+                .unwrap();
+        }))
+        .unwrap_err();
+        assert_eq!(*crash.downcast::<String>().unwrap(), RECOVERY);
+        drop(workspace);
+        let workspace = Workspace::lock(&root).unwrap();
+        assert_journaled_carry(&workspace, None);
         let preview = workspace
             .change(&Simulated, Action::Rollback, &[], None, false)
             .unwrap();
@@ -226,6 +264,11 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
         drop(workspace);
         let workspace = Workspace::lock(&root).unwrap();
         if crash.is_err() {
+            // The final write removes the entry. Every earlier boundary
+            // must have saved the exact best pair for the next rollback.
+            if index == 1 || !workspace.history().unwrap().is_empty() {
+                assert_journaled_carry(&workspace, Some(("sample", fire)));
+            }
             let interrupted = workspace.snapshot().unwrap();
             let units = interrupted.scheduler.for_id("sample");
             assert!(units.iter().filter(|u| !u.guard && u.active).count() <= 1);

@@ -613,6 +613,16 @@ fn refuses(f: &Fixture, fingerprint: &str, expected: &str) {
         assert!(!out.status.success(), "{args:?}");
         let message = String::from_utf8_lossy(&out.stderr);
         assert!(message.contains(expected), "{args:?}: {message}");
+        for step in [
+            "keep the original files and backups",
+            "both receipt histories",
+            "external effects",
+            "verify which runner owns the job",
+            "before reactivating",
+            "never bypass the guard",
+        ] {
+            assert!(message.contains(step), "{args:?}: {message}");
+        }
         assert!(!message.contains("run the job"), "{message}");
         assert_eq!(f.durable(), before, "{args:?}");
     }
@@ -888,13 +898,6 @@ fn a_latest_success_not_tied_to_the_installed_job_fails_closed() {
     }
 }
 
-fn strip_evidence(f: &Fixture, applied: bool) {
-    let mut journal = f.json(".ajob/recovery.json");
-    journal[0].as_object_mut().unwrap().remove("evidence");
-    journal[0]["applied"] = json!(applied);
-    f.put(".ajob/recovery.json", journal);
-}
-
 #[test]
 fn a_receipt_already_in_the_seed_follows_the_due_fire_rule() {
     // D: a success from before a re-import, kept in ajob's state and the
@@ -915,9 +918,9 @@ fn a_receipt_already_in_the_seed_follows_the_due_fire_rule() {
 fn every_old_import_journal_refuses_with_manual_guidance() {
     // AC7: no inference from snapshots, receipts, wall time or flags.
     for kind in [
+        "unapplied",
         "applied",
         "applied after a run",
-        "unapplied",
         "interrupted rollback",
         "stored carry",
     ] {
@@ -954,15 +957,6 @@ fn every_old_import_journal_refuses_with_manual_guidance() {
                 "stale",
                 "journaled before ajob recorded success evidence",
             );
-            let out = f.command(&["rollback"]).output().unwrap();
-            let message = String::from_utf8_lossy(&out.stderr);
-            for step in [
-                "keep the original files",
-                "verify which runner owns the job",
-                "never bypass the guard",
-            ] {
-                assert!(message.contains(step), "{kind}/{missing}: {message}");
-            }
         }
     }
 }
@@ -974,6 +968,13 @@ fn invalid_success_evidence_refuses_rollback() {
         "inverted best",
         "best without last",
         "carried differs",
+        "unexpected carried job",
+        "missing decision",
+        "applied with decision",
+        "missing projection",
+        "extra job",
+        "missing migrated state",
+        "missing selected job",
         "version",
     ] {
         let f = quick();
@@ -999,15 +1000,72 @@ fn invalid_success_evidence_refuses_rollback() {
                 record["version"] = json!(99);
                 "unsupported version"
             }
+            "extra job" => {
+                journal[0]["evidence"]["extra"] = record.clone();
+                "does not cover exactly the migrated jobs"
+            }
+            "missing migrated state" => {
+                journal[0]["migration"]["states"] = json!({});
+                "does not cover exactly the migrated jobs"
+            }
+            "missing selected job" => {
+                journal[0]["selected"] = json!([]);
+                "does not cover exactly the migrated jobs"
+            }
+            "missing projection" => {
+                journal[0]["migration"]["jobs"]["after"] = json!("schema = 2\njobs = []");
+                "missing from the installed declarations"
+            }
+            "missing decision" => {
+                journal[0]["applied"] = json!(false);
+                "no rollback decision"
+            }
+            "applied with decision" | "unexpected carried job" => {
+                let best = record["best"].clone();
+                journal[0]["carried"] = json!({"sample":best});
+                if case == "unexpected carried job" {
+                    journal[0]["applied"] = json!(false);
+                    journal[0]["carried"]["extra"] = best;
+                }
+                "journaled decision differs"
+            }
             _ => {
                 journal[0]["applied"] = json!(false);
                 journal[0]["carried"] = json!({});
-                "journaled decision that differs"
+                "journaled decision differs"
             }
         };
         f.put(".ajob/recovery.json", journal);
         refuses(&f, "stale", expected);
     }
+}
+
+#[test]
+fn incomplete_no_success_record_cannot_authorize_recovery() {
+    for field in ["best", "last"] {
+        let f = quick();
+        f.apply(IMPORT);
+        let mut journal = f.json(".ajob/recovery.json");
+        journal[0]["applied"] = json!(false);
+        let record = journal[0]["evidence"]["sample"].as_object_mut().unwrap();
+        assert_eq!(record.remove(field), Some(Value::Null));
+        f.put(".ajob/recovery.json", journal);
+        refuses(&f, "stale", "Invalid recovery journal");
+    }
+}
+
+#[test]
+fn recovery_revalidates_evidence_before_reusing_a_saved_decision() {
+    let f = quick();
+    f.apply(IMPORT);
+    scheduled_success(&f);
+    let mut journal = f.json(".ajob/recovery.json");
+    let best = journal[0]["evidence"]["sample"]["best"].clone();
+    journal[0]["applied"] = json!(false);
+    journal[0]["carried"] = json!({"sample":best});
+    journal[0]["evidence"]["sample"]["revision"] = json!("0".repeat(64));
+    f.put(".ajob/recovery.json", journal);
+    refuses(&f, "stale", "not bound to its installed revision");
 }
 
 #[test]
@@ -1039,8 +1097,7 @@ fn a_new_interrupted_rollback_resumes_from_its_decision() {
     f.apply(IMPORT);
     let fire = scheduled_success(&f);
     let preview = f.call(&["rollback"]);
-    // Rebuild the durable prefix after the decision was journaled and the
-    // carried legacy state written, before the journal entry was removed.
+    // Rebuild the prefix after the rollback decision was journaled.
     let mut journal = f.json(".ajob/recovery.json");
     let best = journal[0]["evidence"]["sample"]["best"].clone();
     journal[0]["applied"] = json!(false);

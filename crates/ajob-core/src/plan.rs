@@ -93,9 +93,10 @@ impl Pair {
 struct ImportEvidence {
     version: u32,
     revision: String,
-    #[serde(default)]
+    // Explicit null means no success. A missing field is an incomplete record.
+    #[serde(deserialize_with = "Option::deserialize")]
     best: Option<Carried>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     last: Option<Pair>,
 }
 
@@ -104,7 +105,8 @@ impl Workspace {
         Ok(self
             .read(RECOVERY)?
             .map(|s| serde_json::from_str(&s))
-            .transpose()?
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("Invalid recovery journal. {MANUAL_RECOVERY}"))?
             .unwrap_or_default())
     }
 
@@ -339,8 +341,7 @@ impl Workspace {
                 "Rollback blocked. The success evidence in the rollback journal is invalid: {what}. {MANUAL_RECOVERY}"
             )
         };
-        let ids: Vec<&String> = migration.ids().collect();
-        if !evidence.keys().eq(ids.iter().copied()) {
+        if !evidence.keys().eq(migration.ids()) || !evidence.keys().eq(&change.selected) {
             return Err(invalid(
                 "it does not cover exactly the migrated jobs".into(),
             ));
@@ -368,13 +369,32 @@ impl Workspace {
                     "{id} has an inconsistent strongest success"
                 )));
             }
-            if let Some(carried) = &change.carried
-                && carried.get(id).copied() != record.best
+            if let Some(last) = record.last
+                && last
+                    .coherent()
+                    .is_none_or(|last| record.best.is_none_or(|best| best < last))
             {
                 return Err(invalid(format!(
-                    "{id} has a journaled decision that differs from its evidence"
+                    "the latest success for {id} cannot be tied to the installed job or has inconsistent times"
                 )));
             }
+        }
+        // rollback() writes every best pair and clears applied in the same write.
+        // An interrupted activation has neither a decision nor any runs.
+        if let Some(carried) = &change.carried {
+            let best = evidence
+                .iter()
+                .filter_map(|(id, record)| record.best.as_ref().map(|pair| (id, pair)));
+            if change.applied || !carried.iter().eq(best) {
+                return Err(invalid(
+                    "the journaled decision differs from the recorded successes or rollback phase"
+                        .into(),
+                ));
+            }
+        } else if !change.applied && evidence.values().any(|record| record.best.is_some()) {
+            return Err(invalid(
+                "an unapplied import has a success but no rollback decision".into(),
+            ));
         }
         Ok(())
     }
@@ -498,9 +518,7 @@ impl Workspace {
         }
         // An unapplied change admitted no run (check_recovery blocks them), so
         // recovery from a failed activation restores the original unchanged.
-        // The old rollback also cleared `applied`, so only a journal with
-        // evidence can tell a failed activation from an interrupted rollback.
-        if !change.applied && change.evidence.is_some() {
+        if !change.applied {
             return Ok(BTreeMap::new());
         }
         let states = self.states()?;
@@ -515,65 +533,43 @@ impl Workspace {
                 || refuse("ajob's job state has no entry for this job, so it may have been lost.");
             let seed = seeded.get(id);
             let seed_pair = seed.map(Pair::of).unwrap_or_default();
-            let best = match change.evidence.as_ref().map(|e| e.get(id)) {
-                // check_evidence refuses these before any decision.
-                None => return Err(refuse("The rollback journal has no success evidence.")),
-                Some(None) => {
-                    return Err(refuse(
-                        "The rollback journal has no success evidence for this job.",
-                    ));
-                }
-                Some(Some(evidence)) => {
-                    if evidence.version != EVIDENCE_VERSION {
-                        return Err(refuse(
-                            "The rollback journal uses an unsupported success evidence version.",
-                        ));
+            let evidence = change
+                .evidence
+                .as_ref()
+                .and_then(|map| map.get(id))
+                .ok_or_else(|| {
+                    refuse("The rollback journal has no success evidence for this job.")
+                })?;
+            let local = states.get(id).ok_or_else(missing)?;
+            if Pair::of(local) != evidence.last.unwrap_or(seed_pair) {
+                return Err(refuse(
+                    "ajob's job state does not match the success evidence recorded since import, so a success may have been lost or the state replaced.",
+                ));
+            }
+            let receipt = ledger
+                .rows(id)
+                .iter()
+                .filter(|r| r.ok() && r.ledger_recorded && r.job_revision == evidence.revision)
+                .filter_map(|r| {
+                    Pair {
+                        fire: r.scheduled_fire_at,
+                        at: r.finished_at,
                     }
-                    let local = states.get(id).ok_or_else(missing)?;
-                    if Pair::of(local) != evidence.last.unwrap_or(seed_pair) {
-                        return Err(refuse(
-                            "ajob's job state does not match the success evidence recorded since import, so a success may have been lost or the state replaced.",
-                        ));
-                    }
-                    // The latest success must be tied to the installed job
-                    // with coherent times, and never be stronger than best.
-                    if let Some(last) = evidence.last
-                        && last
-                            .coherent()
-                            .is_none_or(|last| evidence.best.is_none_or(|best| best < last))
-                    {
-                        return Err(refuse(
-                            "The latest success recorded since import cannot be tied to the installed job or has inconsistent times, so ajob cannot prove which fire it covers.",
-                        ));
-                    }
-                    let receipt = ledger
-                        .rows(id)
-                        .iter()
-                        .filter(|r| {
-                            r.ok() && r.ledger_recorded && r.job_revision == evidence.revision
-                        })
-                        .filter_map(|r| {
-                            Pair {
-                                fire: r.scheduled_fire_at,
-                                at: r.finished_at,
-                            }
-                            .coherent()
-                        })
-                        .max();
-                    if let Some(receipt) = receipt
-                        && evidence
-                            .best
-                            .max(seed_pair.coherent())
-                            .is_none_or(|known| known < receipt)
-                        && migration.would_carry(id, receipt)?
-                    {
-                        return Err(refuse(
-                            "A recorded receipt shows a stronger success than the evidence recorded since import.",
-                        ));
-                    }
-                    evidence.best
-                }
-            };
+                    .coherent()
+                })
+                .max();
+            if let Some(receipt) = receipt
+                && evidence
+                    .best
+                    .max(seed_pair.coherent())
+                    .is_none_or(|known| known < receipt)
+                && migration.would_carry(id, receipt)?
+            {
+                return Err(refuse(
+                    "A recorded receipt shows a stronger success than the evidence recorded since import.",
+                ));
+            }
+            let best = evidence.best;
             if let Some(best) = best {
                 carried.insert(id.clone(), best);
             }

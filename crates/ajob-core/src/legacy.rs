@@ -14,7 +14,13 @@ use std::{
 
 /// What to do when rollback cannot prove that a completed fire would not run
 /// again. Never advise running the payload or bypassing the guard.
-pub(crate) const MANUAL_RECOVERY: &str = "Nothing changed. Recover by hand: keep the original files and any backups, compare the rollback journal .ajob/recovery.json with .ajob/state.json, the Maru job state in .maru/jobs-state, both receipt histories and any external effects of the job, verify which runner owns the job, and reconcile them before reactivating either runner. Never execute the job's payload to regenerate evidence and never bypass the guard.";
+pub(crate) const MANUAL_RECOVERY: &str = concat!(
+    "Nothing changed. For manual recovery, keep the original files and backups. ",
+    "Compare .ajob/recovery.json, .ajob/state.json, .maru/jobs-state, both receipt histories ",
+    "and the job's external effects. Check registrations to verify which runner owns the job. ",
+    "Reconcile discrepancies before reactivating either runner. ",
+    "Never execute the payload to recreate evidence and never bypass the guard."
+);
 
 pub(crate) fn legacy_path(id: &str) -> String {
     format!(".maru/jobs-state/{id}.json")
@@ -408,19 +414,19 @@ impl Migration {
             }
             if !update.matches(&evidence.state, applied) {
                 // An existing original state never disappears during recovery.
-                if !applied && update.before.is_some() && evidence.state.is_none() {
+                if update.before.is_some() && evidence.state.is_none() {
                     anyhow::bail!(
                         "Rollback blocked for {id}. Its original Maru state file is missing although it existed before the import, which is not a state recovery can produce. {MANUAL_RECOVERY}"
                     );
                 }
                 // Only an unapplied change may already hold the carried state.
-                let carried = match applied {
-                    true => None,
-                    false => update.carry(id, carried.get(id).copied())?,
-                };
-                if carried.is_none() || evidence.state != carried {
-                    return Ok(false);
+                if !applied
+                    && let Some(saved) = update.carry(id, carried.get(id).copied())?
+                    && evidence.state.as_ref() == Some(&saved)
+                {
+                    continue;
                 }
+                return Ok(false);
             }
         }
         Ok(true)
@@ -473,7 +479,9 @@ impl Migration {
 
     /// The installed declarations this import projected into jobs.toml.
     pub fn installed_jobs(&self) -> anyhow::Result<Jobs> {
-        toml::from_str(&self.jobs.after).context("unreadable projected declarations in the journal")
+        toml::from_str(&self.jobs.after).map_err(|_| {
+            anyhow::anyhow!("Rollback blocked. Unreadable projected declarations in the journal. {MANUAL_RECOVERY}")
+        })
     }
 
     /// The raw success pair in the original legacy state for `id`.
@@ -489,7 +497,7 @@ impl Migration {
         };
         let unreadable = || {
             anyhow::anyhow!(
-                "Rollback blocked for {id}. The original Maru state in the recovery journal cannot be read, so restoring it could break the legacy runner. Nothing changed. Review the journal and the Maru job state before retrying."
+                "Rollback blocked for {id}. The original Maru state in the recovery journal cannot be read. {MANUAL_RECOVERY}"
             )
         };
         let value: serde_json::Value =
