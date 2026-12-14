@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Match the checked-out tag to a successful ci.yml run, including a squash
-# commit whose tree is identical to the pull request head.
+# ci.yml explicitly checks out the run's head_sha for pull_request and
+# workflow_dispatch. A squash commit can have the same tree with a different SHA.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tag=$(scripts/check-versions.sh "${1:?tag required}")
@@ -10,8 +10,9 @@ tree=$(git rev-parse 'HEAD^{tree}')
 [[ "$(gh api "$repo/commits/$tag" --jq '.sha')" == "$head" ]] ||
   { echo "Tag no longer points to the checkout" >&2; exit 1; }
 runs=$(gh api --paginate "$repo/actions/workflows/ci.yml/runs?status=success&per_page=100" \
-  --jq '.workflow_runs[] | select(.conclusion == "success") | .head_sha')
-while read -r sha; do
+  --jq '.workflow_runs[] | select(.conclusion == "success") | [.event, .head_sha] | @tsv')
+while read -r event sha; do
+  [[ "$event" == pull_request || "$event" == workflow_dispatch ]] || continue
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   if [[ "$sha" == "$head" ]]; then
     echo "CI passed on $head"

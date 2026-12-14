@@ -15,13 +15,19 @@ reject() {
   fi
 }
 
+# The recorded head SHA must be the ref checked out by CI.
+grep -Fxq "          ref: \${{ github.event.pull_request.head.sha || github.sha }}" .github/workflows/ci.yml ||
+  { echo "ci.yml must check out the recorded head SHA" >&2; exit 1; }
+
 # No real tags, CI queries, signing material or release API calls.
 cat > "$work/bin/gh" <<'STUB'
 #!/bin/sh
 case "$*" in
   */actions/workflows/ci.yml/runs*)
     case "$CI_CASE" in
-      success|other) echo 0000000000000000000000000000000000000001 ;;
+      direct) echo "pull_request $(git rev-parse HEAD)" ;;
+      success|other) echo "workflow_dispatch 0000000000000000000000000000000000000001" ;;
+      unrelated) echo "pull_request_target $(git rev-parse HEAD)" ;;
       none) exit 0 ;;
       *) exit 1 ;;
     esac ;;
@@ -35,7 +41,9 @@ chmod +x "$work/bin/gh"
 ci() {
   PATH="$work/bin:$PATH" GITHUB_REPOSITORY=fixture/repo CI_CASE="$1" scripts/check-ci.sh "$2"
 }
+ci direct "$tag"
 ci success "$tag"
+reject ci unrelated "$tag"
 reject ci success v999.999.999
 reject ci success "$tag-rc;exit"
 reject ci none "$tag"

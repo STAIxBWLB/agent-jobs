@@ -81,7 +81,7 @@ The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/cat
 ### Cut a release
 
 1. Update the workspace version and lockfile together. Review the build and smoke jobs for all four targets on the workflow PR. For local checks, run `cargo fetch --locked`, `cargo build --locked --release --bin ajob` and `scripts/test-release.sh target/release/ajob`. These checks use synthetic CI and signing results. Packaging reads the linked crates' notices and the Rust standard library notice offline. When changing the toolchain, update the matching notice in `licenses/`.
-2. After separate release approval, tag the reviewed commit with `v` followed by the workspace version and push that tag. A suffix such as `-rc.1` keeps the draft unpublished. The workflow requires a successful `ci.yml` run on the same Git tree. If missing, run that workflow on the intended tree first.
+2. The release requires a successful `ci.yml` run on the same Git tree. PR CI tests the PR head. If `main` moved after PR CI, run `ci.yml` on the commit to be tagged first. After separate release approval, tag the reviewed commit with `v` followed by the workspace version and push that tag. A suffix such as `-rc.1` keeps the draft unpublished.
 3. The tag workflow builds and tests each archive, including offline Linux checks on glibc 2.17. It verifies the tested digests, attests the archives, uploads a draft and compares all eight downloaded files byte for byte.
 4. Only a stable tag with both macOS binaries signed and notarized can publish automatically. Without Apple signing values, the notes explain why the release remains a draft. Partial signing configuration fails the build. Pull requests run read-only builds and smoke tests without signing.
 
