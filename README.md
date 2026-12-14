@@ -94,11 +94,13 @@ Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler invento
 3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift. Both check files, loaded state and the installed executable path. Moving the binary causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
 4. Preview `rollback` with the same flags and confirm its fingerprint to remove the most recent installation. Roll back stacked changes in reverse order. Active and uncertain runs must be reconciled first.
 
+If a registered unit loses its file, rollback cannot verify ownership. Check that the label belongs to this workspace before running the exact command printed by the refusal. On macOS it boots out that label. On Linux it disables the timer or, if the timer file is gone, removes its matching wants link, stops the timer if active and reloads the user manager. Wait for removal, then preview `rollback` again and confirm the new fingerprint. A foreign file or link still blocks removal.
+
 The manager must be available on `PATH`. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
 
 Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
 
-Live mode excludes Maru imports, external registrations and simulation-only health or failure injection. Tests use fake managers and temporary homes. Real scheduler activation needs separate verification.
+Live mode excludes Maru imports, external registrations and simulation-only health or failure injection. Pull requests and `scripts/check.sh` use fake managers and temporary homes. Only a manual dispatch of `ci.yml` with `live` selected runs `scripts/live-check.sh` on disposable GitHub-hosted runners. It checks a real calendar fire, health, rollback and missing-file recovery. The Ubuntu workflow enables lingering for that runner only.
 
 ## Migrate synthetic schedules
 

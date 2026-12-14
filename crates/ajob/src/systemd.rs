@@ -134,12 +134,15 @@ impl Host for Systemd {
         let wants = dir.join("timers.target.wants");
         let link = wants.join(&timer);
         ensure!(!wants.is_symlink(), "refusing symlink {}", wants.display());
-        if link.symlink_metadata().is_ok() {
+        let linked = match link.symlink_metadata() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if linked {
             ensure!(
-                files[&dir.join(&timer)] == Some(true)
-                    && link
-                        .read_link()
-                        .is_ok_and(|p| p == dir.join(&timer) || p == Path::new("..").join(&timer)),
+                link.read_link()
+                    .is_ok_and(|p| p == dir.join(&timer) || p == Path::new("..").join(&timer)),
                 "foreign timer link {}",
                 link.display()
             );
@@ -152,7 +155,9 @@ impl Host for Systemd {
                 "foreign service {service}"
             );
         }
-        let enabled = host::call("systemctl", &["--user", "is-enabled", &timer], &[1, 4])?;
+        // A dangling wants link still blocks installation and automatic removal.
+        let enabled = host::call("systemctl", &["--user", "is-enabled", &timer], &[1, 4])?
+            || (linked && files.values().any(Option::is_none));
         let active = host::call("systemctl", &["--user", "is-active", &timer], &[3, 4])?;
         Ok(Observation {
             files,
@@ -177,9 +182,30 @@ impl Host for Systemd {
         Ok(())
     }
 
+    fn removal_guidance(&self, unit: &Unit, observed: &Observation) -> String {
+        let timer = format!("{}.timer", unit.label);
+        if observed
+            .files
+            .iter()
+            .any(|(p, v)| p.ends_with(&timer) && v.is_some())
+        {
+            return format!("systemctl --user disable --now {timer}");
+        }
+        // disable can fail before unlinking when the timer file has vanished.
+        let stop = if observed.active {
+            format!("systemctl --user stop {timer} && ")
+        } else {
+            String::new()
+        };
+        // Recheck the destination when the operator follows the guidance.
+        format!(
+            r#"(dir="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user" && link="$dir/timers.target.wants/{timer}" && if [ -L "$link" ]; then [ "$(readlink -m "$link")" = "$dir/{timer}" ] && unlink "$link"; fi) && {stop}systemctl --user daemon-reload"#
+        )
+    }
+
     fn remove(&self, unit: &Unit) -> Result<()> {
         let before = self.observe(unit)?;
-        before.check_removal(unit)?;
+        before.check_removal(unit, self)?;
         let dir = directory()?;
         let timer = format!("{}.timer", unit.label);
         if before.active || before.enabled {

@@ -1,5 +1,12 @@
 name: Rust checks
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Check real user schedulers on disposable hosted runners
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -26,3 +33,25 @@ jobs:
             ~/.cargo/git
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - run: scripts/check.sh
+
+  live:
+    if: github.event_name == 'workflow_dispatch' && inputs.live
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --jobs 2 --bin ajob
+      - name: Start the disposable runner's user manager
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          uid=$(id -u)
+          sudo timeout 30s loginctl enable-linger "$(id -un)"
+          sudo timeout 30s systemctl start "user@$uid.service"
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+      - run: scripts/live-check.sh target/debug/ajob

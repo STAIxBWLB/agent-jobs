@@ -35,7 +35,7 @@ impl Observation {
         !self.enabled && !self.active && self.files.values().all(Option::is_none)
     }
 
-    pub fn check_removal(&self, unit: &Unit) -> Result<()> {
+    pub fn check_removal(&self, unit: &Unit, host: &dyn Host) -> Result<()> {
         ensure!(
             !self.files.values().any(|v| *v == Some(false)),
             "foreign file for {}",
@@ -43,8 +43,9 @@ impl Observation {
         );
         ensure!(
             !(self.enabled || self.active) || self.files.values().all(Option::is_some),
-            "unowned loaded label {}",
-            unit.label
+            "Missing registration file for {}. Verify ownership before manual removal. Run: {}\nThen preview rollback again.",
+            unit.label,
+            host.removal_guidance(unit, self)
         );
         Ok(())
     }
@@ -55,6 +56,9 @@ pub trait Host {
     fn observe(&self, unit: &Unit) -> Result<Observation>;
     fn register(&self, unit: &Unit) -> Result<()>;
     fn remove(&self, unit: &Unit) -> Result<()>;
+    fn removal_guidance(&self, _unit: &Unit, _observed: &Observation) -> String {
+        "consult the scheduler administrator".into()
+    }
     fn warning(&self) -> Option<String> {
         None
     }

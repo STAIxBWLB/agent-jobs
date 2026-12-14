@@ -14,7 +14,15 @@ set -eu
 cd "$ROOT"
 echo "$*" >> trace
 case "$1" in
-    print) [ -f "host/${2##*/}" ] || exit 113; exit 0 ;;
+    print)
+        label=${2##*/}
+        [ -f "host/$label" ] || exit 113
+        if [ -f "pending-$label" ]; then
+            [ -f "$HOME/Library/LaunchAgents/$label.plist" ] || exit 96
+            /bin/rm "pending-$label" "host/$label"
+            echo "$label" >> waited
+        fi
+        exit 0 ;;
     bootstrap) label=${3##*/}; label=${label%.plist}; op=add ;;
     bootout) label=${2##*/}; op=remove ;;
     --user)
@@ -24,9 +32,14 @@ case "$1" in
                 [ -f "host/${3%.timer}" ] || exit 4
                 exit 0 ;;
             daemon-reload) exit 0 ;;
+            stop) label=${3%.timer}; op=remove ;;
             enable|disable)
                 [ "$3" = --now ]
                 label=${4%.timer}
+                if [ "$2" = disable ]; then
+                    [ -f "$XDG_CONFIG_HOME/systemd/user/$4" ] || exit 97
+                    /bin/rm -f "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/$4"
+                fi
                 if [ "$2" = enable ]; then op=add; else op=remove; fi ;;
             *) exit 91 ;;
         esac ;;
@@ -50,6 +63,11 @@ case "$op" in
                 if [ -f fail ]; then echo "registration rejected" >&2; exit 42; fi ;;
         esac ;;
     remove)
+        if [ -f bootout-code ]; then
+            read -r code < bootout-code
+            : > "pending-$label"
+            exit "$code"
+        fi
         if [ -f stuck ]; then echo "removal rejected" >&2; exit 43; fi
         if [ -f slow ]; then echo "waiting for exit" >&2; exec /bin/sleep 30; fi
         /bin/rm -f "host/$label"
@@ -136,6 +154,116 @@ fn removed(f: &Fixture, plan: &Value) {
     assert!(files(plan).iter().all(|p| !p.exists()));
     assert_eq!(fs::read_dir(f.root().join("host")).unwrap().count(), 0);
     assert_eq!(f.json(JOURNAL), json!([]));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bootout_transient_codes_still_require_print_to_confirm_absence() {
+    for code in [3, 36, 113, 42] {
+        let f = fixture();
+        let plan = apply(&f, "install");
+        f.write("bootout-code", &format!("{code}\n"));
+        if code == 42 {
+            let preview = ok(&mut live(&f, &["rollback"]));
+            let error = reject(&mut live(
+                &f,
+                &[
+                    "rollback",
+                    "--confirm",
+                    preview["fingerprint"].as_str().unwrap(),
+                ],
+            ));
+            assert!(error.contains("exit status 42"), "{error}");
+            assert!(files(&plan).iter().all(|file| file.exists()));
+        } else {
+            apply(&f, "rollback");
+            assert_eq!(f.read("waited").lines().count(), 2);
+            removed(&f, &plan);
+        }
+    }
+}
+
+#[test]
+fn missing_files_require_manual_removal_before_rollback() {
+    let cases: &[&[&str]] = if MAC {
+        &[&["plist"]]
+    } else {
+        &[&["timer"], &["service"], &["timer", "service"]]
+    };
+    for missing in cases {
+        let f = fixture();
+        let plan = apply(&f, "install");
+        let label = plan["units"][0]["label"].as_str().unwrap();
+        let dir = PathBuf::from(
+            plan["registrations"][label]["files"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap(),
+        );
+        let dir = dir.parent().unwrap();
+        let link = dir
+            .join("timers.target.wants")
+            .join(format!("{label}.timer"));
+        if !MAC {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            for tool in ["unlink", "readlink"] {
+                symlink(format!("/usr/bin/{tool}"), f.root().join("bin").join(tool)).unwrap();
+            }
+            symlink(format!("../{label}.timer"), &link).unwrap();
+        }
+        let preview = ok(&mut live(&f, &["rollback"]));
+        for ext in *missing {
+            fs::remove_file(dir.join(format!("{label}.{ext}"))).unwrap();
+        }
+        let before = f.durable();
+        let error = reject(&mut live(&f, &["rollback"]));
+        assert!(error.contains("preview rollback again"), "{error}");
+        assert_eq!(
+            error,
+            reject(&mut live(
+                &f,
+                &[
+                    "rollback",
+                    "--confirm",
+                    preview["fingerprint"].as_str().unwrap()
+                ]
+            ))
+        );
+        assert_eq!(before, f.durable());
+        assert!(f.root().join("host").join(label).exists());
+        let command = error.split_once("Run: ").unwrap().1.lines().next().unwrap();
+        assert!(command.contains(label));
+        let manual = || {
+            let env = cmd(&f, &[]);
+            Command::new("/bin/sh")
+                .env_clear()
+                .envs(env.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+                .args(["-c", command])
+                .status()
+                .unwrap()
+                .success()
+        };
+        if !MAC {
+            assert!(link.is_symlink());
+            fs::remove_file(&link).unwrap();
+            symlink("../other.timer", &link).unwrap();
+            let foreign = reject(&mut live(&f, &["rollback"]));
+            assert!(foreign.contains("foreign timer link") && !foreign.contains("Run: "));
+            if missing.contains(&"timer") {
+                assert!(!manual());
+                assert!(f.root().join("host").join(label).exists());
+            }
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("../other.timer"));
+            fs::remove_file(&link).unwrap();
+            symlink(dir.join(format!("{label}.timer")), &link).unwrap();
+        }
+        assert!(manual());
+        assert!(!link.is_symlink());
+        apply(&f, "rollback");
+        removed(&f, &plan);
+    }
 }
 
 #[test]
