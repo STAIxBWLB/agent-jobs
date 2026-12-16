@@ -459,6 +459,12 @@ impl Workspace {
                     }
                     let mut names: Vec<_> = job.programs().flat_map(keys).collect();
                     if let Some(steps) = &job.steps {
+                        for step in steps {
+                            if let Some(skip) = &step.skip_unchanged {
+                                crate::runner::inputs::check_links(self.root(), &skip.paths)
+                                    .with_context(|| format!("job {id}: step {}", step.id))?;
+                            }
+                        }
                         plan.steps
                             .insert(id.clone(), steps.iter().map(StepPlan::from).collect());
                         names.sort();

@@ -251,7 +251,7 @@ impl Workspace {
         let mut legacy = Jobs::default();
         if let Some(text) = &files.maru {
             match Jobs::legacy(text) {
-                Ok(parsed) if parsed.validate(self.root()).is_ok() => legacy = parsed,
+                Ok(parsed) if parsed.validate().is_ok() => legacy = parsed,
                 _ => invalid_legacy = true,
             }
         }
@@ -261,7 +261,7 @@ impl Workspace {
             }
             None => Jobs::default(),
         };
-        jobs.validate(self.root())?;
+        jobs.validate()?;
         if scheduler.backend.is_some() {
             ensure!(
                 jobs.jobs
@@ -424,7 +424,7 @@ impl Job {
         self.timeout_seconds.is_some() || self.steps.is_some()
     }
 
-    fn validate_payload(&self, root: &Path) -> Result<()> {
+    fn validate_payload(&self) -> Result<()> {
         ensure!(
             self.program.is_some() != self.steps.is_some(),
             "declare exactly one of program or steps"
@@ -463,7 +463,7 @@ impl Job {
                 );
             }
             if let Some(skip) = &step.skip_unchanged {
-                crate::runner::inputs::validate(root, &skip.paths)
+                crate::runner::inputs::validate(&skip.paths)
                     .with_context(|| format!("step {}", step.id))?;
             }
         }
@@ -559,7 +559,7 @@ impl Jobs {
         self.jobs.iter().find(|j| j.id == id)
     }
 
-    fn validate(&self, root: &Path) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         ensure!(self.schema == 2, "only schema 2 declarations are supported");
         let mut seen = BTreeSet::new();
         for j in &self.jobs {
@@ -568,7 +568,7 @@ impl Jobs {
                 "job {}: invalid, duplicate or reserved job ID",
                 j.id
             );
-            j.validate_payload(root)
+            j.validate_payload()
                 .with_context(|| format!("job {}", j.id))?;
             ensure!(
                 j.external_label.is_some() || j.external_guard.is_none(),

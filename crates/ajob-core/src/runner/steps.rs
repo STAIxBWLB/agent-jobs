@@ -119,11 +119,10 @@ impl Run<'_> {
         i: usize,
         r: &mut Receipt,
         publish: &mut impl FnMut(&mut Receipt) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<Outcome>> {
         let row = &mut r.steps[i];
         if let Some(stop) = self.stop() {
-            row.outcome = stop;
-            return Ok(());
+            return Ok(Some(stop));
         }
         let mut state = None;
         if step.cooldown.is_some() || step.skip_unchanged.is_some() {
@@ -131,22 +130,24 @@ impl Run<'_> {
             let guard = Guard::load(self.root, &file)?;
             let input = guard.check(self, step, row);
             if let Some(stop) = self.stop() {
-                row.outcome = stop;
+                return Ok(Some(stop));
             }
             if row.outcome != Outcome::NotStarted {
-                return Ok(());
+                return Ok(None);
             }
             state = Some((file, input));
         }
 
         // Clear the previous identity before another spawn. Losing the
         // launcher here must not prove a new, unpublished child is gone.
-        r.child = None;
+        let previous_child = r.child.take();
         row.outcome = Outcome::Running;
         publish(r).context("cannot publish step start")?;
         if let Some(stop) = self.stop() {
-            r.steps[i].outcome = stop;
-            return Ok(());
+            // No new process was launched. Retain the last actual child
+            // for normal reconciliation if an earlier step ran.
+            r.child = previous_child;
+            return Ok(Some(stop));
         }
         let began = Instant::now();
         let remaining = self.limit.saturating_sub(began.duration_since(self.start));
@@ -170,7 +171,8 @@ impl Run<'_> {
         if let Some((file, input)) = state {
             Guard::record(self.root, &file, step, row, input).context("cannot save step state")?;
         }
-        write
+        write?;
+        Ok(None)
     }
 }
 
@@ -194,7 +196,16 @@ pub(super) fn run_steps(
     let mut first_failure = None;
     let mut writes = Ok(());
     for (i, step) in steps.iter().enumerate() {
-        writes = run.step(step, i, &mut r, &mut publish);
+        match run.step(step, i, &mut r, &mut publish) {
+            Ok(Some(stop)) => {
+                // The stop belongs to the run, not a step that never launched.
+                r.steps[i] = StepReceipt::new(step);
+                first_failure.get_or_insert((stop, None));
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => writes = Err(error),
+        }
         let row = &mut r.steps[i];
         row.finished_at.get_or_insert_with(&clock);
         if writes.is_err() && matches!(row.outcome, Outcome::Running | Outcome::NotStarted) {
@@ -214,13 +225,162 @@ pub(super) fn run_steps(
         }
     }
     (r.process_outcome, r.exit_code) = first_failure.unwrap_or((Outcome::Exited, Some(0)));
-    finish(r, publish, writes, clock())
+    let at = clock();
+    // Only the live launcher can attest that it never spawned a payload.
+    // An abandoned running receipt must never acquire this timestamp here.
+    if r.process_outcome == Outcome::Interrupted && r.steps.iter().all(|s| s.started_at.is_none()) {
+        r.finished_at = Some(at);
+    }
+    finish(r, publish, writes, at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_before_spawn_does_not_hold_the_job() -> Result<()> {
+        use std::{cell::Cell, env, os::unix::process::ExitStatusExt, process::Command};
+
+        struct Simulated;
+        impl Renderer for Simulated {
+            fn render(&self, _: &Path, job: Option<&Job>) -> Result<Unit> {
+                let id = job.map_or("guard", |j| &j.id);
+                Unit::replacement(id, format!("test-{id}"), "fixture".into(), job)
+            }
+        }
+
+        // Isolate the real signal handler and its final re-raise from the
+        // test harness. Synchronize at the guard clock or pre-spawn write.
+        const MODE: &str = "AJOB_TEST_STOP_BEFORE_SPAWN";
+        if let Ok(mode) = env::var(MODE) {
+            let root = env::current_dir()?;
+            let (job, r, _) =
+                Workspace::lock(&root)?.admit(&Simulated, "pipeline", Source::Manual)?;
+            let reads = Cell::new(0);
+            let clock = || {
+                reads.set(reads.get() + 1);
+                if mode == "fingerprint" && reads.get() == 2 {
+                    // Guard::check reads the clock just before fingerprint's
+                    // first cancellation check. No sleep or large input needed.
+                    // SAFETY: the signal targets only this isolated process.
+                    unsafe { libc::raise(libc::SIGTERM) };
+                }
+                100
+            };
+            child::with_termination(true, || {
+                run_steps(
+                    &root,
+                    &job,
+                    job.steps.as_deref().unwrap(),
+                    r,
+                    |row| {
+                        Workspace::lock(&root)?.publish("pipeline", row)?;
+                        let at_first =
+                            mode == "published" && row.steps[0].outcome == Outcome::Running;
+                        let at_second =
+                            mode == "after-skip" && row.steps[1].outcome == Outcome::Running;
+                        if (at_first || at_second) && row.child.is_none() {
+                            // SAFETY: the signal targets only this isolated process.
+                            unsafe { libc::raise(libc::SIGTERM) };
+                        }
+                        Ok(())
+                    },
+                    clock,
+                )
+            })?;
+            anyhow::bail!("expected SIGTERM");
+        }
+
+        for mode in ["fingerprint", "published", "after-skip"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            fs::create_dir(root.join(".ajob"))?;
+            fs::write(root.join(SCHEDULER), r#"{"units":[]}"#)?;
+            fs::write(root.join("input"), "pending")?;
+            fs::write(
+                root.join(JOBS),
+                r#"schema = 2
+[[jobs]]
+id = "pipeline"
+title = "Synthetic"
+logs = { dir = "logs" }
+schedule = { hour = 0, minute = 0 }
+[[jobs.steps]]
+id = "first"
+program = { command = "/bin/sh", args = ["-c", "echo ran >> calls"] }
+skipUnchanged = { paths = ["input"] }
+[[jobs.steps]]
+id = "later"
+program = { command = "/usr/bin/true" }
+"#,
+            )?;
+            let lock = Workspace::lock(root)?;
+            let plan = lock.change(&Simulated, crate::Action::Install, &[], None, false)?;
+            lock.change(
+                &Simulated,
+                crate::Action::Install,
+                &[],
+                Some(&plan.fingerprint),
+                false,
+            )?;
+            drop(lock);
+            if mode == "after-skip" {
+                assert!(execute(root, &Simulated, "pipeline", Source::Manual)?.ok());
+                fs::rename(root.join("logs"), root.join("first-logs"))?;
+                fs::rename(root.join("calls"), root.join("first-calls"))?;
+            }
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "runner::steps::tests::interrupt_before_spawn_does_not_hold_the_job",
+                    "--test-threads=1",
+                ])
+                .current_dir(root)
+                .env(MODE, mode)
+                .status()?;
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode}");
+            let ledger = Workspace::lock(root)?.ledger()?;
+            let row = ledger.rows("pipeline").last().unwrap();
+            assert!(row.process_outcome == Outcome::Interrupted);
+            assert!(
+                row.child.is_none() && !root.join("logs").exists() && !root.join("calls").exists()
+            );
+            assert_eq!(row.finished_at, Some(100), "{mode}");
+            let unstarted = if mode == "after-skip" {
+                assert!(row.steps[0].outcome == Outcome::SkippedUnchanged);
+                fs::write(root.join("input"), "changed")?;
+                &row.steps[1..]
+            } else {
+                &row.steps[..]
+            };
+            assert!(unstarted.iter().all(|s| s.outcome == Outcome::NotStarted
+                && s.started_at.is_none()
+                && s.finished_at.is_none()));
+            assert!(
+                row.settled() && !row.blocks_change() && row.missing_child_guidance().is_none()
+            );
+            // A lost writer in the pre-spawn publication window and an
+            // actual launch without native child identity must both hold.
+            let mut lost = row.clone();
+            lost.process_outcome = Outcome::Running;
+            lost.steps[0].outcome = Outcome::Running;
+            lost.finished_at = None;
+            lost.ledger_recorded = false;
+            lost.reconcile_owner();
+            assert!(lost.blocks_change() && lost.finished_at.is_none());
+            let mut launched = row.clone();
+            launched.steps[0].started_at = Some(100);
+            launched.steps[0].outcome = Outcome::Interrupted;
+            assert!(launched.blocks_change() && !launched.settled());
+            assert!(launched.missing_child_guidance().is_some());
+            assert!(execute(root, &Simulated, "pipeline", Source::Manual)?.ok());
+            assert_eq!(fs::read_to_string(root.join("calls"))?, "ran\n");
+        }
+        Ok(())
+    }
 
     #[test]
     fn cooldown_obeys_failure_policy_and_expires_at_the_recorded_second() -> Result<()> {

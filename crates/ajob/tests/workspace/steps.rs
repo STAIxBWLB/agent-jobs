@@ -216,12 +216,24 @@ skipUnchanged = { paths = ["input"] }
 #[cfg(unix)]
 #[test]
 fn outbound_descendant_runs_step_without_blocking_other_jobs() {
+    check_runtime_link("inbox/pending/nested/link");
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_input_or_ancestor_does_not_break_snapshots() {
+    check_runtime_link("inbox/pending");
+    check_runtime_link("inbox");
+}
+
+#[cfg(unix)]
+fn check_runtime_link(replaced: &str) {
     let f = declared(
         r#"
 [[jobs.steps]]
 id = "collect"
 program = { command = "/bin/sh", args = ["-c", "echo ran >> calls"] }
-skipUnchanged = { paths = ["pending"] }
+skipUnchanged = { paths = ["inbox/pending"] }
 
 [[jobs]]
 id = "other"
@@ -232,15 +244,22 @@ logs = { dir = "other-logs" }
 "#,
     );
     f.put(".ajob/state.json", json!({"explicit":{}, "other":{}}));
-    fs::create_dir_all(f.root().join("pending/nested")).unwrap();
-    f.write("pending/input", "unchanged");
+    fs::create_dir_all(f.root().join("inbox/pending/nested")).unwrap();
+    f.write("inbox/pending/input", "unchanged");
     f.apply(&["install"]);
     let run = || f.call(&["run", "explicit"]);
     assert_eq!(run()["steps"][0]["outcome"], "exited");
     assert_eq!(run()["steps"][0]["outcome"], "skipped_unchanged");
 
     let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), f.root().join("pending/nested/link")).unwrap();
+    if replaced == "inbox" {
+        fs::create_dir(outside.path().join("pending")).unwrap();
+    }
+    let target = f.root().join(replaced);
+    if target.exists() {
+        fs::rename(&target, f.root().join("original")).unwrap();
+    }
+    std::os::unix::fs::symlink(outside.path(), &target).unwrap();
     let tick = f.call(&["tick"]);
     assert_eq!(tick.as_array().unwrap().len(), 1);
     assert_eq!(tick[0]["source"], "recovery");

@@ -9,10 +9,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) fn validate(root: &Path, paths: &[String]) -> Result<()> {
+pub(crate) fn validate(paths: &[String]) -> Result<()> {
     ensure!(!paths.is_empty(), "empty skipUnchanged paths");
-    // Snapshots hold the workspace lock for every job. Only the declared
-    // paths are configuration. Their contents are checked by fingerprint.
+    // Every snapshot validates every declaration. Never inspect mutable
+    // inputs here, even the links leading to the declared path.
     for name in paths {
         let relative = Path::new(name);
         ensure!(
@@ -22,6 +22,15 @@ pub(crate) fn validate(root: &Path, paths: &[String]) -> Result<()> {
                     .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
             "skipUnchanged requires workspace-relative paths"
         );
+    }
+    Ok(())
+}
+
+// Only selected installations and the step computing its fingerprint
+// depend on the current links. Missing inputs are allowed at install time.
+pub(crate) fn check_links(root: &Path, paths: &[String]) -> Result<()> {
+    for name in paths {
+        let relative = Path::new(name);
         // Check intermediate links too, including a missing leaf below a link.
         let mut current = root.to_owned();
         for part in relative.components() {
@@ -91,7 +100,7 @@ fn walk(
 ) -> Result<bool> {
     let mut complete = true;
     let mut ancestors = BTreeSet::new();
-    validate(root, paths)?;
+    check_links(root, paths)?;
     for name in paths {
         let relative = Path::new(name);
         complete &= scan(root, relative, &mut ancestors, cancelled, &mut visit)?;

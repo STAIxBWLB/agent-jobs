@@ -331,7 +331,7 @@ fn finish(
     running: Result<()>,
     at: u64,
 ) -> Result<Receipt> {
-    // Leave interruption settlement to reconciliation after both owners are gone.
+    // A spawned child still requires reconciliation after both owners are gone.
     if r.process_outcome != Outcome::Interrupted {
         r.finished_at = Some(at);
     }
@@ -436,6 +436,22 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
+    // Only the step launcher finishes a childless interrupt. A missing
+    // child on an admitted or running receipt proves nothing: reconciliation
+    // cannot assign a finish time without both native identities.
+    fn interrupted_before_spawn(&self) -> bool {
+        self.process_outcome == Outcome::Interrupted
+            && self.coalesced_into.is_none()
+            && self.finished_at.is_some()
+            && self.started_at.is_some()
+            && self.child.is_none()
+            && !self.steps.is_empty()
+            && self.steps.iter().all(|s| {
+                s.started_at.is_none()
+                    && matches!(s.outcome, Outcome::NotStarted | Outcome::SkippedUnchanged)
+            })
+    }
+
     fn settled(&self) -> bool {
         self.finished_at.is_some()
             && self.ledger_recorded
@@ -443,7 +459,11 @@ impl Receipt {
                 Outcome::Admitted | Outcome::Running => false,
                 // A suppressed request points to the original interruption.
                 // Only that original carries native process ownership.
-                Outcome::Interrupted => self.coalesced_into.is_some() || self.confirmed_gone(),
+                Outcome::Interrupted => {
+                    self.coalesced_into.is_some()
+                        || self.interrupted_before_spawn()
+                        || self.confirmed_gone()
+                }
                 _ => true,
             }
     }
@@ -453,12 +473,14 @@ impl Receipt {
             self.process_outcome,
             Outcome::Admitted | Outcome::Running | Outcome::Interrupted
         );
-        (may_have_spawned && self.child.is_none()).then_some(concat!(
-            "Missing child identity. Wait for the launcher to finish. ",
-            "If the launcher exited without recording the child, ajob cannot clear this hold. ",
-            "Keep the receipt and review the job logs, process list and external effects ",
-            "with the workspace owner."
-        ))
+        (may_have_spawned && self.child.is_none() && !self.interrupted_before_spawn()).then_some(
+            concat!(
+                "Missing child identity. Wait for the launcher to finish. ",
+                "If the launcher exited without recording the child, ajob cannot clear this hold. ",
+                "Keep the receipt and review the job logs, process list and external effects ",
+                "with the workspace owner."
+            ),
+        )
     }
 
     fn confirmed_gone(&self) -> bool {
@@ -469,7 +491,10 @@ impl Receipt {
     fn blocks_change(&self) -> bool {
         // A finished interruption still guards its fire and stays in history.
         // Transferring ownership only requires proof both processes are gone.
-        if self.process_outcome == Outcome::Interrupted && self.coalesced_into.is_none() {
+        if self.process_outcome == Outcome::Interrupted
+            && self.coalesced_into.is_none()
+            && !self.interrupted_before_spawn()
+        {
             return self.finished_at.is_none() || !self.confirmed_gone();
         }
         !self.settled()
@@ -543,7 +568,9 @@ impl Workspace {
         let rows = state.ledger.0.entry(id.into()).or_default();
         let mut reconciled = false;
         for prior in rows.iter_mut() {
-            if (prior.executed() || prior.process_outcome == Outcome::Deferred)
+            if (prior.executed()
+                || prior.process_outcome == Outcome::Deferred
+                || prior.interrupted_before_spawn())
                 && prior.finished_at.is_some()
                 && !prior.ledger_recorded
             {
@@ -587,6 +614,7 @@ impl Workspace {
         if let Some(prior) = rows.iter().find(|p| {
             p.process_outcome == Outcome::Interrupted
                 && p.coalesced_into.is_none()
+                && !p.interrupted_before_spawn()
                 && (p.scheduled_fire_at == r.scheduled_fire_at
                     || (p.scheduled_fire_at.is_none() && !p.ledger_recorded))
         }) {
