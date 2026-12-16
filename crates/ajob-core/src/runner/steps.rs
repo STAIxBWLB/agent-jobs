@@ -142,11 +142,12 @@ impl Run<'_> {
         // launcher here must not prove a new, unpublished child is gone.
         let previous_child = r.child.take();
         row.outcome = Outcome::Running;
-        publish(r).context("cannot publish step start")?;
+        let published = publish(r);
+        // Only the on-disk launch window needs the identity cleared. Keep
+        // the last real child until a successful spawn replaces it.
+        r.child = previous_child;
+        published.context("cannot publish step start")?;
         if let Some(stop) = self.stop() {
-            // No new process was launched. Retain the last actual child
-            // for normal reconciliation if an earlier step ran.
-            r.child = previous_child;
             return Ok(Some(stop));
         }
         let began = Instant::now();
@@ -228,7 +229,7 @@ pub(super) fn run_steps(
     let at = clock();
     // Only the live launcher can attest that it never spawned a payload.
     // An abandoned running receipt must never acquire this timestamp here.
-    if r.process_outcome == Outcome::Interrupted && r.steps.iter().all(|s| s.started_at.is_none()) {
+    if r.process_outcome == Outcome::Interrupted && r.no_step_started() {
         r.finished_at = Some(at);
     }
     finish(r, publish, writes, at)
@@ -238,6 +239,26 @@ pub(super) fn run_steps(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn interrupt_jobs() -> Result<Jobs> {
+        Ok(toml::from_str(
+            r#"schema = 2
+[[jobs]]
+id = "pipeline"
+title = "Synthetic"
+logs = { dir = "logs" }
+schedule = { hour = 0, minute = 0 }
+[[jobs.steps]]
+id = "first"
+onFailure = "continue"
+program = { command = "/bin/sh", args = ["-c", "echo ran >> calls"] }
+skipUnchanged = { paths = ["input"] }
+[[jobs.steps]]
+id = "later"
+program = { command = "/usr/bin/true" }
+"#,
+        )?)
+    }
 
     #[cfg(unix)]
     #[test]
@@ -281,7 +302,7 @@ mod tests {
                         let at_first =
                             mode == "published" && row.steps[0].outcome == Outcome::Running;
                         let at_second =
-                            mode == "after-skip" && row.steps[1].outcome == Outcome::Running;
+                            mode.starts_with("after-") && row.steps[1].outcome == Outcome::Running;
                         if (at_first || at_second) && row.child.is_none() {
                             // SAFETY: the signal targets only this isolated process.
                             unsafe { libc::raise(libc::SIGTERM) };
@@ -294,30 +315,38 @@ mod tests {
             anyhow::bail!("expected SIGTERM");
         }
 
-        for mode in ["fingerprint", "published", "after-skip"] {
+        for mode in [
+            "fingerprint",
+            "published",
+            "after-skip",
+            "after-cooldown",
+            "after-spawn-error",
+        ] {
             let temp = tempfile::tempdir()?;
             let root = temp.path();
             fs::create_dir(root.join(".ajob"))?;
             fs::write(root.join(SCHEDULER), r#"{"units":[]}"#)?;
             fs::write(root.join("input"), "pending")?;
-            fs::write(
-                root.join(JOBS),
-                r#"schema = 2
-[[jobs]]
-id = "pipeline"
-title = "Synthetic"
-logs = { dir = "logs" }
-schedule = { hour = 0, minute = 0 }
-[[jobs.steps]]
-id = "first"
-program = { command = "/bin/sh", args = ["-c", "echo ran >> calls"] }
-skipUnchanged = { paths = ["input"] }
-[[jobs.steps]]
-id = "later"
-program = { command = "/usr/bin/true" }
-"#,
-            )?;
+            let mut jobs = interrupt_jobs()?;
             let lock = Workspace::lock(root)?;
+            let first = &mut jobs.jobs[0].steps.as_mut().unwrap()[0];
+            if mode == "after-cooldown" {
+                first.cooldown = Some(Cooldown {
+                    exit_codes: vec![42],
+                    seconds: 60,
+                });
+                let file = format!(".ajob/step-{}.json", digest(&("pipeline", &*first))?);
+                lock.save(
+                    &file,
+                    &Guard {
+                        cooldown_until: Some(160),
+                        fingerprint: None,
+                    },
+                )?;
+            } else if mode == "after-spawn-error" {
+                first.program.command = "missing".into();
+            }
+            fs::write(root.join(JOBS), toml::to_string(&jobs)?)?;
             let plan = lock.change(&Simulated, crate::Action::Install, &[], None, false)?;
             lock.change(
                 &Simulated,
@@ -344,18 +373,34 @@ program = { command = "/usr/bin/true" }
             assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode}");
             let ledger = Workspace::lock(root)?.ledger()?;
             let row = ledger.rows("pipeline").last().unwrap();
-            assert!(row.process_outcome == Outcome::Interrupted);
-            assert!(
-                row.child.is_none() && !root.join("logs").exists() && !root.join("calls").exists()
-            );
-            assert_eq!(row.finished_at, Some(100), "{mode}");
-            let unstarted = if mode == "after-skip" {
-                assert!(row.steps[0].outcome == Outcome::SkippedUnchanged);
-                fs::write(root.join("input"), "changed")?;
-                &row.steps[1..]
-            } else {
-                &row.steps[..]
+            // The first failure still determines the run outcome, even if a
+            // later pre-spawn signal terminates the launcher.
+            let expected = match mode {
+                "after-cooldown" => Outcome::CoolingDown,
+                "after-spawn-error" => Outcome::Failed,
+                _ => Outcome::Interrupted,
             };
+            assert!(row.process_outcome == expected, "{mode}");
+            assert!(row.child.is_none() && !root.join("calls").exists());
+            assert!(row.steps.iter().all(|s| s.started_at.is_none()));
+            assert!(!root.join("logs/later.log").exists());
+            assert_eq!(row.finished_at, Some(100), "{mode}");
+            match mode {
+                "after-skip" => {
+                    assert!(row.steps[0].outcome == Outcome::SkippedUnchanged);
+                    fs::write(root.join("input"), "changed")?;
+                }
+                "after-cooldown" => {
+                    assert!(row.steps[0].outcome == Outcome::CoolingDown);
+                    assert_eq!(row.steps[0].cooldown_until, Some(160));
+                }
+                "after-spawn-error" => {
+                    assert!(row.steps[0].outcome == Outcome::Failed);
+                    std::os::unix::fs::symlink("/bin/sh", root.join("missing"))?;
+                }
+                _ => assert!(!root.join("logs").exists()),
+            }
+            let unstarted = &row.steps[usize::from(mode.starts_with("after-"))..];
             assert!(unstarted.iter().all(|s| s.outcome == Outcome::NotStarted
                 && s.started_at.is_none()
                 && s.finished_at.is_none()));
@@ -372,12 +417,117 @@ program = { command = "/usr/bin/true" }
             lost.reconcile_owner();
             assert!(lost.blocks_change() && lost.finished_at.is_none());
             let mut launched = row.clone();
+            launched.process_outcome = Outcome::Interrupted;
             launched.steps[0].started_at = Some(100);
             launched.steps[0].outcome = Outcome::Interrupted;
             assert!(launched.blocks_change() && !launched.settled());
             assert!(launched.missing_child_guidance().is_some());
             assert!(execute(root, &Simulated, "pipeline", Source::Manual)?.ok());
             assert_eq!(fs::read_to_string(root.join("calls"))?, "ran\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_receipts_use_launch_evidence_across_all_no_spawn_outcomes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let job = interrupt_jobs()?.jobs.remove(0);
+        let lock = Workspace::lock(tmp.path())?;
+        for outcome in [
+            Outcome::NotStarted,
+            Outcome::SkippedUnchanged,
+            Outcome::CoolingDown,
+            Outcome::Failed,
+        ] {
+            let mut row = Receipt::new(&job, Source::Manual)?;
+            row.started_at = Some(100);
+            row.finished_at = Some(101);
+            row.process_outcome = Outcome::Interrupted;
+            row.ledger_recorded = true;
+            row.steps[0].outcome = outcome;
+            if outcome != Outcome::NotStarted {
+                row.steps[0].finished_at = Some(100);
+            }
+            lock.save(
+                LEDGER,
+                &Ledger(BTreeMap::from([(job.id.clone(), vec![row])])),
+            )?;
+            let ledger = lock.ledger()?;
+            let mut next = Receipt::new(&job, Source::Manual)?;
+            lock.check_admission(&job, ledger.rows(&job.id), &mut next)?;
+            assert!(
+                next.process_outcome == Outcome::Admitted,
+                "{}",
+                serde_json::to_string(&outcome)?
+            );
+            assert!(!ledger.interrupted(&job.id));
+
+            // The same failure after spawn requires proof of child exit.
+            let mut started = ledger.rows(&job.id)[0].clone();
+            started.steps[0].started_at = Some(100);
+            started.steps[0].outcome = Outcome::Failed;
+            assert!(started.blocks_change() && !started.settled());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsuccessful_spawn_preserves_the_last_child_including_publish_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let job: Job = toml::from_str(
+            r#"
+id = "pipeline"
+title = "Synthetic"
+logs = { dir = "logs" }
+schedule = { hour = 0, minute = 0 }
+[[steps]]
+id = "first"
+program = { command = "/bin/sleep", args = ["0.1"] }
+[[steps]]
+id = "missing"
+onFailure = "continue"
+program = { command = "missing" }
+[[steps]]
+id = "later"
+program = { command = "/usr/bin/true" }
+"#,
+        )?;
+        let steps = job.steps.as_deref().unwrap();
+        let run = Run {
+            root,
+            job: &job,
+            start: Instant::now(),
+            limit: Duration::MAX,
+            clock: &|| 100,
+        };
+        let mut initial = Receipt::new(&job, Source::Manual)?;
+        run.step(&steps[0], 0, &mut initial, &mut |_| Ok(()))?;
+        assert!(initial.child.is_some() && initial.steps[0].exit_code == Some(0));
+        for publish_error in [false, true] {
+            let mut r = initial.clone();
+            let result = run.step(&steps[1], 1, &mut r, &mut |gap| {
+                assert!(gap.child.is_none());
+                ensure!(!publish_error, "synthetic publication failure");
+                Ok(())
+            });
+            assert_eq!(result.is_err(), publish_error);
+            assert!(r.child == initial.child, "publish error: {publish_error}");
+            assert!(r.steps[1].started_at.is_none());
+            if !publish_error {
+                assert!(r.steps[1].outcome == Outcome::Failed);
+            }
+            // Reconcile an interruption before the third launch, after
+            // the owner is known gone. Missing identity must still block.
+            r.owner.as_mut().unwrap().start = "1:0".into();
+            r.process_outcome = Outcome::Interrupted;
+            r.started_at = Some(100);
+            let mut unknown = r.clone();
+            unknown.child = None;
+            unknown.reconcile_owner();
+            assert!(unknown.blocks_change());
+            r.reconcile_owner();
+            assert!(!r.blocks_change() && r.finished_at.is_some());
         }
         Ok(())
     }

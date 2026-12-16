@@ -436,6 +436,13 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
+    // Successful spawn sets started_at even if the native identity lookup
+    // failed. Step outcomes alone cannot distinguish a spawn error from a
+    // failed wait, and an empty list belongs to a single-program receipt.
+    fn no_step_started(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|step| step.started_at.is_none())
+    }
+
     // Only the step launcher finishes a childless interrupt. A missing
     // child on an admitted or running receipt proves nothing: reconciliation
     // cannot assign a finish time without both native identities.
@@ -445,11 +452,7 @@ impl Receipt {
             && self.finished_at.is_some()
             && self.started_at.is_some()
             && self.child.is_none()
-            && !self.steps.is_empty()
-            && self.steps.iter().all(|s| {
-                s.started_at.is_none()
-                    && matches!(s.outcome, Outcome::NotStarted | Outcome::SkippedUnchanged)
-            })
+            && self.no_step_started()
     }
 
     fn settled(&self) -> bool {
