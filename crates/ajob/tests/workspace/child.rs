@@ -58,7 +58,7 @@ echo output
         let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
         let job = &mut jobs.jobs[0];
         job.logs.dir = "~/logs/demo".into();
-        job.program.env.extend([
+        job.program.as_mut().unwrap().env.extend([
             ("PATHS".into(), "~:~/bin::~//tools:/bin".into()),
             (
                 "LITERAL".into(),
@@ -66,7 +66,7 @@ echo output
             ),
             ("WORKSPACE_CONFIG".into(), "declared".into()),
         ]);
-        job.program.args = [
+        job.program.as_mut().unwrap().args = [
             "script",
             "~",
             "~//docs",
@@ -102,9 +102,12 @@ fn child_logs_are_private_append_only_and_separate_from_receipts_and_status() {
     use std::os::unix::fs::PermissionsExt;
     let f = standalone("/bin/sh");
     let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
-    jobs.jobs[0].program.args = vec!["-c".into(), "echo out-$TOKEN; echo err-$TOKEN >&2".into()];
+    jobs.jobs[0].program.as_mut().unwrap().args =
+        vec!["-c".into(), "echo out-$TOKEN; echo err-$TOKEN >&2".into()];
     jobs.jobs[0]
         .program
+        .as_mut()
+        .unwrap()
         .env
         .insert("TOKEN".into(), SECRET.into());
     f.write(JOBS, &toml::to_string(&jobs).unwrap());
@@ -167,7 +170,7 @@ fn child_log_open_failure_records_failure_before_spawn() {
 fn signal_exit_keeps_receipt_code_null_and_records_failure_in_state() {
     let f = standalone("/bin/sh");
     let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
-    jobs.jobs[0].program.args = vec!["-c".into(), "kill -KILL $$".into()];
+    jobs.jobs[0].program.as_mut().unwrap().args = vec!["-c".into(), "kill -KILL $$".into()];
     f.write(JOBS, &toml::to_string(&jobs).unwrap());
     f.put(
         ".ajob/state.json",

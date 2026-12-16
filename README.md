@@ -29,6 +29,41 @@ ajob --workspace "$demo" next report --after 1767225600 --count 3
 - `timeZone` accepts an IANA name. Omission uses host local time. The `next` command returns 1 to 100 calendar timestamps in Unix seconds strictly after the given instant. It excludes interval and load triggers. Receipts and recovery use the same calendar. A skipped local minute has no occurrence and a repeated minute uses its first occurrence.
 - LaunchAgents require a local hour and minute. For cron or explicit zones, `status` and `doctor` report the job under `drift` and continue checking other jobs. `doctor` exits with failure. An unfiltered plan lists unsupported jobs under `excluded` and keeps eligible jobs. Naming an unsupported job with `--id` fails, as does a failure to render the workspace guard.
 
+## Sequential steps
+
+In schema 2, choose one `program` or a nonempty list of `steps`. Each step needs a unique ID using the job ID rules (lowercase ASCII letters, digits and hyphens, excluding `guard`). Keep job fields above the first `[[jobs.steps]]` table.
+
+```toml
+schema = 2
+[[jobs]]
+id = "pipeline"
+title = "Prepare a proposal"
+heavy = true
+timeoutSeconds = 3600
+schedule = { hour = 4, minute = 30 }
+logs = { dir = "logs/pipeline" }
+
+[[jobs.steps]]
+id = "collect"
+program = { command = "scripts/collect" }
+onFailure = "continue"
+
+[[jobs.steps]]
+id = "propose"
+program = { command = "scripts/propose", secretEnv = { TOKEN = "example/propose#TOKEN" } }
+timeoutSeconds = 1200
+skipUnchanged = { paths = ["inbox/pending"] }
+cooldown = { exitCodes = [42], seconds = 10800 }
+```
+
+Preview with `install`. The plan lists each step's command, environment keys, failure policy, timeout and guards under `steps` by job ID. Arguments, environment values and secret references stay private. The scheduler still invokes `ajob exec` once for the job. Steps share one admission and run in declaration order. A deferred admission leaves every step `not_started`.
+
+- A listed nonzero exit code starts a cooldown when the step finishes. Use positive seconds and exclude 75, which admission reserves for deferral. A payload exiting 75 is still an ordinary unsuccessful exit. Until `cooldownUntil` (Unix seconds), the step stays `cooling_down` and counts as a failure.
+- After the cooldown check, `skipUnchanged` compares workspace-relative file and directory inputs with the last successful fingerprint. ajob hashes relative paths, sizes and contents of regular files in sorted order. Links outside the workspace are refused. An unreadable or missing input causes execution. Only exit 0 saves the pre-execution fingerprint, so a step that changes its inputs can run again on the next fire. A match records `skipped_unchanged` and proceeds. Local guard state in `.ajob/step-*.json` is scoped to the job and step declaration.
+- The default `onFailure = "stop"` leaves later steps `not_started`. Use `"continue"` to run them. The first failure determines the run result. ajob never retries a step or a failed or deferred scheduled fire. A later interval is a separate occurrence.
+- A step's positive timeout cannot exceed the job timeout. The remaining job budget after admission also caps each step. A timeout or interrupt stops the current process group and prevents later steps from starting, even with `"continue"`.
+- Run receipts list step IDs, outcomes, exit codes, times and any cooldown end. `status` shows the latest step results by job ID. Each launched step appends both output streams to its own private `<step-id>.log` in `logs.dir`. Choose a separate log directory for each job. Logs can contain secrets.
+
 ## Execution limits
 
 - A heavy job passes through `dot admit --json --wait 0s` once. On deferral, `run`, `exec` and `tick` exit 1 without resolving secrets or starting the deferred payload. Check the receipt's `processOutcome` to distinguish a deferral (`deferred`, code 75) from a payload that ran and returned an error (`exited`, even for code 75). An automatic fire is not retried after deferral. You can run the job manually. Deferring a manual request leaves a pending calendar fire due. Subsequent interval occurrences are separate requests.

@@ -192,8 +192,8 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
         fs::create_dir(root.join(".ajob")).unwrap();
         let mut legacy: Jobs =
             serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json")).unwrap();
-        legacy.jobs[0].program.args = vec!["-c".into(), "true".into()];
-        legacy.jobs[0].program.env.clear();
+        legacy.jobs[0].program.as_mut().unwrap().args = vec!["-c".into(), "true".into()];
+        legacy.jobs[0].program.as_mut().unwrap().env.clear();
         let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
         let mut scheduler = Scheduler::default();
         for prefix in ["", "guard."] {
@@ -620,4 +620,121 @@ fn live_workspace_publication_can_stop_at_each_write() {
             assert!(index < 11);
         }
     }
+}
+
+#[test]
+fn single_program_wire_compatibility() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join(".ajob"))?;
+    fs::write(root.join(SCHEDULER), r#"{"units":[]}"#)?;
+    let jobs: Jobs = serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json"))?;
+    fs::write(root.join(JOBS), toml::to_string(&jobs)?)?;
+    let workspace = Workspace::lock(root)?;
+    let (snapshot, mut plan) = workspace.assess(&Simulated, Action::Install, &[], false, &[])?;
+    assert_eq!(plan.selected, ["sample"]);
+    // Keep the original fingerprint inputs and order. Only the temporary
+    // workspace path varies, so compare the plan bytes with that digest removed.
+    let fingerprint = std::mem::take(&mut plan.fingerprint);
+    assert_eq!(
+        fingerprint,
+        digest(&(
+            workspace.root(),
+            &plan,
+            Vec::<String>::new(),
+            &snapshot.files,
+            &snapshot.evidence,
+            None::<String>,
+            None::<String>,
+            None::<String>,
+            false
+        ))?
+    );
+    // Captured on c9c485b before adding step declarations.
+    assert_eq!(
+        digest(&plan)?,
+        "c2b7e4ffdb84cccc164a27a0cc590acafb177bd2ec8c8c7d88fb619622572e31"
+    );
+    assert_eq!(
+        digest(&jobs)?,
+        "80926889929859f4f65ddd6f2b6f2cf4c3cdfb1341e6df4b5fa69c43e88f8612"
+    );
+    assert_eq!(
+        digest(&snapshot.files.jobs)?,
+        "89a1e5848da45f9d855c03f500517bf5a5bf4517d15d3b56c04ba52118588cd7"
+    );
+    let original = r#"{"requestId":"r","runId":"run","source":"manual","jobRevision":"rev","scheduledFireAt":10,"admittedAt":11,"startedAt":12,"finishedAt":13,"processOutcome":"exited","exitCode":0,"verificationOutcome":"notRequested","ledgerRecorded":true,"coalescedInto":null,"owner":null,"child":null}"#;
+    let receipt: crate::Receipt = serde_json::from_str(original)?;
+    assert_eq!(serde_json::to_string(&receipt)?, original);
+    Ok(())
+}
+
+#[test]
+fn invalid_steps_refuse_preview_without_writing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join(".ajob"))?;
+    fs::create_dir(root.join("data"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), root.join("data/link"))?;
+    let inventory = r#"{"units":[]}"#;
+    fs::write(root.join(SCHEDULER), inventory)?;
+    let workspace = Workspace::lock(root)?;
+    let header = r#"schema = 2
+[[jobs]]
+id = "demo"
+title = "Fixture"
+schedule = { hour = 0, minute = 0 }
+logs = { dir = "logs" }
+timeoutSeconds = 10
+"#;
+    let step = r#"[[jobs.steps]]
+id = "one"
+program = { command = "payload" }
+"#;
+    let mut invalid = vec![
+        String::new(),
+        "steps = []".into(),
+        "program = { command = 'payload' }\nsteps = []".into(),
+        format!("program = {{ command = 'payload' }}\n{step}"),
+        format!("{step}{step}"),
+        step.replace("one", "guard"),
+        step.replace("one", "any/id"),
+        step.replace("payload", " "),
+    ];
+    for option in [
+        "onFailure = 'retry'",
+        "timeoutSeconds = 0",
+        "timeoutSeconds = 11",
+        "cooldown = { exitCodes = [42,75], seconds = 1 }",
+        "cooldown = { exitCodes = [256], seconds = 1 }",
+        "cooldown = { exitCodes = [42], seconds = 0 }",
+        "skipUnchanged = { paths = [] }",
+        "skipUnchanged = { paths = [''] }",
+        "skipUnchanged = { paths = ['/tmp'] }",
+        "skipUnchanged = { paths = ['inside/../../escape'] }",
+        #[cfg(unix)]
+        "skipUnchanged = { paths = ['data/link/missing'] }",
+        #[cfg(unix)]
+        "skipUnchanged = { paths = ['data'] }",
+    ] {
+        invalid.push(format!("{step}{option}"));
+    }
+    for payload in invalid {
+        let text = format!("{header}{payload}");
+        fs::write(root.join(JOBS), &text)?;
+        assert!(
+            workspace
+                .change(&Simulated, Action::Install, &[], None, false)
+                .is_err(),
+            "{payload}"
+        );
+        assert_eq!(fs::read_to_string(root.join(JOBS))?, text);
+        assert_eq!(fs::read_to_string(root.join(SCHEDULER))?, inventory);
+        assert_eq!(fs::read_dir(root.join(".ajob"))?.count(), 2);
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+    }
+    Ok(())
 }

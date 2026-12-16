@@ -285,6 +285,8 @@ fn old_declaration_digest_and_maru_parser_stay_compatible() {
         "76160553339054e53fe96f5ded404d2471e41006b44d2668bff219c15d10181b"
     );
     for (key, value) in [
+        ("steps", Value::Null),
+        ("steps", json!([])),
         ("heavy", json!(false)),
         ("timeoutSeconds", Value::Null),
         ("schedule", json!({"cron":"0 2 * * *"})),

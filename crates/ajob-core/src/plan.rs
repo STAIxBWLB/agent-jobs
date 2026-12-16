@@ -33,6 +33,8 @@ pub struct Plan {
     pub units: Vec<Unit>,
     pub retire: Vec<String>,
     pub environment_keys: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, Vec<StepPlan>>,
     pub fingerprint: String,
     pub applied: bool,
     pub declaration_hash: Option<String>,
@@ -40,6 +42,46 @@ pub struct Plan {
     /// legacy state records, so the legacy runner skips that same fire.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub carried_success: BTreeMap<String, u64>,
+}
+
+// Project only displayable fields. Environment values, arguments and
+// secret references are still bound by the declaration hash.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepPlan {
+    id: String,
+    program: ProgramPlan,
+    on_failure: OnFailure,
+    timeout_seconds: Option<u64>,
+    skip_unchanged: Option<SkipUnchanged>,
+    cooldown: Option<Cooldown>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgramPlan {
+    command: String,
+    environment_keys: Vec<String>,
+}
+
+fn keys(program: &Program) -> impl Iterator<Item = String> + '_ {
+    program.env.keys().chain(program.secret_env.keys()).cloned()
+}
+
+impl From<&Step> for StepPlan {
+    fn from(step: &Step) -> Self {
+        Self {
+            id: step.id.clone(),
+            program: ProgramPlan {
+                command: step.program.command.clone(),
+                environment_keys: keys(&step.program).collect(),
+            },
+            on_failure: step.on_failure,
+            timeout_seconds: step.timeout_seconds,
+            skip_unchanged: step.skip_unchanged.clone(),
+            cooldown: step.cooldown.clone(),
+        }
+    }
 }
 
 // A migration also journals both legacy flags and the projected declarations.
@@ -287,6 +329,7 @@ impl Workspace {
             units: vec![],
             environment_keys: BTreeMap::new(),
             retire: vec![],
+            steps: BTreeMap::new(),
             fingerprint: String::new(),
             applied: false,
             carried_success: BTreeMap::new(),
@@ -414,18 +457,17 @@ impl Workspace {
                         );
                         continue;
                     }
-                    plan.environment_keys.insert(
-                        id.clone(),
-                        job.program
-                            .env
-                            .keys()
-                            .chain(job.program.secret_env.keys())
-                            .cloned()
-                            .collect(),
-                    );
+                    let mut names: Vec<_> = job.programs().flat_map(keys).collect();
+                    if let Some(steps) = &job.steps {
+                        plan.steps
+                            .insert(id.clone(), steps.iter().map(StepPlan::from).collect());
+                        names.sort();
+                        names.dedup();
+                    }
+                    plan.environment_keys.insert(id.clone(), names);
                     for (tool, needed) in [
                         ("dot", job.heavy == Some(true)),
-                        ("asuite", !job.program.secret_env.is_empty()),
+                        ("asuite", job.programs().any(|p| !p.secret_env.is_empty())),
                     ] {
                         if needed && crate::child::tool_path(tool, true).is_err() {
                             plan.warnings
@@ -631,8 +673,10 @@ impl Workspace {
                 *timer = format!("redacted sha256 {}", digest(timer)?);
             }
             if let Some(job) = unit.observed.take() {
-                plan.environment_keys
-                    .insert(unit.id.clone(), job.program.env.into_keys().collect());
+                plan.environment_keys.insert(
+                    unit.id.clone(),
+                    job.programs().flat_map(|p| p.env.keys().cloned()).collect(),
+                );
             }
         }
         Ok(())

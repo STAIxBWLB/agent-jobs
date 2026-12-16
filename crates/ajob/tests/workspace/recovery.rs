@@ -69,7 +69,7 @@ fn guard_recovers_a_missed_fire_and_does_not_repeat_a_success() {
 fn failed_guard_execution_preserves_the_previous_success() {
     let f = external();
     let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
-    jobs.jobs[0].program.args = vec!["-c".into(), "exit 42".into()];
+    jobs.jobs[0].program.as_mut().unwrap().args = vec!["-c".into(), "exit 42".into()];
     f.write(JOBS, &toml::to_string(&jobs).unwrap());
     let mut scheduler = f.json(SCHEDULER);
     for unit in scheduler["units"].as_array_mut().unwrap() {

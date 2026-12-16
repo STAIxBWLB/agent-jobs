@@ -169,6 +169,7 @@ mod interruption;
 mod migration;
 mod recovery;
 mod rollback;
+mod steps;
 
 /// A cooperating legacy writer in a second process. It holds the named
 /// `.maru/jobs-state` locks until dropped, synchronized through pipes, not sleeps.

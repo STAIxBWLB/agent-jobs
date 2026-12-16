@@ -62,13 +62,15 @@ fn admission_does_not_wait_for_a_child_or_publish_an_early_success() {
     }
     let f = standalone(std::env::current_exe().unwrap().to_str().unwrap());
     let mut jobs: ajob_core::Jobs = toml::from_str(&f.read(JOBS)).unwrap();
-    jobs.jobs[0].program.args = vec![
+    jobs.jobs[0].program.as_mut().unwrap().args = vec![
         "--exact".into(),
         TEST_NAME.into(),
         "--test-threads=1".into(),
     ];
     jobs.jobs[0]
         .program
+        .as_mut()
+        .unwrap()
         .env
         .insert("AJOB_TEST_LOCK_PROBE".into(), "yes".into());
     f.write(JOBS, &toml::to_string(&jobs).unwrap());
