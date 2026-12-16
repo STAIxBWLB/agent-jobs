@@ -238,7 +238,7 @@ jobs:
           if [[ "$id" == absent ]]; then
             gh release create "$tag" --verify-tag --draft --notes-file notes.md
           elif [[ "$id" =~ ^[0-9]+$ ]]; then
-            gh api --silent -X PATCH "$repo/releases/$id" -F body=@notes.md
+            gh api --silent -X PATCH "$repo/releases/$id" -f tag_name="$tag" -F body=@notes.md
           else
             echo "Expected an unpublished draft. Check the existing release before retrying." >&2
             exit 1
@@ -254,9 +254,9 @@ jobs:
             check_tag
             # Even a lost response can mean the publication went through.
             rc=0
-            gh api --silent -X PATCH "$repo/releases/$draft" -F draft=false || rc=$?
+            gh api --silent -X PATCH "$repo/releases/$draft" -f tag_name="$tag" -F draft=false || rc=$?
             if ! check_tag; then
-              gh api --silent -X PATCH "$repo/releases/$draft" -F draft=true
+              gh api --silent -X PATCH "$repo/releases/$draft" -f tag_name="$tag" -F draft=true
               exit 1
             fi
             exit "$rc"
