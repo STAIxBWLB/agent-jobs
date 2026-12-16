@@ -117,17 +117,17 @@ case "$*" in
     if [ -f moved ]; then echo changed; else git rev-parse HEAD; fi ;;
   "release view "*) echo 42 ;;
   "release create "*" --draft "*) echo create >> writes ;;
-  "api --silent -X PATCH repos/fixture/repo/releases/42 -F body=@notes.md") echo refresh >> writes ;;
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -f tag_name=$GITHUB_REF_NAME -F body=@notes.md") echo refresh >> writes ;;
   "release upload "*" --clobber")
     echo upload >> writes
     cp tested/dist/* assets/
     if [ "$CASE" = moved_draft ]; then touch moved; fi ;;
   "release download "*) cp -R assets draft ;;
-  "api --silent -X PATCH repos/fixture/repo/releases/42 -F draft=false")
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -f tag_name=$GITHUB_REF_NAME -F draft=false")
     echo publish >> writes
     if [ "$CASE" = moved_public ]; then touch moved; fi
     if [ "$CASE" = lost_response ]; then touch moved; exit 1; fi ;;
-  "api --silent -X PATCH repos/fixture/repo/releases/42 -F draft=true") echo redraft >> writes ;;
+  "api --silent -X PATCH repos/fixture/repo/releases/42 -f tag_name=$GITHUB_REF_NAME -F draft=true") echo redraft >> writes ;;
   *) exit 1 ;;
 esac
 STUB
