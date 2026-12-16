@@ -1,4 +1,4 @@
-use crate::{Renderer, Workspace, digest, model::*};
+use crate::{Outcome, Renderer, StepReceipt, Workspace, digest, model::*};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 pub struct Report {
     pub confirmed: BTreeMap<String, &'static str>,
     pub deferred: BTreeMap<String, &'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, Vec<StepReceipt>>,
     pub drift: BTreeMap<String, String>,
 }
 
@@ -56,6 +58,16 @@ impl Workspace {
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         for id in ids {
+            // Suppressed requests carry placeholder steps, not new results.
+            if let Some(row) = state
+                .ledger
+                .rows(&id)
+                .iter()
+                .rfind(|r| r.executed() || r.process_outcome == Outcome::Deferred)
+                && !row.steps.is_empty()
+            {
+                report.steps.insert(id.clone(), row.steps.clone());
+            }
             if report.drift.contains_key(&id) {
                 continue;
             }

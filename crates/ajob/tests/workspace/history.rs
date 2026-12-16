@@ -79,7 +79,22 @@ fn legacy_history_accepts_finished_skips_and_holds_ambiguous_rows() {
     f.put(file, json!(rows));
     let plan = f.call(IMPORT);
     assert_eq!(plan["selected"], json!(["sample"]));
-    for outcome in ["running", "admitted", "interrupted", "failed", "unexpected"] {
+    for steps in [json!([]), json!([{"id":"extra","outcome":"not_started"}])] {
+        let mut changed = rows.clone();
+        changed[0]["steps"] = steps;
+        f.put(file, json!(changed));
+        assert_eq!(f.call(IMPORT)["selected"], json!([]));
+    }
+    for outcome in [
+        "running",
+        "admitted",
+        "interrupted",
+        "failed",
+        "unexpected",
+        "cooling_down",
+        "skipped_unchanged",
+        "not_started",
+    ] {
         let mut changed = rows.clone();
         changed[0]["processOutcome"] = json!(outcome);
         f.put(file, json!(changed));

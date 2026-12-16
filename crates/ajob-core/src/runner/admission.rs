@@ -143,7 +143,7 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
     lock.publish(id, &mut r)?;
     let root = lock.root().to_path_buf();
     drop(lock);
-    let result = crate::child::with_termination(job.timeout_seconds.is_some(), || {
+    let result = crate::child::with_termination(job.needs_supervision(), || {
         run_admitted(&root, job, r, |receipt| {
             Workspace::lock(&root)?.publish(id, receipt)
         })

@@ -185,6 +185,13 @@ impl Evidence {
             return Err("review last exit");
         }
         if let Some(text) = &self.receipts {
+            // Native step fields must not broaden Maru's receipt format,
+            // even for an empty list. Keep duplicate-key checks on the original.
+            let raw: Vec<serde_json::Value> =
+                serde_json::from_str(text).map_err(|_| "unreadable legacy receipts")?;
+            if raw.iter().any(|row| row.get("steps").is_some()) {
+                return Err("unreadable legacy receipts");
+            }
             let rows: Vec<Receipt> =
                 serde_json::from_str(text).map_err(|_| "unreadable legacy receipts")?;
             // Maru retains finished interruptions after a successful retry.
@@ -201,6 +208,9 @@ impl Evidence {
                                 | Outcome::Running
                                 | Outcome::TimedOut
                                 | Outcome::Deferred
+                                | Outcome::CoolingDown
+                                | Outcome::SkippedUnchanged
+                                | Outcome::NotStarted
                         )
                         || (r.process_outcome == Outcome::Interrupted
                             && last_success.is_none_or(|at| at <= i))

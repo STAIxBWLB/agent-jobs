@@ -1,4 +1,6 @@
 mod admission;
+pub(crate) mod inputs;
+mod steps;
 use crate::{Workspace, digest, identity::Identity, model::*};
 pub use admission::supervise;
 use anyhow::{Context, Result, ensure};
@@ -8,6 +10,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use steps::StepReceipt;
 
 pub(crate) const HISTORY_LIMIT: usize = 100;
 pub(crate) const STATE: &str = ".ajob/state.json";
@@ -21,6 +24,8 @@ pub(crate) struct RunState {
     pub last_success_fire_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_deferred_fire_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_step_fire_at: Option<u64>,
     pub last_exit_code: Option<i32>,
     pub last_run_at: Option<u64>,
 }
@@ -91,6 +96,8 @@ pub struct Receipt {
     pub coalesced_into: Option<String>,
     pub owner: Option<Identity>,
     pub child: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepReceipt>,
     // Transient CLI guidance, never part of the persisted receipt.
     #[serde(skip)]
     pub guidance: Option<&'static str>,
@@ -119,6 +126,7 @@ impl Receipt {
             coalesced_into: None,
             owner: Some(owner),
             child: None,
+            steps: job.steps.iter().flatten().map(StepReceipt::new).collect(),
             guidance: None,
         })
     }
@@ -157,6 +165,11 @@ impl Workspace {
         let state = states.entry(id.into()).or_default();
         if receipt.process_outcome == Outcome::Deferred && receipt.source != Source::Manual {
             state.last_deferred_fire_at = receipt.scheduled_fire_at;
+        }
+        // A failed scheduled pipeline consumes the fire too. Do not turn
+        // missed-fire recovery into a retry, or report failure as success.
+        if !receipt.steps.is_empty() && receipt.source != Source::Manual {
+            state.last_step_fire_at = receipt.scheduled_fire_at;
         }
         state.last_run_at = receipt.finished_at;
         // Maru records a signal exit as -1 in state. The receipt keeps the
@@ -253,7 +266,7 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
         return Ok(r);
     }
 
-    let timed = job.timeout_seconds.is_some();
+    let timed = job.needs_supervision();
     crate::child::with_termination(timed, || {
         if let Some(ticket) = ticket {
             return admission::launch(&root, id, r, ticket, timed);
@@ -270,23 +283,24 @@ fn run_admitted(
     mut r: Receipt,
     mut publish: impl FnMut(&mut Receipt) -> Result<()>,
 ) -> Result<Receipt> {
+    if let Some(steps) = &job.steps {
+        return steps::run_steps(root, job, steps, r, publish, now);
+    }
+    let program = job.program.as_ref().context("missing program")?;
     // Other jobs and status queries must remain available during execution.
     let mut running = Ok(());
-    let result = match crate::child::spawn(root, job) {
+    let result = match crate::child::spawn(root, job, program, None) {
         Err(err) => Err(err),
         Ok(child) => {
             r.child = Identity::read(child.id());
             r.started_at = Some(now());
             r.process_outcome = Outcome::Running;
-            // A concurrent workspace operation can delay receipt publication.
-            // The deadline must still run while we wait for the lock.
-            if job.timeout_seconds.is_some() {
-                std::thread::scope(|scope| {
-                    let waiter =
-                        scope.spawn(move || crate::child::wait(child, job.timeout_seconds));
-                    running = publish(&mut r).context("cannot publish running receipt");
-                    waiter.join().expect("child waiter panicked")
-                })
+            if let Some(seconds) = job.timeout_seconds {
+                let (write, exit) = wait_while_publishing(&mut r, &mut publish, || {
+                    crate::child::wait(child, Some(seconds))
+                });
+                running = write;
+                exit
             } else {
                 running = publish(&mut r).context("cannot publish running receipt");
                 crate::child::wait(child, None)
@@ -294,9 +308,32 @@ fn run_admitted(
         }
     };
     (r.process_outcome, r.exit_code) = result.unwrap_or((Outcome::Failed, None));
-    // Leave interruption settlement to reconciliation after both owners are gone.
+    finish(r, publish, running, now())
+}
+
+// A concurrent workspace operation can delay receipt publication. The
+// deadline and signal handler must still run while we wait for the lock.
+fn wait_while_publishing<T: Send>(
+    receipt: &mut Receipt,
+    publish: &mut impl FnMut(&mut Receipt) -> Result<()>,
+    wait: impl FnOnce() -> T + Send,
+) -> (Result<()>, T) {
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(wait);
+        let write = publish(receipt).context("cannot publish running receipt");
+        (write, waiter.join().expect("child waiter panicked"))
+    })
+}
+
+fn finish(
+    mut r: Receipt,
+    mut publish: impl FnMut(&mut Receipt) -> Result<()>,
+    running: Result<()>,
+    at: u64,
+) -> Result<Receipt> {
+    // A spawned child still requires reconciliation after both owners are gone.
     if r.process_outcome != Outcome::Interrupted {
-        r.finished_at = Some(now());
+        r.finished_at = Some(at);
     }
     // A transient running-write failure must not discard a known exit.
     let terminal = publish(&mut r).context("cannot publish terminal receipt");
@@ -337,6 +374,7 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
         if states.get(&job.id).is_some_and(|s| {
             s.covers(fire)
                 || s.last_deferred_fire_at == Some(fire)
+                || (job.steps.is_some() && s.last_step_fire_at == Some(fire))
                 || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
         }) {
             continue;
@@ -380,6 +418,9 @@ pub enum Outcome {
     SkippedActive,
     Deduplicated,
     Disabled,
+    NotStarted,
+    SkippedUnchanged,
+    CoolingDown,
 }
 
 impl Receipt {
@@ -395,6 +436,25 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
+    // Successful spawn sets started_at even if the native identity lookup
+    // failed. Step outcomes alone cannot distinguish a spawn error from a
+    // failed wait, and an empty list belongs to a single-program receipt.
+    fn no_step_started(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|step| step.started_at.is_none())
+    }
+
+    // Only the step launcher finishes a childless interrupt. A missing
+    // child on an admitted or running receipt proves nothing: reconciliation
+    // cannot assign a finish time without both native identities.
+    fn interrupted_before_spawn(&self) -> bool {
+        self.process_outcome == Outcome::Interrupted
+            && self.coalesced_into.is_none()
+            && self.finished_at.is_some()
+            && self.started_at.is_some()
+            && self.child.is_none()
+            && self.no_step_started()
+    }
+
     fn settled(&self) -> bool {
         self.finished_at.is_some()
             && self.ledger_recorded
@@ -402,7 +462,11 @@ impl Receipt {
                 Outcome::Admitted | Outcome::Running => false,
                 // A suppressed request points to the original interruption.
                 // Only that original carries native process ownership.
-                Outcome::Interrupted => self.coalesced_into.is_some() || self.confirmed_gone(),
+                Outcome::Interrupted => {
+                    self.coalesced_into.is_some()
+                        || self.interrupted_before_spawn()
+                        || self.confirmed_gone()
+                }
                 _ => true,
             }
     }
@@ -412,12 +476,14 @@ impl Receipt {
             self.process_outcome,
             Outcome::Admitted | Outcome::Running | Outcome::Interrupted
         );
-        (may_have_spawned && self.child.is_none()).then_some(concat!(
-            "Missing child identity. Wait for the launcher to finish. ",
-            "If the launcher exited without recording the child, ajob cannot clear this hold. ",
-            "Keep the receipt and review the job logs, process list and external effects ",
-            "with the workspace owner."
-        ))
+        (may_have_spawned && self.child.is_none() && !self.interrupted_before_spawn()).then_some(
+            concat!(
+                "Missing child identity. Wait for the launcher to finish. ",
+                "If the launcher exited without recording the child, ajob cannot clear this hold. ",
+                "Keep the receipt and review the job logs, process list and external effects ",
+                "with the workspace owner."
+            ),
+        )
     }
 
     fn confirmed_gone(&self) -> bool {
@@ -428,7 +494,10 @@ impl Receipt {
     fn blocks_change(&self) -> bool {
         // A finished interruption still guards its fire and stays in history.
         // Transferring ownership only requires proof both processes are gone.
-        if self.process_outcome == Outcome::Interrupted && self.coalesced_into.is_none() {
+        if self.process_outcome == Outcome::Interrupted
+            && self.coalesced_into.is_none()
+            && !self.interrupted_before_spawn()
+        {
             return self.finished_at.is_none() || !self.confirmed_gone();
         }
         !self.settled()
@@ -439,6 +508,11 @@ impl Receipt {
             && self.owner.as_ref().is_some_and(|p| !p.possibly_live())
         {
             self.process_outcome = Outcome::Interrupted;
+            for step in &mut self.steps {
+                if step.outcome == Outcome::Running {
+                    step.outcome = Outcome::Interrupted;
+                }
+            }
             self.ledger_recorded = false;
         }
         if self.process_outcome == Outcome::Interrupted
@@ -454,7 +528,7 @@ impl Receipt {
         self.finished_at.is_some()
             && matches!(
                 self.process_outcome,
-                Outcome::Exited | Outcome::Failed | Outcome::TimedOut
+                Outcome::Exited | Outcome::Failed | Outcome::TimedOut | Outcome::CoolingDown
             )
     }
 }
@@ -497,7 +571,9 @@ impl Workspace {
         let rows = state.ledger.0.entry(id.into()).or_default();
         let mut reconciled = false;
         for prior in rows.iter_mut() {
-            if (prior.executed() || prior.process_outcome == Outcome::Deferred)
+            if (prior.executed()
+                || prior.process_outcome == Outcome::Deferred
+                || prior.interrupted_before_spawn())
                 && prior.finished_at.is_some()
                 && !prior.ledger_recorded
             {
@@ -541,6 +617,7 @@ impl Workspace {
         if let Some(prior) = rows.iter().find(|p| {
             p.process_outcome == Outcome::Interrupted
                 && p.coalesced_into.is_none()
+                && !p.interrupted_before_spawn()
                 && (p.scheduled_fire_at == r.scheduled_fire_at
                     || (p.scheduled_fire_at.is_none() && !p.ledger_recorded))
         }) {
@@ -556,11 +633,16 @@ impl Workspace {
         let missed = job.schedule.recovery_mode == Mode::MissedFire;
         // Each positive Repeat interval is a separate occurrence even when it
         // shares the previous calendar timestamp. Never retry a deferred calendar fire.
-        if (missed || (job.heavy == Some(true) && job.schedule.recovery_interval_seconds == 0))
+        if (missed
+            || ((job.heavy == Some(true) || job.steps.is_some())
+                && job.schedule.recovery_interval_seconds == 0))
             && let Some(previous) = self.states()?.get(&job.id)
         {
             let fire = r.scheduled_fire_at.context("no scheduled fire")?;
-            if previous.last_deferred_fire_at == Some(fire) || (missed && previous.covers(fire)) {
+            if previous.last_deferred_fire_at == Some(fire)
+                || (job.steps.is_some() && previous.last_step_fire_at == Some(fire))
+                || (missed && previous.covers(fire))
+            {
                 r.skip(Outcome::Deduplicated, None);
             } else if r.source == Source::Recovery {
                 ensure!(
@@ -625,8 +707,8 @@ mod tests {
         let mut jobs: Jobs =
             serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
         let job = &mut jobs.jobs[0];
-        job.program.command = "/usr/bin/true".into();
-        job.program.args.clear();
+        job.program.as_mut().unwrap().command = "/usr/bin/true".into();
+        job.program.as_mut().unwrap().args.clear();
         for fail_terminal in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -669,6 +751,7 @@ mod tests {
             last_success_at: Some(60),
             last_run_at: Some(100),
             last_deferred_fire_at: None,
+            last_step_fire_at: None,
             last_exit_code: Some(1),
         };
         state.merge_legacy(RunState {
@@ -677,6 +760,7 @@ mod tests {
             last_success_at: Some(90),
             last_run_at: Some(90),
             last_deferred_fire_at: None,
+            last_step_fire_at: None,
             last_exit_code: Some(0),
         });
         assert_eq!(state.last_success_fire_at, Some(40));

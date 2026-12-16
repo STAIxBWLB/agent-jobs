@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
-fn until(mut ready: impl FnMut() -> bool) {
+pub(super) fn until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(4);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out awaiting fixture");
@@ -10,7 +10,7 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn stopped(pid: u32) -> bool {
+pub(super) fn stopped(pid: u32) -> bool {
     let ps = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
         .output()

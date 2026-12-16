@@ -362,7 +362,10 @@ pub struct Job {
     pub enabled: bool,
     #[serde(default)]
     pub retired: bool,
-    pub program: Program,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<Program>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<Step>>,
     pub schedule: Schedule,
     pub logs: Logs,
     // Explicit ownership needed to take over a separately registered schedule.
@@ -372,6 +375,100 @@ pub struct Job {
     pub heavy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Step {
+    pub id: String,
+    pub program: Program,
+    #[serde(default)]
+    pub on_failure: OnFailure,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_unchanged: Option<SkipUnchanged>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<Cooldown>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OnFailure {
+    #[default]
+    Stop,
+    Continue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkipUnchanged {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Cooldown {
+    pub exit_codes: Vec<u8>,
+    pub seconds: u64,
+}
+
+impl Job {
+    pub(crate) fn programs(&self) -> impl Iterator<Item = &Program> {
+        self.program
+            .iter()
+            .chain(self.steps.iter().flatten().map(|s| &s.program))
+    }
+
+    pub(crate) fn needs_supervision(&self) -> bool {
+        self.timeout_seconds.is_some() || self.steps.is_some()
+    }
+
+    fn validate_payload(&self) -> Result<()> {
+        ensure!(
+            self.program.is_some() != self.steps.is_some(),
+            "declare exactly one of program or steps"
+        );
+        for program in self.programs() {
+            ensure!(!program.command.trim().is_empty(), "missing program");
+            crate::child::validate_secrets(program)?;
+        }
+        let Some(steps) = &self.steps else {
+            return Ok(());
+        };
+        ensure!(!steps.is_empty(), "steps must not be empty");
+        let mut seen = BTreeSet::new();
+        for step in steps {
+            ensure!(
+                valid_id(&step.id) && seen.insert(&step.id),
+                "invalid, duplicate or reserved step ID"
+            );
+            if let Some(limit) = step.timeout_seconds {
+                ensure!(
+                    limit > 0 && self.timeout_seconds.is_none_or(|job| limit <= job),
+                    "step {}: timeoutSeconds must be positive and within the job timeout",
+                    step.id
+                );
+            }
+            if let Some(cooldown) = &step.cooldown {
+                ensure!(
+                    cooldown.seconds > 0
+                        && !cooldown.exit_codes.is_empty()
+                        && !cooldown
+                            .exit_codes
+                            .iter()
+                            .any(|code| matches!(code, 0 | 75)),
+                    "step {}: use positive cooldown seconds and failure exit codes other than 75",
+                    step.id
+                );
+            }
+            if let Some(skip) = &step.skip_unchanged {
+                crate::runner::inputs::validate(&skip.paths)
+                    .with_context(|| format!("step {}", step.id))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn enabled() -> bool {
@@ -442,6 +539,7 @@ impl Jobs {
         let raw: serde_json::Value = serde_json::from_str(text)?;
         for job in raw["jobs"].as_array().into_iter().flatten() {
             for field in [
+                "/steps",
                 "/heavy",
                 "/timeoutSeconds",
                 "/program/secretEnv",
@@ -470,11 +568,8 @@ impl Jobs {
                 "job {}: invalid, duplicate or reserved job ID",
                 j.id
             );
-            ensure!(
-                !j.program.command.trim().is_empty(),
-                "missing program for {}",
-                j.id
-            );
+            j.validate_payload()
+                .with_context(|| format!("job {}", j.id))?;
             ensure!(
                 j.external_label.is_some() || j.external_guard.is_none(),
                 "job {}: external guard requires an explicit owner",
@@ -488,7 +583,6 @@ impl Jobs {
                 "job {}: timeoutSeconds must be positive",
                 j.id
             );
-            crate::child::validate_secrets(&j.program).with_context(|| format!("job {}", j.id))?;
             ensure!(
                 s.recovery_mode != Mode::MissedFire || s.recovery_interval_seconds > 0,
                 "job {}: missedFire requires a positive interval",

@@ -1,5 +1,6 @@
 use crate::{Job, Outcome, Program, Receipt};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 use std::{
     fs::{self, File},
     io,
@@ -94,37 +95,49 @@ pub(crate) fn tool_path(name: &str, scheduler: bool) -> io::Result<PathBuf> {
     Err(io::ErrorKind::NotFound.into())
 }
 
-pub(crate) fn spawn(root: &Path, job: &Job) -> io::Result<Child> {
+pub(crate) fn spawn(
+    root: &Path,
+    job: &Job,
+    program: &Program,
+    step: Option<&str>,
+) -> io::Result<Child> {
     let home = std::env::home_dir()
         .filter(|path| path.is_absolute())
         .ok_or_else(|| io::Error::other("cannot resolve absolute home directory"))?;
     let logs = job_path(root, &home, &job.logs.dir);
     fs::create_dir_all(&logs)?;
-    let stdout = open_log(&logs.join("stdout.log"))?;
-    let stderr = open_log(&logs.join("stderr.log"))?;
+    let (stdout, stderr) = if let Some(id) = step {
+        let log = open_log(&logs.join(format!("{id}.log")))?;
+        (log.try_clone()?, log)
+    } else {
+        (
+            open_log(&logs.join("stdout.log"))?,
+            open_log(&logs.join("stderr.log"))?,
+        )
+    };
 
-    let payload = job_path(root, &home, &job.program.command);
-    let mut command = if job.program.secret_env.is_empty() {
+    let payload = job_path(root, &home, &program.command);
+    let mut command = if program.secret_env.is_empty() {
         Command::new(payload)
     } else {
         let mut wrapper = Command::new(tool_path("asuite", false)?);
         wrapper.args(["secrets", "exec"]);
-        for (key, reference) in &job.program.secret_env {
+        for (key, reference) in &program.secret_env {
             wrapper.arg("--env").arg(format!("{key}={reference}"));
         }
         wrapper.arg("--").arg(payload);
         wrapper
     };
     #[cfg(unix)]
-    if job.timeout_seconds.is_some() {
+    if job.needs_supervision() {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     command
         .current_dir(root)
-        .args(job.program.args.iter().map(|arg| job_arg(root, &home, arg)))
+        .args(program.args.iter().map(|arg| job_arg(root, &home, arg)))
         .env("HOME", &home)
-        .envs(job.program.env.iter().map(|(key, value)| {
+        .envs(program.env.iter().map(|(key, value)| {
             let expanded = value
                 .split(':')
                 .map(|part| expand_tilde(&home, part))
@@ -236,9 +249,16 @@ pub fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcome, Opti
     let Some(seconds) = seconds else {
         return Ok((Outcome::Exited, child.wait()?.code()));
     };
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
-    let limit = Duration::from_secs(seconds);
+    wait_group(child, Instant::now(), Duration::from_secs(seconds))
+}
+
+// A step shares the run's monotonic budget. Even an unbounded step needs
+// the signal-aware group waiter.
+pub(crate) fn wait_group(
+    mut child: Child,
+    start: Instant,
+    limit: Duration,
+) -> io::Result<(Outcome, Option<i32>)> {
     let outcome = loop {
         if pending_signal() != 0 {
             break Outcome::Interrupted;
