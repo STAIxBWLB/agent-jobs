@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ajob"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ajob-core",
  "anyhow",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "ajob-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
