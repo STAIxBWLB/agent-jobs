@@ -10,6 +10,8 @@ on:
       - "licenses/**"
       - "LICENSE"
       - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
 permissions:
   contents: read
