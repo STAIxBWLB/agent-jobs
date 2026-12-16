@@ -717,7 +717,7 @@ program = { command = "payload" }
         #[cfg(unix)]
         "skipUnchanged = { paths = ['data/link/missing'] }",
         #[cfg(unix)]
-        "skipUnchanged = { paths = ['data'] }",
+        "skipUnchanged = { paths = ['data/link'] }",
     ] {
         invalid.push(format!("{step}{option}"));
     }

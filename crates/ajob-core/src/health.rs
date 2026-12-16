@@ -1,4 +1,4 @@
-use crate::{Renderer, StepReceipt, Workspace, digest, model::*};
+use crate::{Outcome, Renderer, StepReceipt, Workspace, digest, model::*};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -58,7 +58,12 @@ impl Workspace {
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         for id in ids {
-            if let Some(row) = state.ledger.rows(&id).last()
+            // Suppressed requests carry placeholder steps, not new results.
+            if let Some(row) = state
+                .ledger
+                .rows(&id)
+                .iter()
+                .rfind(|r| r.executed() || r.process_outcome == Outcome::Deferred)
                 && !row.steps.is_empty()
             {
                 report.steps.insert(id.clone(), row.steps.clone());

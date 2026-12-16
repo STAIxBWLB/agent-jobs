@@ -109,6 +109,7 @@ program = {{ command = "/bin/sh", args = ["-c", "echo d >> calls"] }}
         f.put(".ajob/state.json", state);
         assert_eq!(f.call(&["tick"]), json!([]));
         outcome(&f, &["exec", "explicit"], "deduplicated");
+        assert_eq!(f.call(&["status"])["steps"]["explicit"], row["steps"]);
         assert_eq!(f.read("calls"), calls);
     }
 }
@@ -210,4 +211,47 @@ skipUnchanged = { paths = ["input"] }
             .count(),
         0
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn outbound_descendant_runs_step_without_blocking_other_jobs() {
+    let f = declared(
+        r#"
+[[jobs.steps]]
+id = "collect"
+program = { command = "/bin/sh", args = ["-c", "echo ran >> calls"] }
+skipUnchanged = { paths = ["pending"] }
+
+[[jobs]]
+id = "other"
+title = "Independent job"
+program = { command = "/bin/sh", args = ["-c", "echo fired >> other"] }
+schedule = { hour = 0, minute = 0, recoveryMode = "missedFire", recoveryIntervalSeconds = 30 }
+logs = { dir = "other-logs" }
+"#,
+    );
+    f.put(".ajob/state.json", json!({"explicit":{}, "other":{}}));
+    fs::create_dir_all(f.root().join("pending/nested")).unwrap();
+    f.write("pending/input", "unchanged");
+    f.apply(&["install"]);
+    let run = || f.call(&["run", "explicit"]);
+    assert_eq!(run()["steps"][0]["outcome"], "exited");
+    assert_eq!(run()["steps"][0]["outcome"], "skipped_unchanged");
+
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.root().join("pending/nested/link")).unwrap();
+    let tick = f.call(&["tick"]);
+    assert_eq!(tick.as_array().unwrap().len(), 1);
+    assert_eq!(tick[0]["source"], "recovery");
+    assert_eq!(f.read("other"), "fired\n");
+    assert!(f.call(&["status"])["confirmed"]["other"].is_string());
+    assert_eq!(f.call(&["install"])["selected"], json!([]));
+
+    // Ignoring the link would match the old fingerprint. Following the link
+    // would also produce a stable fingerprint on the next request.
+    for _ in 0..2 {
+        assert_eq!(run()["steps"][0]["outcome"], "exited");
+    }
+    assert_eq!(f.read("calls"), "ran\nran\nran\n");
 }
