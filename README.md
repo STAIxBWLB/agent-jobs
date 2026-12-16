@@ -112,7 +112,7 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `ajob`. Release archives contain the standalone CLI. The Suite manifest and catalog entry are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `ajob` as an opt-in, binary-only release tool: `asuite install ajob` installs the pinned version once an Agent Suite release ships that catalog, and `asuite install --all` leaves it out. Installation never runs a job or registers a timer. The Suite manifest, MCP server and console dashboard are separate work.
 
 ### Cut a release
 
