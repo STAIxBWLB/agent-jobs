@@ -50,11 +50,14 @@ struct Guard {
 // command cannot inherit a successful fingerprint from the one it replaced.
 // The cooldown end applies only while the step still declares `cooldown`.
 impl Guard {
-    fn load(root: &Path, file: &str) -> Result<Self> {
+    // `None` means no state file. A read error, a linked file or invalid
+    // state is an error, so the caller never mistakes it for no state.
+    fn load(root: &Path, file: &str) -> Result<Option<Self>> {
         match Workspace::lock(root)?.read(file)? {
             Some(text) => serde_json::from_str(&text)
+                .map(Some)
                 .map_err(|_| anyhow::anyhow!("invalid step state, check {file}")),
-            None => Ok(Self::default()),
+            None => Ok(None),
         }
     }
 
@@ -142,14 +145,13 @@ impl Run<'_> {
         }
         let mut state = None;
         let file = format!(".ajob/step-{}.json", digest(&(&self.job.id, &step.id))?);
-        // A step without guards still overwrites existing state, so a stale
-        // cooldown or fingerprint cannot revive when the guards come back.
-        if step.cooldown.is_some()
-            || step.skip_unchanged.is_some()
-            || self.root.join(&file).exists()
-        {
+        // Every step reads its state, so unreadable state stops the step
+        // before launch instead of passing for no state.
+        let loaded = Guard::load(self.root, &file)?;
+        let guarded = step.cooldown.is_some() || step.skip_unchanged.is_some();
+        if guarded || loaded.is_some() {
             let declared = digest(&(&self.job.id, step))?;
-            let guard = Guard::load(self.root, &file)?;
+            let guard = loaded.unwrap_or_default();
             let input = guard.check(self, step, &declared, row);
             if let Some(stop) = self.stop() {
                 return Ok(Some(stop));
@@ -157,7 +159,21 @@ impl Run<'_> {
             if row.outcome != Outcome::NotStarted {
                 return Ok(None);
             }
-            state = Some((file, declared, input));
+            // Clear reusable state before the launch. If the write after the
+            // run fails, the next run cannot skip or cool down on old state.
+            if guard.fingerprint.is_some() || guard.cooldown_until.is_some() {
+                let cleared = Guard {
+                    step: Some(declared.clone()),
+                    ..Guard::default()
+                };
+                Workspace::lock(self.root)?
+                    .save(&file, &cleared)
+                    .with_context(|| format!("cannot clear step state {file}"))?;
+            }
+            // A step without guards has nothing to add after the run.
+            if guarded {
+                state = Some((file, declared, input));
+            }
         }
 
         // Clear the previous identity before another spawn. Losing the
@@ -711,6 +727,168 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < 
         plain.steps.as_mut().unwrap()[0].id = "plain".into();
         assert!(fire(&plain, 240, 0, 14)?.ok());
         let file = format!(".ajob/step-{}.json", digest(&("pipeline", "plain"))?);
+        assert!(!root.join(file).exists());
+        Ok(())
+    }
+
+    // Runs `step` once in `root` at a fixed clock. Returns the run result and
+    // the last receipt published, which exists even when the run fails.
+    #[cfg(unix)]
+    fn fire_guarded(root: &Path, guards: &str, code: u8, at: u64) -> (Result<Receipt>, Receipt) {
+        let job: Job = toml::from_str(&format!(
+            r#"
+id = "pipeline"
+title = "Synthetic"
+logs = {{ dir = "logs" }}
+schedule = {{ hour = 0, minute = 0 }}
+[[steps]]
+id = "work"
+program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; sh payload; read code < code; exit $code"] }}
+{guards}"#
+        ))
+        .unwrap();
+        fs::write(root.join("code"), format!("{code}\n")).unwrap();
+        let mut last = None;
+        let result = run_steps(
+            root,
+            &job,
+            job.steps.as_deref().unwrap(),
+            Receipt::new(&job, Source::Manual).unwrap(),
+            |row| {
+                last = Some(row.clone());
+                Ok(())
+            },
+            || at,
+        );
+        (result, last.unwrap())
+    }
+
+    #[cfg(unix)]
+    fn calls(root: &Path) -> usize {
+        fs::read_to_string(root.join("calls")).map_or(0, |s| s.lines().count())
+    }
+
+    #[cfg(unix)]
+    fn writable(root: &Path, yes: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if yes { 0o755 } else { 0o555 };
+        fs::set_permissions(root.join(".ajob"), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    const SKIP: &str = "skipUnchanged = { paths = [\"input\"] }\n";
+    const COOL: &str = "cooldown = { exitCodes = [42], seconds = 60 }\n";
+    // The payload makes `.ajob` read-only, so the state write after the run fails.
+    const BREAK_STATE: &str = "chmod a-w .ajob\n";
+
+    #[cfg(unix)]
+    fn workspace() -> Result<(tempfile::TempDir, std::path::PathBuf, String)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join(".ajob"))?;
+        fs::write(root.join("input"), "pending")?;
+        fs::write(root.join("payload"), "")?;
+        let file = format!(".ajob/step-{}.json", digest(&("pipeline", "work"))?);
+        Ok((temp, root, file))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_step_state_stops_the_step_before_launch() -> Result<()> {
+        // AC1: a dangling link and a directory at the state path.
+        for broken in ["link", "dir"] {
+            let (_temp, root, file) = workspace()?;
+            let path = root.join(&file);
+            if broken == "link" {
+                std::os::unix::fs::symlink(root.join("missing"), &path)?;
+            } else {
+                fs::create_dir(&path)?;
+            }
+            let (result, row) = fire_guarded(&root, "", 0, 100);
+            let error = format!("{:#}", result.err().expect(broken));
+            assert!(error.contains(&file), "{broken}: {error}");
+            assert!(row.steps[0].outcome == Outcome::Failed, "{broken}");
+            assert_eq!(calls(&root), 0, "{broken}");
+            if broken == "link" {
+                fs::remove_file(&path)?;
+            } else {
+                fs::remove_dir(&path)?;
+            }
+            assert!(fire_guarded(&root, "", 0, 101).0?.ok());
+            assert_eq!(calls(&root), 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_state_write_after_the_run_leaves_no_reusable_state() -> Result<()> {
+        // AC2: a fingerprint, then a launch whose write after the run fails,
+        // with changed inputs or with the guard removed.
+        for edit in ["inputs", "guards"] {
+            let (_temp, root, _) = workspace()?;
+            assert!(fire_guarded(&root, SKIP, 0, 100).0?.ok());
+            assert!(
+                fire_guarded(&root, SKIP, 0, 101).1.steps[0].outcome == Outcome::SkippedUnchanged
+            );
+            fs::write(root.join("payload"), BREAK_STATE)?;
+            let guards = if edit == "inputs" {
+                fs::write(root.join("input"), "changed")?;
+                SKIP
+            } else {
+                // Without guards there is no write after the run at all;
+                // only the clearing write before launch protects the state.
+                ""
+            };
+            let (result, row) = fire_guarded(&root, guards, 1, 102);
+            writable(&root, true);
+            fs::write(root.join("payload"), "")?;
+            assert!(row.steps[0].exit_code == Some(1), "{edit}");
+            assert_eq!(result.is_err(), edit == "inputs", "{edit}");
+            fs::write(root.join("input"), "pending")?;
+            let (result, row) = fire_guarded(&root, SKIP, 0, 103);
+            assert!(
+                result?.ok() && row.steps[0].outcome == Outcome::Exited,
+                "{edit}"
+            );
+            assert_eq!(calls(&root), 3, "{edit}");
+        }
+        // AC3: a cooldown, then `cooldown` removed and the write after the
+        // run fails; with `cooldown` restored before the end, the step runs.
+        let (_temp, root, _) = workspace()?;
+        let both = format!("{COOL}{SKIP}");
+        assert_eq!(
+            fire_guarded(&root, &both, 42, 100).1.steps[0].cooldown_until,
+            Some(160)
+        );
+        fs::write(root.join("payload"), BREAK_STATE)?;
+        fs::write(root.join("input"), "changed")?;
+        let (result, _) = fire_guarded(&root, SKIP, 1, 110);
+        writable(&root, true);
+        fs::write(root.join("payload"), "")?;
+        assert!(result.is_err());
+        let (result, row) = fire_guarded(&root, &both, 0, 120);
+        assert!(result?.ok() && row.steps[0].outcome == Outcome::Exited);
+        assert_eq!(calls(&root), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_clearing_write_stops_the_step_before_launch() -> Result<()> {
+        // AC4: the stored fingerprint cannot be cleared, so nothing launches.
+        let (_temp, root, file) = workspace()?;
+        assert!(fire_guarded(&root, SKIP, 0, 100).0?.ok());
+        fs::write(root.join("input"), "changed")?;
+        writable(&root, false);
+        let (result, row) = fire_guarded(&root, SKIP, 0, 101);
+        writable(&root, true);
+        let error = format!("{:#}", result.err().unwrap());
+        assert!(error.contains(&file), "{error}");
+        assert!(row.steps[0].outcome == Outcome::Failed);
+        assert_eq!(calls(&root), 1);
+        // AC5: a step that never declared a guard gets no state file.
+        let (_temp, root, file) = workspace()?;
+        assert!(fire_guarded(&root, "", 0, 100).0?.ok());
         assert!(!root.join(file).exists());
         Ok(())
     }
