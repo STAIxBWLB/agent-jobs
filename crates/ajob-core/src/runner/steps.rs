@@ -39,10 +39,16 @@ impl StepReceipt {
 struct Guard {
     fingerprint: Option<String>,
     cooldown_until: Option<u64>,
+    // Digest of the step declaration the fingerprint belongs to. Optional so
+    // that a file without it still loads, with its fingerprint ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<String>,
 }
 
-// Guard state belongs to a particular step declaration. A changed command
-// cannot inherit a successful fingerprint from the command it replaced.
+// Guard state is keyed by job id and step id, so a cooldown survives edits to
+// the step. The fingerprint stays bound to the step declaration: a changed
+// command cannot inherit a successful fingerprint from the one it replaced.
+// The cooldown end applies only while the step still declares `cooldown`.
 impl Guard {
     fn load(root: &Path, file: &str) -> Result<Self> {
         match Workspace::lock(root)?.read(file)? {
@@ -52,16 +58,22 @@ impl Guard {
         }
     }
 
-    fn check(&self, run: &Run<'_>, step: &Step, row: &mut StepReceipt) -> Option<String> {
+    fn check(
+        &self,
+        run: &Run<'_>,
+        step: &Step,
+        declared: &str,
+        row: &mut StepReceipt,
+    ) -> Option<String> {
         let at = (run.clock)();
-        if self.cooldown_until.is_some_and(|end| at < end) {
+        if step.cooldown.is_some() && self.cooldown_until.is_some_and(|end| at < end) {
             row.outcome = Outcome::CoolingDown;
             row.cooldown_until = self.cooldown_until;
             return None;
         }
         let paths = &step.skip_unchanged.as_ref()?.paths;
         let input = inputs::fingerprint(run.root, paths, || run.stop().is_some()).ok()?;
-        if self.fingerprint.as_ref() == Some(&input) {
+        if self.step.as_deref() == Some(declared) && self.fingerprint.as_ref() == Some(&input) {
             row.outcome = Outcome::SkippedUnchanged;
         }
         Some(input)
@@ -71,10 +83,14 @@ impl Guard {
         root: &Path,
         file: &str,
         step: &Step,
+        declared: String,
         row: &mut StepReceipt,
         input: Option<String>,
     ) -> Result<()> {
-        let mut next = Self::default();
+        let mut next = Self {
+            step: Some(declared),
+            ..Self::default()
+        };
         if row.outcome == Outcome::Exited && row.exit_code == Some(0) {
             next.fingerprint = input;
         } else if let Some(cooldown) = &step.cooldown
@@ -125,17 +141,23 @@ impl Run<'_> {
             return Ok(Some(stop));
         }
         let mut state = None;
-        if step.cooldown.is_some() || step.skip_unchanged.is_some() {
-            let file = format!(".ajob/step-{}.json", digest(&(&self.job.id, step))?);
+        let file = format!(".ajob/step-{}.json", digest(&(&self.job.id, &step.id))?);
+        // A step without guards still overwrites existing state, so a stale
+        // cooldown or fingerprint cannot revive when the guards come back.
+        if step.cooldown.is_some()
+            || step.skip_unchanged.is_some()
+            || self.root.join(&file).exists()
+        {
+            let declared = digest(&(&self.job.id, step))?;
             let guard = Guard::load(self.root, &file)?;
-            let input = guard.check(self, step, row);
+            let input = guard.check(self, step, &declared, row);
             if let Some(stop) = self.stop() {
                 return Ok(Some(stop));
             }
             if row.outcome != Outcome::NotStarted {
                 return Ok(None);
             }
-            state = Some((file, input));
+            state = Some((file, declared, input));
         }
 
         // Clear the previous identity before another spawn. Losing the
@@ -169,8 +191,9 @@ impl Run<'_> {
         let row = &mut r.steps[i];
         (row.outcome, row.exit_code) = result.unwrap_or((Outcome::Failed, None));
         row.finished_at = Some((self.clock)());
-        if let Some((file, input)) = state {
-            Guard::record(self.root, &file, step, row, input).context("cannot save step state")?;
+        if let Some((file, declared, input)) = state {
+            Guard::record(self.root, &file, step, declared, row, input)
+                .context("cannot save step state")?;
         }
         write?;
         Ok(None)
@@ -335,12 +358,13 @@ program = { command = "/usr/bin/true" }
                     exit_codes: vec![42],
                     seconds: 60,
                 });
-                let file = format!(".ajob/step-{}.json", digest(&("pipeline", &*first))?);
+                let file = format!(".ajob/step-{}.json", digest(&("pipeline", &first.id))?);
                 lock.save(
                     &file,
                     &Guard {
                         cooldown_until: Some(160),
                         fingerprint: None,
+                        step: None,
                     },
                 )?;
             } else if mode == "after-spawn-error" {
@@ -595,6 +619,99 @@ program = {{ command = "/bin/sh", args = ["-c", "echo after >> after"] }}
                 "after\n".repeat(if policy == "continue" { 6 } else { 2 })
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn guard_state_is_keyed_by_step_id_and_fingerprint_by_declaration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::write(root.join("input"), "pending")?;
+        // `variant` is passed as $0, so it edits args without changing behavior.
+        let job = |timeout: u64, variant: &str, cooldown: Option<u64>, skip: bool| -> Result<Job> {
+            let cooldown = cooldown
+                .map(|s| format!("cooldown = {{ exitCodes = [42], seconds = {s} }}\n"))
+                .unwrap_or_default();
+            let skip = if skip {
+                "skipUnchanged = { paths = [\"input\"] }\n"
+            } else {
+                ""
+            };
+            Ok(toml::from_str(&format!(
+                r#"
+id = "pipeline"
+title = "Synthetic"
+logs = {{ dir = "logs" }}
+schedule = {{ hour = 0, minute = 0 }}
+[[steps]]
+id = "work"
+timeoutSeconds = {timeout}
+program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < code; exit $code", "{variant}"] }}
+{cooldown}{skip}"#
+            ))?)
+        };
+        let fire = |job: &Job, at, code: u8, count: usize| -> Result<Receipt> {
+            fs::write(root.join("code"), format!("{code}\n"))?;
+            let row = run_steps(
+                &root,
+                job,
+                job.steps.as_deref().unwrap(),
+                Receipt::new(job, Source::Manual)?,
+                |_| Ok(()),
+                || at,
+            )?;
+            assert_eq!(
+                fs::read_to_string(root.join("calls"))?,
+                "ran\n".repeat(count)
+            );
+            Ok(row)
+        };
+        let base = job(30, "a", Some(60), true)?;
+        // AC1: a cooldown survives edits to timeoutSeconds, args and cooldown.seconds.
+        assert_eq!(fire(&base, 100, 42, 1)?.steps[0].cooldown_until, Some(160));
+        for (at, edited) in [
+            (110, job(31, "a", Some(60), true)?),
+            (120, job(30, "b", Some(60), true)?),
+            (159, job(30, "a", Some(5), true)?),
+        ] {
+            let held = fire(&edited, at, 0, 1)?;
+            assert!(held.steps[0].outcome == Outcome::CoolingDown);
+            assert_eq!(held.steps[0].cooldown_until, Some(160));
+        }
+        assert!(fire(&job(30, "a", Some(5), true)?, 160, 0, 2)?.ok());
+        // AC2: with unchanged inputs, an edit forces one run, then skips.
+        let skipped = fire(&job(30, "a", Some(5), true)?, 161, 0, 2)?;
+        assert!(skipped.steps[0].outcome == Outcome::SkippedUnchanged);
+        assert!(fire(&base, 162, 0, 3)?.ok());
+        let skipped = fire(&base, 163, 0, 3)?;
+        assert!(skipped.steps[0].outcome == Outcome::SkippedUnchanged);
+        // AC3: removing `cooldown` lifts an active one, with and without skipUnchanged.
+        fs::write(root.join("input"), "changed")?;
+        assert_eq!(fire(&base, 200, 42, 4)?.steps[0].cooldown_until, Some(260));
+        assert!(fire(&job(30, "a", None, true)?, 201, 0, 5)?.ok());
+        let base = job(30, "c", Some(60), false)?;
+        assert_eq!(fire(&base, 210, 42, 6)?.steps[0].cooldown_until, Some(270));
+        assert!(fire(&base, 211, 0, 6)?.steps[0].outcome == Outcome::CoolingDown);
+        assert!(fire(&job(30, "c", None, false)?, 212, 0, 7)?.ok());
+        // AC5 and AC6: an unguarded run resets existing state, so a removed
+        // cooldown does not revive and a restored skipUnchanged does not reuse
+        // an old fingerprint.
+        assert_eq!(fire(&base, 220, 42, 8)?.steps[0].cooldown_until, Some(280));
+        assert!(!fire(&job(30, "c", None, false)?, 221, 7, 9)?.ok());
+        assert!(fire(&base, 222, 0, 10)?.ok());
+        let skip = job(30, "d", None, true)?;
+        assert!(fire(&skip, 230, 0, 11)?.ok());
+        assert!(!fire(&job(30, "d", None, false)?, 231, 7, 12)?.ok());
+        let rerun = fire(&skip, 232, 0, 13)?;
+        assert!(rerun.steps[0].outcome == Outcome::Exited);
+        let quiet = fire(&skip, 233, 0, 13)?;
+        assert!(quiet.steps[0].outcome == Outcome::SkippedUnchanged);
+        // A step that never had a guard gets no state file.
+        let mut plain = job(30, "e", None, false)?;
+        plain.steps.as_mut().unwrap()[0].id = "plain".into();
+        assert!(fire(&plain, 240, 0, 14)?.ok());
+        let file = format!(".ajob/step-{}.json", digest(&("pipeline", "plain"))?);
+        assert!(!root.join(file).exists());
         Ok(())
     }
 }
