@@ -141,8 +141,13 @@ impl Run<'_> {
             return Ok(Some(stop));
         }
         let mut state = None;
-        if step.cooldown.is_some() || step.skip_unchanged.is_some() {
-            let file = format!(".ajob/step-{}.json", digest(&(&self.job.id, &step.id))?);
+        let file = format!(".ajob/step-{}.json", digest(&(&self.job.id, &step.id))?);
+        // A step without guards still overwrites existing state, so a stale
+        // cooldown or fingerprint cannot revive when the guards come back.
+        if step.cooldown.is_some()
+            || step.skip_unchanged.is_some()
+            || self.root.join(&file).exists()
+        {
             let declared = digest(&(&self.job.id, step))?;
             let guard = Guard::load(self.root, &file)?;
             let input = guard.check(self, step, &declared, row);
@@ -688,6 +693,16 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < 
         assert_eq!(fire(&base, 210, 42, 6)?.steps[0].cooldown_until, Some(270));
         assert!(fire(&base, 211, 0, 6)?.steps[0].outcome == Outcome::CoolingDown);
         assert!(fire(&job(30, "c", None, false)?, 212, 0, 7)?.ok());
+        // An unguarded run overwrites stale state: a removed cooldown does not
+        // revive, and a restored skipUnchanged does not reuse an old fingerprint.
+        assert_eq!(fire(&base, 220, 42, 8)?.steps[0].cooldown_until, Some(280));
+        assert!(!fire(&job(30, "c", None, false)?, 221, 7, 9)?.ok());
+        assert!(fire(&base, 222, 0, 10)?.ok());
+        let skip = job(30, "d", None, true)?;
+        assert!(fire(&skip, 230, 0, 11)?.ok());
+        assert!(!fire(&job(30, "d", None, false)?, 231, 7, 12)?.ok());
+        let rerun = fire(&skip, 232, 0, 13)?;
+        assert!(rerun.steps[0].outcome == Outcome::Exited);
         Ok(())
     }
 }
