@@ -693,8 +693,9 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < 
         assert_eq!(fire(&base, 210, 42, 6)?.steps[0].cooldown_until, Some(270));
         assert!(fire(&base, 211, 0, 6)?.steps[0].outcome == Outcome::CoolingDown);
         assert!(fire(&job(30, "c", None, false)?, 212, 0, 7)?.ok());
-        // An unguarded run overwrites stale state: a removed cooldown does not
-        // revive, and a restored skipUnchanged does not reuse an old fingerprint.
+        // AC5 and AC6: an unguarded run resets existing state, so a removed
+        // cooldown does not revive and a restored skipUnchanged does not reuse
+        // an old fingerprint.
         assert_eq!(fire(&base, 220, 42, 8)?.steps[0].cooldown_until, Some(280));
         assert!(!fire(&job(30, "c", None, false)?, 221, 7, 9)?.ok());
         assert!(fire(&base, 222, 0, 10)?.ok());
@@ -703,6 +704,14 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < 
         assert!(!fire(&job(30, "d", None, false)?, 231, 7, 12)?.ok());
         let rerun = fire(&skip, 232, 0, 13)?;
         assert!(rerun.steps[0].outcome == Outcome::Exited);
+        let quiet = fire(&skip, 233, 0, 13)?;
+        assert!(quiet.steps[0].outcome == Outcome::SkippedUnchanged);
+        // A step that never had a guard gets no state file.
+        let mut plain = job(30, "e", None, false)?;
+        plain.steps.as_mut().unwrap()[0].id = "plain".into();
+        assert!(fire(&plain, 240, 0, 14)?.ok());
+        let file = format!(".ajob/step-{}.json", digest(&("pipeline", "plain"))?);
+        assert!(!root.join(file).exists());
         Ok(())
     }
 }
