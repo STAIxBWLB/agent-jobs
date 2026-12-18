@@ -4,7 +4,7 @@
 # combined input both have a budget. The personal files here are synthetic:
 # no real home directory is read.
 set -eu
-cd "$(dirname "$0")/.."
+CDPATH='' cd -- "$(dirname -- "$0")/.."
 
 root_budget=12000  # the complete root, generated blocks included
 input_budget=32768 # personal file, both headers and the root together
@@ -14,13 +14,14 @@ size() { wc -c < "$1" | tr -d ' '; }
 
 # fits ROOT PERSONAL: the root fits its budget and the combined input fits its own
 fits() {
-  total=$({
-    printf '<!-- From: /personal/AGENTS.md -->\n'
-    cat "$2"
-    printf '\n\n<!-- From: /project/AGENTS.md -->\n'
-    cat "$1"
-  } | wc -c | tr -d ' ')
-  [ "$(size "$1")" -le "$root_budget" ] && [ "$total" -le "$input_budget" ]
+  {
+    printf '<!-- From: /personal/AGENTS.md -->\n' && cat "$2" &&
+      printf '\n\n<!-- From: /project/AGENTS.md -->\n' && cat "$1"
+  } > "$tmp/input" || {
+    echo "cannot read $1 or $2" >&2
+    exit 2
+  }
+  [ "$(size "$1")" -le "$root_budget" ] && [ "$(size "$tmp/input")" -le "$input_budget" ]
 }
 
 tmp=$(mktemp -d)
