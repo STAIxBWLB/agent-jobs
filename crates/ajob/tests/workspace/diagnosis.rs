@@ -74,6 +74,19 @@ fn aligned_timer_or_manual_run_alone_is_unknown() {
 }
 
 #[test]
+fn a_declaration_before_its_first_install_is_unregistered() {
+    let f = standalone("/usr/bin/true");
+    let found = &diagnose(&f)["explicit"];
+    assert_eq!(found["inventory"], "unregistered");
+    assert_eq!(found["verification"]["state"], "unknown");
+    // The existing report is unchanged and still lists the missing unit.
+    assert_eq!(
+        f.call(&["status"])["drift"]["explicit"],
+        "missing, duplicate or mismatched unit"
+    );
+}
+
+#[test]
 fn each_broken_condition_prevents_verification() {
     let (f, row, state) = verified();
     let fire = row["scheduledFireAt"].as_u64().unwrap();
