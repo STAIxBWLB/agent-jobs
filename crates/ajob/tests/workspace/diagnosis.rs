@@ -87,6 +87,17 @@ fn a_declaration_before_its_first_install_is_unregistered() {
 }
 
 #[test]
+fn a_unit_owned_by_another_scheduler_is_unregistered() {
+    let f = external();
+    assert_eq!(diagnose(&f)["sample"]["inventory"], "unregistered");
+    // The existing report still lists the unit that ajob does not own.
+    assert_eq!(
+        f.call(&["status"])["drift"]["sample"],
+        "missing, duplicate or mismatched unit"
+    );
+}
+
+#[test]
 fn each_broken_condition_prevents_verification() {
     let (f, row, state) = verified();
     let fire = row["scheduledFireAt"].as_u64().unwrap();
