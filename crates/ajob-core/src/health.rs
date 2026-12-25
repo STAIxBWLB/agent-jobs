@@ -3,6 +3,9 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Why `workspace` is in `drift` while a change is unfinished.
+pub const UNFINISHED: &str = "unfinished change, review rollback";
+
 #[derive(Serialize, Default)]
 pub struct Report {
     pub confirmed: BTreeMap<String, &'static str>,
@@ -12,6 +15,14 @@ pub struct Report {
     pub drift: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<BTreeMap<String, Diagnosis>>,
+    /// `drift` files an unfinished change under `workspace`, which can also be
+    /// a job ID. Only this tells the two apart. Not part of the JSON.
+    #[serde(skip)]
+    pub unfinished: bool,
+    /// The registered guard has drifted, which rejects every install. A plan
+    /// can still create a guard that is missing. Not part of the JSON.
+    #[serde(skip)]
+    pub guard_blocks: bool,
 }
 
 /// Three independent facts. None of them is derived from another.
@@ -165,10 +176,8 @@ impl Workspace {
         let mut report = Report::default();
         let states = self.states()?;
         if self.check_recovery().is_err() {
-            report.drift.insert(
-                "workspace".into(),
-                "unfinished change, review rollback".into(),
-            );
+            report.unfinished = true;
+            report.drift.insert("workspace".into(), UNFINISHED.into());
         }
         if !state.guard_ok(&renderer.render(self.root(), None)?)
             && (!state.scheduler.for_id("guard").is_empty()
@@ -195,6 +204,8 @@ impl Workspace {
                 report.drift.insert(unit.id.clone(), reason);
             }
         }
+        report.guard_blocks =
+            report.drift.contains_key("guard") && !state.scheduler.for_id("guard").is_empty();
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         let mut aligned = BTreeSet::new();

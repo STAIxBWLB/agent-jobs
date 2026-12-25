@@ -233,6 +233,22 @@ impl Workspace {
         Ok(())
     }
 
+    /// The first live change stopped before it wrote an inventory. Nothing can
+    /// be reported then, but this renderer can still roll the change back.
+    pub fn first_change_unfinished(&self, renderer: &impl Renderer) -> bool {
+        let backend = renderer.host().map(Host::backend);
+        let stopped = |change: &Change| {
+            !change.applied
+                && change.before.is_empty()
+                && change.live.as_ref().map(|live| live.backend) == backend
+        };
+        backend.is_some()
+            && matches!(self.read(SCHEDULER), Ok(None))
+            && self
+                .history()
+                .is_ok_and(|all| all.last().is_some_and(stopped))
+    }
+
     pub fn change(
         &self,
         renderer: &impl Renderer,

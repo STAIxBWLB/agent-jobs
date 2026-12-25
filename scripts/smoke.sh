@@ -23,17 +23,21 @@ schedule = { hour = 1, minute = 2 }
 logs = { dir = "logs" }
 TOML
 apply() {
-  run "$1" > "$work/plan"
+  run --json "$1" > "$work/plan"
   fingerprint=$(sed -n 's/.*"fingerprint": "\([a-f0-9]*\)".*/\1/p' "$work/plan")
   [ "${#fingerprint}" -eq 64 ]
-  run "$1" --confirm "$fingerprint" > "$work/applied"
+  run --json "$1" --confirm "$fingerprint" > "$work/applied"
   grep -q '"applied": true' "$work/applied"
 }
 apply install
 [ ! -e "$work/result" ]
-run run smoke > "$work/receipt"
+run --json run smoke > "$work/receipt"
 grep -q '"exitCode": 0' "$work/receipt"
 [ "$(cat "$work/result")" = ran ]
+run status > "$work/status"
+grep -q 'ajob Status' "$work/status"
+run --json status > "$work/status"
+grep -q '"confirmed": {' "$work/status"
 apply rollback
 grep -Fq '"units": []' "$work/.ajob/scheduler.json"
 echo "Simulated install, run and rollback passed for ajob $version"

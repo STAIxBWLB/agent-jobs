@@ -27,7 +27,7 @@ ajob --workspace "$demo" next report --after 1767225600 --count 3
 - Choose either `hour` and `minute` with optional `daysOfWeek`, or a five-field numeric cron expression. Fields are minute, hour, day of month, month and weekday. Use lists, inclusive ranges, wildcards and steps on ranges or wildcards. Sunday is 0 or 7 in cron.
 - Following Cronie, ajob treats a day field starting with `*`, including a step such as `*/2`, as unrestricted when combining the two day fields. If either is unrestricted, the date must match both fields. If neither is unrestricted, either field can match. For example, `0 0 */2 * 1` runs at midnight on Mondays that fall on odd days of the month.
 - `timeZone` accepts an IANA name. Omission uses host local time. The `next` command returns 1 to 100 calendar timestamps in Unix seconds strictly after the given instant. It excludes interval and load triggers. Receipts and recovery use the same calendar. A skipped local minute has no occurrence and a repeated minute uses its first occurrence.
-- LaunchAgents require a local hour and minute. For cron or explicit zones, `status` and `doctor` report the job under `drift` and continue checking other jobs. `doctor` exits with failure. An unfiltered plan lists unsupported jobs under `excluded` and keeps eligible jobs. Naming an unsupported job with `--id` fails, as does a failure to render the workspace guard.
+- LaunchAgents require a local hour and minute. For cron or explicit zones, `status` and `doctor` report the job as failed (`drift` in JSON) and continue checking other jobs. `doctor` exits with failure. An unfiltered plan lists unsupported jobs under `excluded` and keeps eligible jobs. Naming an unsupported job with `--id` fails, as does a failure to render the workspace guard.
 
 ## Sequential steps
 
@@ -63,7 +63,7 @@ Preview with `install`. The plan lists each step's command, environment keys, fa
 - Keep the workspace root, `.ajob` and directories containing the job logs out of `skipUnchanged.paths`. The runner updates receipts and logs during execution, so including them can trigger the step on every fire.
 - The default `onFailure = "stop"` leaves later steps `not_started`. Use `"continue"` to run them. The first failure determines the run result. ajob never retries a step or a failed or deferred scheduled fire. A later interval is a separate occurrence.
 - A step's positive timeout cannot exceed the job timeout. The remaining job budget after admission also caps each step. A timeout or interrupt stops the current process group and prevents later steps from starting, even with `"continue"`. If the run stops before a step launches, that step and all later steps stay `not_started`. If the runner confirms that no payload launched before an interrupt, a new manual run can start immediately. Uncertain child ownership still blocks a new run.
-- Run receipts list step IDs, outcomes, exit codes, times and any cooldown end. `status` shows the latest completed execution or deferral by job ID. Duplicate, disabled and overlapping requests leave these results visible. Each launched step appends both output streams to its own private `<step-id>.log` in `logs.dir`. Choose a separate log directory for each job. Logs can contain secrets.
+- Run receipts list step IDs, outcomes, exit codes, times and any cooldown end. `status --json` shows the latest completed execution or deferral by job ID. Duplicate, disabled and overlapping requests leave these results visible. Each launched step appends both output streams to its own private `<step-id>.log` in `logs.dir`. Choose a separate log directory for each job. Logs can contain secrets.
 
 ## Execution limits
 
@@ -127,7 +127,7 @@ Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler invento
 
 1. On macOS preview with `ajob --workspace "$workspace" --live --scheduler launchd install`. On Linux use `--scheduler systemd`. Use `--id` to restrict the selection. `start` follows the same procedure.
 2. Check the units, file paths, observed registrations, warnings and exclusions. The preview queries the manager without changing it. To register the jobs, repeat the command with `--confirm` followed by its fingerprint. A changed observation requires a fresh preview. A job may start immediately after confirmation.
-3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift. Both check files, loaded state and the installed executable path. Moving the binary causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
+3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift (see [Read the report](#read-the-report)). Both check files, loaded state and the installed executable path. Moving the binary causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
 4. Preview `rollback` with the same flags and confirm its fingerprint to remove the most recent installation. Roll back stacked changes in reverse order. Active and uncertain runs must be reconciled first.
 
 If a registered unit loses its file, rollback cannot verify ownership. Check that the label belongs to this workspace before running the exact command printed by the refusal. On macOS it boots out that label. On Linux it disables the timer or, if the timer file is gone, removes its matching wants link, stops the timer if active and reloads the user manager. Wait for removal, then preview `rollback` again and confirm the new fingerprint. A foreign file or link still blocks removal.
@@ -137,6 +137,22 @@ The manager must be available on `PATH`. Each command has a five-second limit. m
 Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
 
 Live mode excludes Maru imports, external registrations and simulation-only health or failure injection. Pull requests and `scripts/check.sh` use fake managers and temporary homes. Only a manual dispatch of `ci.yml` with `live` selected runs `scripts/live-check.sh` on disposable GitHub-hosted runners. It checks a real calendar fire, health, rollback and missing-file recovery. The Ubuntu workflow enables lingering for that runner only.
+
+## Read the report
+
+`status` and `doctor` print a report for people. Problems come first with the next command when ajob knows it, then one row for each job. `doctor` ends with a summary. Suggested commands only preview a change.
+
+| State | Meaning |
+| --- | --- |
+| `healthy` | Registered as declared, and the due run succeeded or no run was due |
+| `warning` | Healthy by the latest run, but the scheduled run for the due fire failed |
+| `unknown` | Healthy by the latest run, but nothing proves the due fire |
+| `failed` | Drift, or no matching evidence of a successful run |
+| `deferred` | Not managed by ajob yet, or disabled. Not counted in the summary |
+
+- Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. ajob 0.3.0 and earlier print this JSON without the flag.
+- `--color=always` or `--color=never` overrides `NO_COLOR`, `FORCE_COLOR` and `CLICOLOR`. By default only a terminal gets color. JSON is never colored. Without a UTF-8 locale, or with `--ascii`, markers are ASCII.
+- `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2.
 
 ## Migrate synthetic schedules
 
@@ -178,8 +194,8 @@ target/debug/ajob --workspace "$demo" install --id demo
 - Relative commands and log directories resolve from the workspace. Arguments containing `/` or starting with `.` resolve there too, except flags and URLs. Leading `~` and `~/` expand against the home directory, including each colon-separated environment segment. The runner sets `WORKSPACE_CONFIG` to the workspace's `workspace.config.yaml`.
 - Child output appends to `stdout.log` and `stderr.log` in `logs.dir`. These private files (0600) can contain secrets. A log open failure, including a symlinked file, records a failed attempt without launching the program.
 - Admission keeps up to 100 receipts per job in `.ajob/receipts.json`. It evicts settled skips before execution records, oldest first within each group, and refuses admission if it cannot make room. The success ledger in `.ajob/state.json` is separate from verification.
-- `status` separates confirmed jobs, deferred IDs and drift. `doctor` exits unsuccessfully for drift or missing evidence. Synthetic health evidence maps a job ID to its latest successful run ID under `health` in the scheduler inventory. Live health remains unverified.
-- `status --diagnose` and `doctor --diagnose` add a `diagnosis` for each job. The rest of the report and the exit codes stay the same.
+- `status --json` separates confirmed jobs, deferred IDs and drift. `doctor` exits unsuccessfully for drift or missing evidence. Synthetic health evidence maps a job ID to its latest successful run ID under `health` in the scheduler inventory. Live health remains unverified.
+- With `--json`, `status --diagnose` and `doctor --diagnose` add a `diagnosis` for each job. The rest of the JSON and the exit codes stay the same. The human report always uses this data.
   - `inventory` is `aligned`, `drift` or `unregistered`. A job without an ajob registration is `unregistered`, even when `drift` lists its missing unit. An unfinished run does not change it.
   - `fire` describes the latest calendar occurrence. Its `outcome` comes from a calendar or recovery receipt for that occurrence and is `unknown` without one. Manual runs do not count.
   - `verification.state` is `verified` only when that run exited 0 with the current declaration, and the ledger and job state agree. It is `failed` when that run failed, timed out or exited with a status other than 0. It is `unknown` in every other case, including a deferred, deduplicated, interrupted or cooling-down run. `reason` names the cause. `verified` does not mean that the job's output was checked. `verificationOutcome` reports that separately.

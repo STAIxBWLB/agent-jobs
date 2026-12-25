@@ -1,0 +1,9 @@
+{
+  "confirmed": {},
+  "deferred": {
+    "calendar-sync": "calendar reconciliation pending",
+    "paused": "disabled or retired",
+    "sample": "awaiting import"
+  },
+  "drift": {}
+}

@@ -35,6 +35,8 @@ for crate, version in sorted({tuple(line.split()[:2]) for line in tree.splitline
              if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))]
     if any(f.name == "LICENSE-MIT" for f in files):
         files = [f for f in files if f.name not in ("LICENSE-APACHE", "COPYING")]
+    if crate == "staix-cli-output":
+        files.append(home.parent / "LICENSE")  # one license for all its languages
     if not files:
         sys.exit(f"Missing notice for {crate} {version}")
     for path in files:

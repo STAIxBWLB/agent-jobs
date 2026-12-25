@@ -1,0 +1,29 @@
+<ESC>[1;34m ajob Doctor<ESC>[0m<ESC>[90m  launchd live<ESC>[0m
+  <ESC>[34mWorkspace:<ESC>[0m  /w
+
+<ESC>[1;35m▸ Attention<ESC>[0m<ESC>[90m (7)<ESC>[0m
+  <ESC>[1;31m✗ <ESC>[0m guard: missing or mismatched workspace guard
+  <ESC>[1;31m✗ <ESC>[0m d-failed: successful run required
+    <ESC>[90m? <ESC>[0m fire due 30h ago, outcome unknown: no scheduled receipt
+  <ESC>[1;31m✗ <ESC>[0m e-drift: registration file differs
+  <ESC>[1;31m✗ <ESC>[0m f-new: not registered
+    <ESC>[36m→  ajob --workspace /w --scheduler launchd --live install --id f-new<ESC>[0m
+  <ESC>[1;33m⚠ <ESC>[0m c-warned: fire due 2d ago, outcome timed_out: scheduled run did not succeed
+  <ESC>[90m? <ESC>[0m b-unknown: fire due 0m ago, outcome unknown: no scheduled receipt
+  <ESC>[90m~ <ESC>[0m g-legacy: awaiting import
+    <ESC>[36m→  ajob --workspace /w --scheduler launchd --live import maru --id g-legacy<ESC>[0m
+
+<ESC>[1;35m▸ Jobs<ESC>[0m<ESC>[90m (8)<ESC>[0m
+  <ESC>[34mJOB      <ESC>[0m  <ESC>[34mSTATE   <ESC>[0m  <ESC>[34mDUE    <ESC>[0m  <ESC>[34mDETAIL<ESC>[0m
+  <ESC>[36ma-ok     <ESC>[0m  <ESC>[1;32mhealthy <ESC>[0m  <ESC>[90m2h ago <ESC>[0m  scheduled run succeeded for the due fire
+  <ESC>[36mb-unknown<ESC>[0m  <ESC>[90munknown <ESC>[0m  <ESC>[90m0m ago <ESC>[0m  fire due 0m ago, outcome unknown: no scheduled
+                                receipt
+  <ESC>[36mc-warned <ESC>[0m  <ESC>[1;33mwarning <ESC>[0m  <ESC>[90m2d ago <ESC>[0m  fire due 2d ago, outcome timed_out: scheduled
+                                run did not succeed
+  <ESC>[36md-failed <ESC>[0m  <ESC>[1;31mfailed  <ESC>[0m  <ESC>[90m30h ago<ESC>[0m  successful run required
+  <ESC>[36me-drift  <ESC>[0m  <ESC>[1;31mfailed  <ESC>[0m  <ESC>[90m2h ago <ESC>[0m  registration file differs
+  <ESC>[36mf-new    <ESC>[0m  <ESC>[1;31mfailed  <ESC>[0m  <ESC>[90m2h ago <ESC>[0m  not registered
+  <ESC>[36mg-legacy <ESC>[0m  <ESC>[90mdeferred<ESC>[0m  <ESC>[90m-      <ESC>[0m  awaiting import
+  <ESC>[36mh-off    <ESC>[0m  <ESC>[90mdeferred<ESC>[0m  <ESC>[90m-      <ESC>[0m  disabled
+
+<ESC>[1;31m✗ 4 failed<ESC>[0m  <ESC>[1;33m⚠ 1 warning<ESC>[0m  <ESC>[90m? 1 unknown<ESC>[0m  <ESC>[1;32m✓ 1 ok<ESC>[0m

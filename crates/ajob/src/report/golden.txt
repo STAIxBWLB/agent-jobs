@@ -1,0 +1,29 @@
+ ajob Doctor  launchd live
+  Workspace:  /w
+
+▸ Attention (7)
+  ✗  guard: missing or mismatched workspace guard
+  ✗  d-failed: successful run required
+    ?  fire due 30h ago, outcome unknown: no scheduled receipt
+  ✗  e-drift: registration file differs
+  ✗  f-new: not registered
+    →  ajob --workspace /w --scheduler launchd --live install --id f-new
+  ⚠  c-warned: fire due 2d ago, outcome timed_out: scheduled run did not succeed
+  ?  b-unknown: fire due 0m ago, outcome unknown: no scheduled receipt
+  ~  g-legacy: awaiting import
+    →  ajob --workspace /w --scheduler launchd --live import maru --id g-legacy
+
+▸ Jobs (8)
+  JOB        STATE     DUE      DETAIL
+  a-ok       healthy   2h ago   scheduled run succeeded for the due fire
+  b-unknown  unknown   0m ago   fire due 0m ago, outcome unknown: no scheduled
+                                receipt
+  c-warned   warning   2d ago   fire due 2d ago, outcome timed_out: scheduled
+                                run did not succeed
+  d-failed   failed    30h ago  successful run required
+  e-drift    failed    2h ago   registration file differs
+  f-new      failed    2h ago   not registered
+  g-legacy   deferred  -        awaiting import
+  h-off      deferred  -        disabled
+
+✗ 4 failed  ⚠ 1 warning  ? 1 unknown  ✓ 1 ok

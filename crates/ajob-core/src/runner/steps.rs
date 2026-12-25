@@ -807,6 +807,8 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; sh payload; 
             let (result, row) = fire_guarded(&root, "", 0, 100);
             let error = format!("{:#}", result.err().expect(broken));
             assert!(error.contains(&file), "{broken}: {error}");
+            let receipt = format!("see receipt {}: ", row.run_id);
+            assert!(error.contains(&receipt), "{broken}: {error}");
             assert!(row.steps[0].outcome == Outcome::Failed, "{broken}");
             assert_eq!(calls(&root), 0, "{broken}");
             if broken == "link" {

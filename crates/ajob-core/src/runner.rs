@@ -341,7 +341,7 @@ fn finish(
         if let Err(final_error) = terminal {
             anyhow::bail!("{error:#}. {final_error:#}");
         }
-        return Err(error);
+        return Err(error.context(format!("run stopped, see receipt {}", r.run_id)));
     }
     terminal?;
     Ok(r)
