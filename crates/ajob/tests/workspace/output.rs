@@ -173,18 +173,88 @@ fn usage_errors_exit_2_and_failures_exit_1() {
     assert!(out.stdout.is_empty());
 }
 
+/// A pipe that nobody reads.
+fn closed() -> std::io::PipeWriter {
+    std::io::pipe().unwrap().1
+}
+
 #[test]
 fn output_that_cannot_be_written_is_an_error() {
-    let f = Fixture::new();
-    for args in [&["status"][..], &["doctor"], &["status", "--json"]] {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let out = human(&f, args).stdout(writer).output().unwrap();
+    let f = standalone("/usr/bin/false");
+    f.apply(&["install"]);
+    for args in [
+        &["status"][..],
+        &["doctor"],
+        &["status", "--json"],
+        &["--help"],
+        &["--version"],
+        &["help", "next"],
+        &["run", "explicit"],
+        &["exec", "explicit"],
+    ] {
+        let out = human(&f, args).stdout(closed()).output().unwrap();
         let err = text(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
-        let expected = format!("ajob: {}: cannot write to stdout: ", args[0]);
-        assert!(err.starts_with(&expected), "{args:?}: {err}");
+        assert!(
+            err.contains(": cannot write to stdout: "),
+            "{args:?}: {err}"
+        );
+        if args.contains(&"explicit") {
+            let row = f.json(RECEIPTS);
+            let row = row["explicit"].as_array().unwrap().last().unwrap();
+            let id = row["runId"].as_str().unwrap();
+            assert!(err.contains(&format!("see receipt {id}\n")), "{err}");
+        }
     }
+}
+
+#[test]
+fn an_error_that_cannot_be_written_keeps_its_exit_code() {
+    let f = standalone("/usr/bin/false");
+    f.apply(&["install"]);
+    for (args, code) in [
+        (&["status"][..], 1),
+        (&["run", "explicit"], 1),
+        (&["run", "missing"], 1),
+        (&["--help"], 1),
+        (&["nonsense"], 2),
+    ] {
+        let mut command = human(&f, args);
+        let status = command.stdout(closed()).stderr(closed()).status().unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
+    let mut command = Command::new(AJOB);
+    let status = command.arg("status").stderr(closed()).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn a_drifted_guard_blocks_the_suggested_install() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    let jobs = f.read(JOBS);
+    let (_, job) = jobs.split_once("[[jobs]]").unwrap();
+    let second = job
+        .replace("explicit", "second")
+        .replace(r#""logs""#, r#""logs2""#);
+    f.write(JOBS, &format!("{jobs}[[jobs]]{second}"));
+    let shown = |f: &Fixture| {
+        let out = human(f, &["status"]).output().unwrap();
+        text(&out.stdout).to_owned()
+    };
+    assert!(shown(&f).contains("install --id second"), "{}", shown(&f));
+    let plan = f.call(&["install", "--id", "second"]);
+    assert_eq!(plan["selected"], json!(["second"]));
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        if unit["id"] == "guard" {
+            unit["contents"] = json!("drift");
+        }
+    }
+    f.put(SCHEDULER, scheduler);
+    assert!(!shown(&f).contains("install --id"), "{}", shown(&f));
+    let plan = f.call(&["install", "--id", "second"]);
+    assert_eq!(plan["selected"], json!([]));
 }
 
 #[test]

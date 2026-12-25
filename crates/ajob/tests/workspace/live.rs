@@ -443,9 +443,10 @@ fn activation_failure_and_interrupted_removal_resume_without_an_early_run() {
                     format!("ajob: {command}: missing scheduler inventory\n")
                 );
                 let shown = reject(&mut human(&live(&f, &[command])));
-                let root = f.root().display();
-                let next = format!("ajob --workspace {root} --scheduler {BACKEND} --live rollback");
-                assert!(shown.contains(&next), "{shown}");
+                let root = f.root().display().to_string();
+                let next = format!(" --scheduler {BACKEND} --live rollback`");
+                assert!(shown.contains("`ajob --workspace "), "{shown}");
+                assert!(shown.contains(&root) && shown.contains(&next), "{shown}");
             }
             fs::remove_file(f.root().join("stuck")).unwrap();
             apply(&f, "rollback");

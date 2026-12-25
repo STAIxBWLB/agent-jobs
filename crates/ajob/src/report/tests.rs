@@ -251,22 +251,47 @@ fn a_suggested_command_fits_the_width_when_its_path_does() {
     }
 }
 
+/// What a report suggests for one new job.
+fn install(id: &str, call: &Invocation, columns: usize) -> String {
+    let mut health = Health::default();
+    let new = found(Inventory::Unregistered, None, Verified::Unknown, "none");
+    let reason = "missing, duplicate or mismatched unit";
+    health.drift.insert(id.into(), reason.into());
+    health.diagnosis = Some([(id.to_owned(), new)].into());
+    let shown = text(&health, call, Some(columns), true);
+    let (_, step) = shown.split_once("  -> ").unwrap();
+    format!("  -> {}", step.split("\n\n").next().unwrap())
+}
+
 #[test]
 fn a_suggested_command_fits_the_width_with_a_long_id_and_path() {
-    for id in [70, 77, 78, 79].map(|cells| "j".repeat(cells)) {
+    for columns in [40, 80] {
+        for (id, path) in (1..=columns).flat_map(|id| (1..=columns).map(move |path| (id, path))) {
+            // Only one of two arguments of the full width can go last.
+            if id == columns && path == columns {
+                continue;
+            }
+            let path = format!("/{}", "w".repeat(path - 1));
+            for (scheduler, live) in [("launchd", true), ("systemd", false)] {
+                let call = Invocation {
+                    scheduler,
+                    live,
+                    ..call(&path)
+                };
+                let step = install(&"j".repeat(id), &call, columns);
+                assert!(step.lines().all(|l| cell_width(l) <= columns), "{step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shell_reads_the_arguments_of_a_wrapped_command() {
+    for id in [70, 77, 78, 79, 80].map(|cells| "j".repeat(cells)) {
         for (first, cells) in [("/", 40), ("/", 78), ("/", 79), ("/", 80), ("-", 66)] {
             let path = format!("{first}{}", "w".repeat(cells - 1));
-            let mut health = Health::default();
-            let new = found(Inventory::Unregistered, None, Verified::Unknown, "none");
-            let reason = "missing, duplicate or mismatched unit";
-            health.drift.insert(id.clone(), reason.into());
-            health.diagnosis = Some([(id.clone(), new)].into());
-            let shown = text(&health, &call(&path), Some(80), true);
-            let steps = shown.split("->").nth(1).unwrap();
-            let step = steps.split("\n\n").next().unwrap();
-            assert!(step.lines().all(|l| cell_width(l) <= 80), "{shown}");
-            // What a shell reads from the wrapped lines.
-            let script = step.trim_start().replacen("ajob", "printf '%s\\n'", 1);
+            let step = install(&id, &call(&path), 80);
+            let script = step.replacen("  -> ajob", "printf '%s\\n'", 1);
             let mut shell = std::process::Command::new("/bin/sh");
             let out = shell.arg("-c").arg(&script).output().unwrap();
             let words = String::from_utf8(out.stdout).unwrap();
@@ -281,9 +306,30 @@ fn a_suggested_command_fits_the_width_with_a_long_id_and_path() {
 }
 
 #[test]
+fn a_narrow_summary_keeps_every_count() {
+    let health = every_state();
+    for (ascii, compact) in [(false, "✗ 4  ⚠ 1  ? 1  ✓ 1"), (true, "x 4  ! 1  ? 1  ok 1")] {
+        let last = |columns| {
+            let shown = text(&health, &call("/w"), Some(columns), ascii);
+            shown.lines().last().unwrap().to_owned()
+        };
+        assert_eq!(last(40), compact);
+        assert!(last(80).contains("1 warning"));
+    }
+}
+
+#[test]
+fn a_drifted_guard_offers_no_install() {
+    let mut health = every_state();
+    assert!(text(&health, &call("/w"), Some(80), true).contains("install --id"));
+    health.guard_blocks = true;
+    assert!(!text(&health, &call("/w"), Some(80), true).contains("->"));
+}
+
+#[test]
 fn a_path_that_cannot_be_shown_gets_no_command() {
     let health = every_state();
-    for path in ["/a\rb", "/a\nb", "/a\x1b[31mb", "/a\u{85}b"] {
+    for path in ["/a\tb", "/a\rb", "/a\nb", "/a\x1b[31mb", "/a\u{85}b"] {
         assert!(call(path).command("rollback", None).is_none(), "{path:?}");
         let shown = text(&health, &call(path), Some(80), true);
         assert!(!shown.contains("->"), "{shown}");

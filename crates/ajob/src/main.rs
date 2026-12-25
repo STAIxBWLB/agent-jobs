@@ -106,6 +106,7 @@ enum Command {
     #[command(after_help = "Example: ajob --workspace . next backup --after 1800000000")]
     Next {
         id: String,
+        /// Unix seconds, up to 8210266790399.
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=LAST_INSTANT))]
         after: u64,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=100))]
@@ -221,7 +222,7 @@ fn refuse(message: &str, usage: &str, style: report::Style) -> ExitCode {
         .map(|word| format!(" {word}"))
         .collect();
     report::error("invalid arguments", message, style);
-    eprintln!("{usage}\nRun 'ajob help{topic}' for details.");
+    report::say(&format!("{usage}\nRun 'ajob help{topic}' for details."));
     ExitCode::from(2)
 }
 
@@ -236,7 +237,15 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) if error.use_stderr() => return usage(&error, &args, style),
         // --help and --version
-        Err(error) => error.exit(),
+        Err(error) => {
+            return match report::written(error.print()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    report::error("help", &format!("{error:#}"), style);
+                    ExitCode::FAILURE
+                }
+            };
+        }
     };
     let (style, name) = (cli.style(), cli.command.name());
     let Some(root) = cli.workspace.clone() else {
@@ -322,10 +331,11 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 Source::Calendar
             };
             let receipt = execute(&root, &adapter, id, source)?;
-            print(&receipt)?;
+            // First, so that a failed write of the receipt cannot hide it.
             if receipt.guidance.is_some() || !receipt.ok() {
                 explain(id, "run", &receipt, style);
             }
+            print(&receipt)?;
             receipt.ok()
         }
         Command::Next { id, after, count } => {

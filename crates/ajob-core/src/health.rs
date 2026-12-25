@@ -19,6 +19,10 @@ pub struct Report {
     /// a job ID. Only this tells the two apart. Not part of the JSON.
     #[serde(skip)]
     pub unfinished: bool,
+    /// The registered guard has drifted, which rejects every install. A plan
+    /// can still create a guard that is missing. Not part of the JSON.
+    #[serde(skip)]
+    pub guard_blocks: bool,
 }
 
 /// Three independent facts. None of them is derived from another.
@@ -200,6 +204,8 @@ impl Workspace {
                 report.drift.insert(unit.id.clone(), reason);
             }
         }
+        report.guard_blocks =
+            report.drift.contains_key("guard") && !state.scheduler.for_id("guard").is_empty();
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         let mut aligned = BTreeSet::new();

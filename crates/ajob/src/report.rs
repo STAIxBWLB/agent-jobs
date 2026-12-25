@@ -6,7 +6,7 @@ use staix_cli_output::{
     stream_env, stream_width, terminal_text,
 };
 use std::{
-    io::{IsTerminal, Write, stderr, stdout},
+    io::{self, IsTerminal, Write, stderr, stdout},
     path::Path,
 };
 
@@ -97,18 +97,20 @@ impl Invocation<'_> {
     pub fn command(&self, action: &str, columns: Option<usize>) -> Option<String> {
         let live = if self.live { " --live" } else { "" };
         let path = self.workspace.to_str()?;
-        // The renderer drops control characters, so the command would name
-        // another path.
-        if path.contains('\n') || terminal_text(path, false) != path {
+        // The renderer drops most control characters and a terminal expands a
+        // tab, so the command would name another path.
+        if path.contains(char::is_control) || terminal_text(path, false) != path {
             return None;
         }
         let workspace = option("--workspace", path);
         let scheduler = self.scheduler;
         // A path that leaves no room for the ` \` of a continued line goes last,
-        // with the short words between it and a long ID.
+        // unless the ID needs that place more. The short words go between them.
         let word = workspace.strip_prefix("--workspace ").unwrap_or(&workspace);
+        let path = cell_width(word);
+        let id = action.rsplit(' ').next().map_or(0, cell_width);
         Some(match columns {
-            Some(columns) if cell_width(word) + 2 > columns => {
+            Some(columns) if path + 2 > columns && path >= id => {
                 format!("ajob {action} --scheduler {scheduler}{live} {workspace}")
             }
             _ => format!("ajob {workspace} --scheduler {scheduler}{live} {action}"),
@@ -179,7 +181,7 @@ fn row(
     columns: Option<usize>,
 ) -> Row {
     let next = |action: String| {
-        let open = !health.unfinished;
+        let open = !health.unfinished && !health.guard_blocks;
         open.then(|| call.command(&action, columns)).flatten()
     };
     let row = |marker, state, detail: &str, next| Row {
@@ -244,6 +246,21 @@ fn suggest(out: &mut Report, command: &str, columns: Option<usize>, ascii: bool)
         }
     }
     out.append(&lines);
+}
+
+/// The markers alone tell the counts apart when the words do not fit.
+fn summary(out: &mut Report, counts: &Counts, columns: Option<usize>, ascii: bool) {
+    let mut line = Report::new(columns, ascii, ReportOptions::default());
+    line.summary(counts);
+    let mut spans = line.lines().concat();
+    let width: usize = spans.iter().map(|span| cell_width(&span.text)).sum();
+    if columns.is_some_and(|columns| width > columns) {
+        for span in spans.iter_mut().filter(|span| !span.text.trim().is_empty()) {
+            let words = span.text.rfind(' ').unwrap_or(span.text.len());
+            span.text.truncate(words);
+        }
+    }
+    out.append(&[vec![], spans]);
 }
 
 /// `health` must come from `Workspace::diagnose`.
@@ -368,7 +385,7 @@ fn build(
             // A summary of zeros prints nothing.
             out.append(&[vec![], vec![Span::role("No jobs checked", Role::Hint)]]);
         } else {
-            out.summary(&counts);
+            summary(&mut out, &counts, columns, ascii);
         }
     }
     Ok(out)
@@ -376,10 +393,19 @@ fn build(
 
 /// A full disk or a closed pipe is an error to report, not a panic.
 pub fn write(text: &str) -> anyhow::Result<()> {
-    let mut out = stdout().lock();
-    writeln!(out, "{text}")
-        .and_then(|()| out.flush())
+    written(writeln!(stdout(), "{text}"))
+}
+
+/// Finish the output that `result` stands for.
+pub fn written(result: io::Result<()>) -> anyhow::Result<()> {
+    result
+        .and_then(|()| stdout().flush())
         .map_err(|why| anyhow::anyhow!("cannot write to stdout: {why}"))
+}
+
+/// Nothing is left to tell when stderr fails, so the exit code has to do.
+pub fn say(text: &str) {
+    let _ = writeln!(stderr(), "{text}");
 }
 
 pub fn print(health: &Health, call: &Invocation, style: Style) -> anyhow::Result<()> {
@@ -399,7 +425,7 @@ pub fn print(health: &Health, call: &Invocation, style: Style) -> anyhow::Result
 pub fn error(what: &str, why: &str, style: Style) {
     let tty = stderr().is_terminal();
     let colored = style.color.enabled(&stream_env(tty, variable));
-    eprintln!("{}", error_text(what, why, tty, colored, style.ascii()));
+    say(&error_text(what, why, tty, colored, style.ascii()));
 }
 
 /// Only a terminal gets the marker, and the marker is the only colored part.
