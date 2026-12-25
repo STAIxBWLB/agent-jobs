@@ -548,3 +548,50 @@ fn stacked_install_reuses_guard_and_restores_exact_inventory() {
     apply(&f, "rollback");
     removed(&f, &plan);
 }
+
+#[test]
+fn repeated_diagnosis_only_queries_the_host() {
+    let f = fixture();
+    let preview = ok(&mut live(&f, &["install"]));
+    let fingerprint = preview["fingerprint"].as_str().unwrap();
+    ok(&mut live(&f, &["install", "--confirm", fingerprint]));
+    let registrations = || {
+        let mut names: Vec<_> = fs::read_dir(f.root().join("host"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let evidence = || {
+        (
+            f.durable(),
+            f.read("mutations"),
+            registrations(),
+            fs::read(f.root().join("marker")).ok(),
+        )
+    };
+    for state in ["unknown", "verified"] {
+        if state == "verified" {
+            ok(&mut live(&f, &["exec", "explicit"]));
+        }
+        let before = evidence();
+        for command in ["status", "doctor", "status", "doctor"] {
+            let out = live(&f, &[command, "--diagnose"]).output().unwrap();
+            let found = &output(out)["diagnosis"]["explicit"];
+            assert_eq!(found["inventory"], "aligned");
+            assert_eq!(found["verification"]["state"], state);
+        }
+        assert_eq!(evidence(), before);
+    }
+
+    // The host lost the timer. The receipt still proves only the past run.
+    for name in registrations() {
+        fs::remove_file(f.root().join("host").join(name)).unwrap();
+    }
+    let report = ok(&mut live(&f, &["status", "--diagnose"]));
+    assert_eq!(report["drift"]["explicit"], "registration not loaded");
+    let found = &report["diagnosis"]["explicit"];
+    assert_eq!(found["inventory"], "drift");
+    assert_eq!(found["verification"]["state"], "verified");
+}

@@ -163,6 +163,7 @@ fn outcome(f: &Fixture, args: &[&str], expected: &str) -> Value {
 
 mod admission;
 mod child;
+mod diagnosis;
 mod history;
 mod install;
 mod interruption;

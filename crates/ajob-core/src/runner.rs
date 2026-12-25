@@ -436,6 +436,14 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
+    fn suppressed(&self) -> bool {
+        match self.process_outcome {
+            Outcome::Deduplicated | Outcome::SkippedActive | Outcome::Disabled => true,
+            Outcome::Interrupted => self.coalesced_into.is_some(),
+            _ => false,
+        }
+    }
+
     // Successful spawn sets started_at even if the native identity lookup
     // failed. Step outcomes alone cannot distinguish a spawn error from a
     // failed wait, and an empty list belongs to a single-program receipt.
@@ -540,6 +548,23 @@ impl Ledger {
 
     pub fn interrupted(&self, id: &str) -> bool {
         self.rows(id).iter().any(|r| !r.settled())
+    }
+
+    /// The scheduled receipt that describes a fire, as a reconciled copy.
+    /// Suppressed requests only count when nothing else describes the fire.
+    pub fn scheduled(&self, id: &str, fire: u64) -> Option<Receipt> {
+        let rows = || {
+            self.rows(id)
+                .iter()
+                .rev()
+                .filter(|r| r.source != Source::Manual && r.scheduled_fire_at == Some(fire))
+        };
+        let mut row = rows()
+            .find(|r| !r.suppressed())
+            .or_else(|| rows().next())?
+            .clone();
+        row.reconcile_owner();
+        Some(row)
     }
 }
 
