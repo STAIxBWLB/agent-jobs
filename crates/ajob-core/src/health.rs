@@ -3,6 +3,9 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Why `workspace` is in `drift` while a change is unfinished.
+pub const UNFINISHED: &str = "unfinished change, review rollback";
+
 #[derive(Serialize, Default)]
 pub struct Report {
     pub confirmed: BTreeMap<String, &'static str>,
@@ -170,10 +173,7 @@ impl Workspace {
         let states = self.states()?;
         if self.check_recovery().is_err() {
             report.unfinished = true;
-            report.drift.insert(
-                "workspace".into(),
-                "unfinished change, review rollback".into(),
-            );
+            report.drift.insert("workspace".into(), UNFINISHED.into());
         }
         if !state.guard_ok(&renderer.render(self.root(), None)?)
             && (!state.scheduler.for_id("guard").is_empty()

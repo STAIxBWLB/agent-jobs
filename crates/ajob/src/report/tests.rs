@@ -159,23 +159,26 @@ fn an_unfinished_change_offers_only_the_rollback_preview() {
     let reason = "unfinished change, review rollback";
     health.drift.insert("workspace".into(), reason.into());
     health.unfinished = true;
-    let rollback = |health: &Health| {
+    let rollback = |health: &Health, failed: usize| {
         let shown = text(health, &call("/w"), None, true);
+        assert_eq!(shown.matches(reason).count(), 1, "{shown}");
         assert!(shown.contains(&format!("workspace: {reason}")), "{shown}");
+        let summary = shown.lines().last().unwrap();
+        assert!(summary.contains(&format!("{failed} failed")), "{shown}");
         let next: Vec<_> = shown.lines().filter(|l| l.contains("->")).collect();
         assert_eq!(next.len(), 1, "{shown}");
         assert!(next[0].ends_with("ajob --workspace /w --scheduler launchd --live rollback"));
     };
-    rollback(&health);
+    rollback(&health, 5);
 
     // A job may have the same ID, with a reason of its own or without one.
     let job = || found(Inventory::Drift, None, Verified::Unknown, "none");
     let all = health.diagnosis.as_mut().unwrap();
     all.insert("workspace".into(), job());
-    rollback(&health);
+    rollback(&health, 5);
     let own = "registration file differs";
     health.drift.insert("workspace".into(), own.into());
-    rollback(&health);
+    rollback(&health, 6);
 
     // Its drift alone is not an unfinished change.
     health.unfinished = false;
@@ -226,9 +229,20 @@ fn a_long_job_id_stays_on_one_table_line() {
 }
 
 #[test]
+fn a_job_named_like_an_empty_cell_keeps_its_column() {
+    let mut health = Health::default();
+    let off = found(Inventory::Unregistered, None, Verified::Unknown, "none");
+    health.deferred.insert("-".into(), "disabled");
+    health.diagnosis = Some([("-".to_owned(), off)].into());
+    let shown = text(&health, &call("/w"), Some(80), true);
+    assert!(shown.contains("JOB  STATE"), "{shown}");
+    assert!(shown.contains("'-'  deferred"), "{shown}");
+}
+
+#[test]
 fn a_suggested_command_fits_the_width_when_its_path_does() {
     let health = every_state();
-    for cells in [40, 71, 72, 73, 78] {
+    for cells in [40, 71, 72, 73, 78, 79, 80] {
         let path = format!("/{}", "w".repeat(cells - 1));
         let shown = text(&health, &call(&path), Some(80), false);
         let (_, steps) = shown.split_once("Attention").unwrap();
@@ -258,6 +272,8 @@ fn suggested_commands_quote_the_workspace() {
     assert_eq!(quote("/a/b-c_1.d"), "/a/b-c_1.d");
     assert_eq!(quote("/it's here"), r"'/it'\''s here'");
     assert_eq!(quote("/a;$(id)"), "'/a;$(id)'");
+    // zsh would run this one through its command lookup.
+    assert_eq!(option("--workspace", "=sh"), "--workspace '=sh'");
     // A leading hyphen would read as an option.
     assert_eq!(option("--id", "daily"), "--id daily");
     assert_eq!(option("--id", "-daily"), "--id=-daily");

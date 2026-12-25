@@ -113,6 +113,15 @@ fn live(f: &Fixture, args: &[&str]) -> Command {
     cmd(f, &[&["--live", "--scheduler", BACKEND], args].concat())
 }
 
+/// The same command without `--json`.
+fn human(json: &Command) -> Command {
+    let mut c = Command::new(AJOB);
+    c.args(json.get_args().filter(|arg| *arg != "--json"))
+        .env_clear()
+        .envs(json.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    c
+}
+
 fn ok(c: &mut Command) -> Value {
     let out = c.output().unwrap();
     assert!(
@@ -426,6 +435,18 @@ fn activation_failure_and_interrupted_removal_resume_without_an_early_run() {
             assert_eq!(f.json(JOURNAL)[0]["applied"], false);
             reject(&mut live(&f, &["start"]));
             reject(&mut live(&f, &["run", "explicit"]));
+            // There is nothing to report yet, so the error carries the way out.
+            for command in ["status", "doctor"] {
+                let json = reject(&mut live(&f, &[command]));
+                assert_eq!(
+                    json,
+                    format!("ajob: {command}: missing scheduler inventory\n")
+                );
+                let shown = reject(&mut human(&live(&f, &[command])));
+                let root = f.root().display();
+                let next = format!("ajob --workspace {root} --scheduler {BACKEND} --live rollback");
+                assert!(shown.contains(&next), "{shown}");
+            }
             fs::remove_file(f.root().join("stuck")).unwrap();
             apply(&f, "rollback");
         }

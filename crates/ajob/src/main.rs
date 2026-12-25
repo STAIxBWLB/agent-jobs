@@ -3,12 +3,18 @@ mod launchd;
 mod report;
 mod systemd;
 
-use ajob_core::{Action, Job, Receipt, Renderer, Source, Unit, Workspace, execute, tick};
+use ajob_core::{
+    Action, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
+};
 use anyhow::Result;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
+/// The calendar ends with the year 262142. A day less keeps every local date in it.
+const LAST_INSTANT: u64 = 8_210_266_790_399;
+
+// Help lines are at most 80 cells, which leaves 43 for a global option.
 #[derive(Parser)]
 #[command(version)]
 #[command(about = "Inspect and exercise jobs in a scheduler workspace")]
@@ -16,15 +22,17 @@ struct Cli {
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
     #[arg(long, global = true, value_enum, default_value = "launchd")]
+    #[arg(value_name = "launchd|systemd", hide_possible_values = true)]
     scheduler: Scheduler,
-    /// Use the selected platform's user scheduler instead of simulation.
+    /// Use the user scheduler, not the simulation.
     #[arg(long, global = true)]
     live: bool,
-    /// Print JSON. Every command except `status` and `doctor` always does.
+    /// Print JSON, needed by status and doctor.
     #[arg(long, global = true)]
     json: bool,
-    /// Color the report and errors. JSON is never colored.
+    /// Color the report and errors.
     #[arg(long, global = true, value_enum, default_value = "auto")]
+    #[arg(value_name = "auto|always|never", hide_possible_values = true)]
     color: report::Color,
     #[command(subcommand)]
     command: Command,
@@ -77,7 +85,7 @@ enum Command {
     /// Calendar occurrences strictly after a Unix timestamp, in seconds.
     Next {
         id: String,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=LAST_INSTANT))]
         after: u64,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=100))]
         count: u8,
@@ -93,7 +101,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct Health {
-    /// With --json, add inventory, due fire and verification for each job
+    /// With --json, add a diagnosis of each job.
     #[arg(long)]
     diagnose: bool,
 }
@@ -105,7 +113,7 @@ enum Import {
 
 #[derive(Args)]
 struct Selection {
-    /// Repeat to restrict the plan to specific jobs.
+    /// Repeat to restrict the plan to these jobs.
     #[arg(long = "id")]
     ids: Vec<String>,
     #[arg(long)]
@@ -173,6 +181,10 @@ fn usage(error: &clap::Error, args: &[OsString], color: report::Color) -> ExitCo
         ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => "a command is required",
         _ => message.trim().trim_start_matches("error: "),
     };
+    refuse(message, &usage, color)
+}
+
+fn refuse(message: &str, usage: &str, color: report::Color) -> ExitCode {
     // The subcommand words of `Usage: ajob import maru [OPTIONS]`.
     let topic: String = usage
         .split(' ')
@@ -200,11 +212,7 @@ fn main() -> ExitCode {
     };
     let (color, name) = (cli.color, cli.command.name());
     let Some(root) = cli.workspace.clone() else {
-        let error = Cli::command().error(
-            ErrorKind::MissingRequiredArgument,
-            "specify --workspace for the simulation",
-        );
-        return usage(&error, &args, color);
+        return refuse("specify --workspace", &command_usage(&args), color);
     };
     run(cli, root).unwrap_or_else(|error| {
         report::error(name, &format!("{error:#}"), color);
@@ -325,23 +333,32 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         Command::Status(ref health) | Command::Doctor(ref health) => {
             let workspace = Workspace::lock(&root)?;
             let doctor = matches!(cli.command, Command::Doctor(_));
+            let call = report::Invocation {
+                workspace: &root,
+                scheduler: match cli.scheduler {
+                    Scheduler::Launchd => "launchd",
+                    Scheduler::Systemd => "systemd",
+                },
+                live: cli.live,
+                doctor,
+            };
             let report = if health.diagnose || !cli.json {
-                workspace.diagnose(&adapter)?
+                workspace.diagnose(&adapter)
             } else {
-                workspace.status(&adapter)?
+                workspace.status(&adapter)
+            };
+            let report = match report {
+                Err(error) if !cli.json && workspace.first_change_unfinished(&adapter) => {
+                    return Err(match call.command("rollback", None) {
+                        Some(next) => error.context(format!("{UNFINISHED} with `{next}`")),
+                        None => error.context(UNFINISHED),
+                    });
+                }
+                report => report?,
             };
             if cli.json {
                 print(&report)?;
             } else {
-                let call = report::Invocation {
-                    workspace: &root,
-                    scheduler: match cli.scheduler {
-                        Scheduler::Launchd => "launchd",
-                        Scheduler::Systemd => "systemd",
-                    },
-                    live: cli.live,
-                    doctor,
-                };
                 report::print(&report, &call, color)?;
             }
             !doctor || report.healthy()

@@ -116,9 +116,14 @@ fn usage_errors_exit_2_and_failures_exit_1() {
         assert!(err.contains("\nUsage: ajob "), "{err}");
         assert!(err.contains("\nRun 'ajob help"), "{err}");
     }
-    let missing = Command::new(AJOB).arg("status").output().unwrap();
+    let missing = Command::new(AJOB)
+        .args(["--live", "status"])
+        .output()
+        .unwrap();
     assert_eq!(missing.status.code(), Some(2));
-    assert!(text(&missing.stderr).contains("specify --workspace"));
+    let err = text(&missing.stderr);
+    assert!(err.starts_with("ajob: invalid arguments: specify --workspace\n"));
+    assert!(err.contains("\nUsage: ajob status ") && err.contains("'ajob help status'"));
 
     for args in [&["--help"][..], &["--version"], &["help", "status"]] {
         let out = human(&f, args).output().unwrap();
@@ -151,11 +156,46 @@ fn usage_errors_exit_2_and_failures_exit_1() {
         assert_eq!(out.status.code(), Some(code), "{count}: {err}");
     }
 
+    // Only the second one is an instant that the calendar can represent.
+    for (after, code) in [("8210266790400", 2), ("8210266790399", 1)] {
+        let args = ["next", "explicit", "--count", "100", "--after", after];
+        let out = human(&f, &args).env("TZ", "Asia/Seoul").output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out.stderr));
+    }
+
     f.write(SCHEDULER, "broken");
     let out = human(&f, &["doctor"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).starts_with("ajob: doctor: "));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn help_fits_eighty_columns() {
+    let f = Fixture::new();
+    for command in [
+        "",
+        "install",
+        "start",
+        "import",
+        "import maru",
+        "rollback",
+        "run",
+        "exec",
+        "next",
+        "tick",
+        "status",
+        "doctor",
+    ] {
+        for flag in ["-h", "--help"] {
+            let args: Vec<_> = command.split_whitespace().chain([flag]).collect();
+            let out = human(&f, &args).env("COLUMNS", "80").output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+            for line in text(&out.stdout).lines() {
+                assert!(line.chars().count() <= 80, "{args:?}: {line}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -182,7 +222,8 @@ fn a_suggested_command_with_leading_hyphens_parses() {
     let ajob = |args: &[&str]| {
         let mut command = Command::new(AJOB);
         let command = command.current_dir(f.root()).args(args);
-        let out = command.env("COLUMNS", "200").output().unwrap();
+        let command = command.arg("--color=never").env("COLUMNS", "200");
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
         text(&out.stdout).to_owned()
     };

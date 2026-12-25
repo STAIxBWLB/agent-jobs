@@ -1,5 +1,5 @@
 //! The human view of `status` and `doctor`, and the `ajob: ` error lines.
-use ajob_core::{Diagnosis, Inventory, Outcome, Report as Health, Verified};
+use ajob_core::{Diagnosis, Inventory, Outcome, Report as Health, UNFINISHED, Verified};
 use staix_cli_output::{
     ColorEnv, Counts, ErrorOptions, KvOptions, MarkerName, Report, ReportOptions, Role, Span,
     TableCell, TableOptions, ascii_markers, cell_width, error_spans, paint, resolve_color,
@@ -75,19 +75,25 @@ pub struct Invocation<'a> {
 
 impl Invocation<'_> {
     /// A complete command, or nothing when the path cannot be written as text.
-    fn command(&self, action: &str) -> Option<String> {
+    pub fn command(&self, action: &str, columns: Option<usize>) -> Option<String> {
         let live = if self.live { " --live" } else { "" };
-        Some(format!(
-            "ajob {} --scheduler {}{live} {action}",
-            option("--workspace", self.workspace.to_str()?),
-            self.scheduler
-        ))
+        let workspace = option("--workspace", self.workspace.to_str()?);
+        let scheduler = self.scheduler;
+        // A path that leaves no room for the ` \` of a continued line goes last.
+        let word = workspace.strip_prefix("--workspace ").unwrap_or(&workspace);
+        Some(match columns {
+            Some(columns) if cell_width(word) + 2 > columns => {
+                format!("ajob --scheduler {scheduler}{live} {action} {workspace}")
+            }
+            _ => format!("ajob {workspace} --scheduler {scheduler}{live} {action}"),
+        })
     }
 }
 
 fn quote(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
-    if !text.is_empty() && text.chars().all(plain) {
+    // zsh expands a leading `=` to the path of a command.
+    if !text.is_empty() && !text.starts_with('=') && text.chars().all(plain) {
         return text.into();
     }
     format!("'{}'", text.replace('\'', r"'\''"))
@@ -138,10 +144,17 @@ struct Row {
     next: Option<String>,
 }
 
-fn row(health: &Health, id: &str, found: &Diagnosis, call: &Invocation, now: u64) -> Row {
+fn row(
+    health: &Health,
+    id: &str,
+    found: &Diagnosis,
+    call: &Invocation,
+    now: u64,
+    columns: Option<usize>,
+) -> Row {
     let next = |action: String| {
         let open = !health.unfinished;
-        open.then(|| call.command(&action)).flatten()
+        open.then(|| call.command(&action, columns)).flatten()
     };
     let row = |marker, state, detail: &str, next| Row {
         marker,
@@ -150,6 +163,11 @@ fn row(health: &Health, id: &str, found: &Diagnosis, call: &Invocation, now: u64
         next,
     };
     if let Some(reason) = health.drift.get(id) {
+        // The entry of the unfinished change stands where this job's would.
+        if health.unfinished && id == "workspace" && reason == UNFINISHED {
+            let detail = "not checked, a change is unfinished";
+            return row(MarkerName::Pending, "deferred", detail, None);
+        }
         // Only this reason means that a declared job was never installed.
         if found.inventory == Inventory::Unregistered
             && reason == "missing, duplicate or mismatched unit"
@@ -203,13 +221,11 @@ fn build(
     let diagnosis = health.diagnosis.as_ref().unwrap_or(&empty);
     let rows: Vec<_> = diagnosis
         .iter()
-        .map(|(id, found)| (id, found, row(health, id, found, call, now)))
+        .map(|(id, found)| (id, found, row(health, id, found, call, now, columns)))
         .collect();
     // Drift of the workspace itself or its guard belongs to no job. A job may
     // also be named `workspace`, so an unfinished change is listed by its flag.
-    let unfinished = health
-        .unfinished
-        .then_some("unfinished change, review rollback");
+    let unfinished = health.unfinished.then_some(UNFINISHED);
     let shared: Vec<_> = unfinished
         .iter()
         .map(|reason| ("workspace", *reason))
@@ -253,7 +269,7 @@ fn build(
         out.bullet(MarkerName::Fail, &format!("{id}: {reason}"), false);
         if health.unfinished
             && *id == "workspace"
-            && let Some(command) = call.command("rollback")
+            && let Some(command) = call.command("rollback", columns)
         {
             suggest(&mut out, &command, columns, ascii);
         }
@@ -284,11 +300,13 @@ fn build(
                     _ => Role::Hint,
                 };
                 let due = found.fire.due_at;
+                let due = due.map_or(String::new(), |at| ago(now.saturating_sub(at)));
+                // `-` alone is an empty cell in a table.
+                let id = if *id == "-" { "'-'" } else { id.as_str() };
                 vec![
-                    id.as_str().into(),
+                    Span::role(id, Role::Accent).into(),
                     Span::role(row.state, role).into(),
-                    due.map_or(String::new(), |at| ago(now.saturating_sub(at)))
-                        .into(),
+                    Span::role(due, Role::Hint).into(),
                     row.detail.clone().into(),
                 ]
             })
