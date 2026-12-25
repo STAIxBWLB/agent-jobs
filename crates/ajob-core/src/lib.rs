@@ -39,6 +39,9 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn lock(root: &Path) -> Result<Self> {
+        // The directory lock guarantees one runner per job. std cannot open a
+        // directory on Windows, so refuse there instead of running unlocked.
+        ensure!(!cfg!(windows), "workspaces are not supported on Windows");
         let root = root
             .canonicalize()
             .context("open the workspace directory")?;
@@ -106,5 +109,36 @@ impl Workspace {
                 Err(e) => Err(e.into()),
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations_parse_without_a_workspace() {
+        let jobs: Jobs =
+            serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
+        let text = toml::to_string(&jobs).unwrap();
+        let again: Jobs = toml::from_str(&text).unwrap();
+        assert_eq!(digest(&again).unwrap(), digest(&jobs).unwrap());
+    }
+
+    #[test]
+    fn a_workspace_is_refused_and_left_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("jobs.toml");
+        fs::write(&file, "schema = 2").unwrap();
+        for root in [temp.path().to_path_buf(), temp.path().join("missing")] {
+            let error = Workspace::lock(&root).err().unwrap();
+            assert_eq!(error.to_string(), "workspaces are not supported on Windows");
+        }
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(names, [file.clone()]);
+        assert_eq!(fs::read_to_string(file).unwrap(), "schema = 2");
     }
 }

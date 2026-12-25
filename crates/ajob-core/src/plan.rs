@@ -981,5 +981,6 @@ impl Snapshot {
     }
 }
 
-#[cfg(test)]
+// Every test here needs a workspace.
+#[cfg(all(test, unix))]
 mod tests;

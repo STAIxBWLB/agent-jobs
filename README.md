@@ -200,4 +200,6 @@ Automatic rollback and recovery refuse **every import journal without versioned 
 
 ## Scope
 
+Jobs run on macOS and Linux. On Windows only `ajob-core` is built and tested: declarations and schedules work there, and opening a workspace is refused.
+
 The test fixture in `tests/fixtures/jobs.json` uses schema 2. Calendar reconciliation, live migration and retirement of the previous implementation remain separate decisions.

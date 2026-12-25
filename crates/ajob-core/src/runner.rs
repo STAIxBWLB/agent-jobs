@@ -702,6 +702,7 @@ fn settle_interruptions(rows: &mut [Receipt]) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn live_or_unknown_child_prevents_settlement_even_with_an_exit_timestamp() {
         let jobs: Jobs =
@@ -727,6 +728,7 @@ mod tests {
         assert!(!r.blocks_change());
     }
 
+    #[cfg(unix)]
     #[test]
     fn running_write_failure_still_attempts_terminal_publication() {
         let mut jobs: Jobs =
