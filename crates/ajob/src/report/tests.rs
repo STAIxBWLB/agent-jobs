@@ -1,0 +1,201 @@
+use super::*;
+use ajob_core::{Fire, Outcome, Source, Verification};
+use staix_cli_output::cell_width;
+
+const NOW: u64 = 1_800_000_000;
+const HOUR: u64 = 3600;
+
+fn found(
+    inventory: Inventory,
+    fire: Option<(u64, Option<Outcome>)>,
+    state: Verified,
+    reason: &'static str,
+) -> Diagnosis {
+    Diagnosis {
+        inventory,
+        fire: Fire {
+            due_at: fire.map(|(hours, _)| NOW - hours * HOUR),
+            outcome: fire.and_then(|(_, outcome)| outcome),
+            source: Some(Source::Calendar),
+            run_id: None,
+        },
+        verification: Verification {
+            state,
+            reason,
+            verification_outcome: None,
+        },
+    }
+}
+
+/// One job in every state that the report distinguishes.
+fn every_state() -> Health {
+    use Inventory::*;
+    let mut health = Health::default();
+    let mut all = std::collections::BTreeMap::new();
+    let ok = "scheduled run succeeded for the due fire";
+    let none = "no scheduled receipt";
+    let exited = Some((2, Some(Outcome::Exited)));
+    for (id, state, diagnosis) in [
+        (
+            "a-ok",
+            "healthy",
+            found(Aligned, exited, Verified::Verified, ok),
+        ),
+        (
+            "b-unknown",
+            "healthy",
+            found(Aligned, Some((0, None)), Verified::Unknown, none),
+        ),
+        (
+            "c-warned",
+            "healthy",
+            found(
+                Aligned,
+                Some((50, Some(Outcome::TimedOut))),
+                Verified::Failed,
+                "scheduled run did not succeed",
+            ),
+        ),
+        (
+            "d-failed",
+            "successful run required",
+            found(Aligned, Some((30, None)), Verified::Unknown, none),
+        ),
+    ] {
+        health.confirmed.insert(id.into(), state);
+        all.insert(id.into(), diagnosis);
+    }
+    for (id, reason, inventory) in [
+        ("e-drift", "registration file differs", Drift),
+        (
+            "f-new",
+            "missing, duplicate or mismatched unit",
+            Unregistered,
+        ),
+    ] {
+        health.drift.insert(id.into(), reason.into());
+        all.insert(id.into(), found(inventory, exited, Verified::Verified, ok));
+    }
+    let undeclared = "no current declaration";
+    for (id, reason) in [("g-legacy", "awaiting import"), ("h-off", "disabled")] {
+        health.deferred.insert(id.into(), reason);
+        all.insert(
+            id.into(),
+            found(Unregistered, None, Verified::Unknown, undeclared),
+        );
+    }
+    health.drift.insert(
+        "guard".into(),
+        "missing or mismatched workspace guard".into(),
+    );
+    health.diagnosis = Some(all);
+    health
+}
+
+fn call(workspace: &str) -> Invocation<'_> {
+    Invocation {
+        workspace: Path::new(workspace),
+        scheduler: "launchd",
+        live: true,
+        doctor: true,
+    }
+}
+
+fn text(health: &Health, call: &Invocation, columns: Option<usize>, ascii: bool) -> String {
+    let lines = build(health, call, NOW, columns, ascii).and_then(|r| r.render(false));
+    lines.unwrap().join("\n")
+}
+
+#[test]
+fn golden_report() {
+    let health = every_state();
+    assert!(!health.healthy());
+    let plain = text(&health, &call("/w"), Some(80), false);
+    assert_eq!(plain, include_str!("golden.txt").trim_end_matches('\n'));
+    let color = build(&health, &call("/w"), NOW, Some(80), false)
+        .and_then(|r| r.render(true))
+        .unwrap()
+        .join("\n");
+    let expected = include_str!("golden-color.txt").trim_end_matches('\n');
+    assert_eq!(color.replace('\x1b', "<ESC>"), expected);
+    let ascii = text(&health, &call("/w"), Some(80), true);
+    assert!(ascii.is_ascii(), "{ascii}");
+    assert_eq!(
+        text(&health, &call("/w"), None, false).lines().next(),
+        plain.lines().next()
+    );
+}
+
+#[test]
+fn summary_shows_failures_exactly_when_doctor_fails() {
+    let mut health = every_state();
+    health.drift.clear();
+    health.confirmed.remove("d-failed");
+    let all = health.diagnosis.as_mut().unwrap();
+    all.retain(|id, _| !["d-failed", "e-drift", "f-new"].contains(&id.as_str()));
+    assert!(health.healthy());
+    let passing = text(&health, &call("/w"), Some(80), true);
+    let summary = passing.lines().last().unwrap();
+    assert!(!summary.contains("failed"), "{summary}");
+    assert!(summary.contains("1 warning") && summary.contains("1 unknown"));
+
+    // Drift that belongs to no job still counts.
+    let guard = "missing or mismatched workspace guard";
+    health.drift.insert("guard".into(), guard.into());
+    let failing = text(&health, &call("/w"), Some(80), true);
+    assert!(failing.lines().last().unwrap().contains("1 failed"));
+
+    let status = Invocation {
+        doctor: false,
+        ..call("/w")
+    };
+    let view = text(&health, &status, Some(80), true);
+    assert!(!view.lines().last().unwrap().contains("1 failed"));
+}
+
+#[test]
+fn an_unfinished_change_offers_only_the_rollback_preview() {
+    let mut health = every_state();
+    let reason = "unfinished change, review rollback";
+    health.drift.insert("workspace".into(), reason.into());
+    let shown = text(&health, &call("/w"), None, true);
+    let next: Vec<_> = shown.lines().filter(|l| l.contains("->")).collect();
+    assert_eq!(next.len(), 1, "{shown}");
+    assert!(next[0].ends_with("ajob --workspace /w --scheduler launchd --live rollback"));
+}
+
+#[test]
+fn eighty_columns_hold_long_paths_and_reasons() {
+    let mut health = every_state();
+    let long = "cannot read the registration file of this job because ".repeat(4);
+    health.drift.insert("e-drift".into(), long);
+    // Longer than the terminal, but no single argument is.
+    let path = format!("/{}", "directory with spaces/".repeat(6));
+    let shown = text(&health, &call(&path), Some(80), false);
+    let argument = quote(&path);
+    for line in shown.lines() {
+        assert!(cell_width(line) <= 80 || line.contains(&argument), "{line}");
+    }
+    let short = text(&health, &call("/Users/person/workspace"), Some(80), false);
+    assert!(short.lines().all(|l| cell_width(l) <= 80), "{short}");
+}
+
+#[test]
+fn suggested_commands_quote_the_workspace() {
+    assert_eq!(quote("/a/b-c_1.d"), "/a/b-c_1.d");
+    assert_eq!(quote("/it's here"), r"'/it'\''s here'");
+    assert_eq!(quote("/a;$(id)"), "'/a;$(id)'");
+}
+
+#[test]
+fn a_command_line_that_does_not_parse_still_sets_the_color() {
+    let color = |line: &str| {
+        let args: Vec<_> = line.split(' ').map(Into::into).collect();
+        Color::requested(&args)
+    };
+    assert!(matches!(color("ajob nope --color=never"), Color::Never));
+    assert!(matches!(color("ajob --color always nope"), Color::Always));
+    for line in ["ajob nope", "ajob --color", "ajob --color=loud"] {
+        assert!(matches!(color(line), Color::Auto), "{line}");
+    }
+}

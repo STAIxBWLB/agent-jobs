@@ -1,10 +1,11 @@
 mod host;
 mod launchd;
+mod report;
 mod systemd;
 
 use ajob_core::{Action, Job, Renderer, Source, Unit, Workspace, execute, tick};
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
 use std::{path::PathBuf, process::ExitCode};
 
@@ -19,6 +20,12 @@ struct Cli {
     /// Use the selected platform's user scheduler instead of simulation.
     #[arg(long, global = true)]
     live: bool,
+    /// Print JSON. Every command except `status` and `doctor` always does.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Color the report and errors. JSON is never colored.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: report::Color,
     #[command(subcommand)]
     command: Command,
 }
@@ -86,7 +93,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct Health {
-    /// Add inventory, due fire and verification for each job
+    /// With --json, add inventory, due fire and verification for each job
     #[arg(long)]
     diagnose: bool,
 }
@@ -110,8 +117,79 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<ExitCode> {
-    let cli = Cli::parse();
+impl Command {
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Install(_) => "install",
+            Command::Start(_) => "start",
+            Command::Import { .. } => "import",
+            Command::Rollback { .. } => "rollback",
+            Command::Run { .. } => "run",
+            Command::Exec { .. } => "exec",
+            Command::Next { .. } => "next",
+            Command::Supervise { .. } => "supervise",
+            Command::Tick => "tick",
+            Command::Status(_) => "status",
+            Command::Doctor(_) => "doctor",
+        }
+    }
+}
+
+/// A usage error: the message, the usage line, where to read more, exit 2.
+fn usage(error: &clap::Error, color: report::Color) -> ExitCode {
+    let text = error.render().to_string();
+    let (message, usage) = match text.find("Usage: ") {
+        Some(at) => (&text[..at], text[at..].lines().next().unwrap_or_default()),
+        None => (
+            text.split("\n\nFor more information")
+                .next()
+                .unwrap_or(&text),
+            "Usage: ajob [OPTIONS] <COMMAND>",
+        ),
+    };
+    let message = match error.kind() {
+        // clap renders the whole help text here.
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => "a command is required",
+        _ => message.trim().trim_start_matches("error: "),
+    };
+    // The subcommand words of `Usage: ajob import maru [OPTIONS]`.
+    let topic: String = usage
+        .split(' ')
+        .skip(2)
+        .take_while(|word| word.starts_with(|c: char| c.is_ascii_lowercase()))
+        .map(|word| format!(" {word}"))
+        .collect();
+    report::error("invalid arguments", message, color);
+    eprintln!("{usage}\nRun 'ajob help{topic}' for details.");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => {
+            let args: Vec<_> = std::env::args_os().collect();
+            return usage(&error, report::Color::requested(&args));
+        }
+        // --help and --version
+        Err(error) => error.exit(),
+    };
+    let (color, name) = (cli.color, cli.command.name());
+    let Some(root) = cli.workspace.clone() else {
+        let error = Cli::command().error(
+            ErrorKind::MissingRequiredArgument,
+            "specify --workspace for the simulation",
+        );
+        return usage(&error, color);
+    };
+    run(cli, root).unwrap_or_else(|error| {
+        report::error(name, &format!("{error:#}"), color);
+        ExitCode::FAILURE
+    })
+}
+
+fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
+    let color = cli.color;
     let adapter = Adapter {
         scheduler: cli.scheduler,
         live: cli.live,
@@ -125,9 +203,6 @@ fn main() -> Result<ExitCode> {
             "live scheduler unsupported on this platform"
         );
     }
-    let root = cli
-        .workspace
-        .ok_or_else(|| anyhow::anyhow!("specify --workspace for the simulation"))?;
     let agent = ["CODEX_THREAD_ID", "CLAUDECODE", "AGENT_HUB_PEER"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -175,7 +250,10 @@ fn main() -> Result<ExitCode> {
             let receipt = execute(&root, &adapter, id, source)?;
             print(&receipt)?;
             if let Some(guidance) = receipt.guidance {
-                eprintln!("{id}: {guidance}");
+                report::error(id, guidance, color);
+            } else if !receipt.ok() {
+                let why = format!("run failed, see receipt {}", receipt.run_id);
+                report::error(id, &why, color);
             }
             receipt.ok()
         }
@@ -196,19 +274,18 @@ fn main() -> Result<ExitCode> {
                     Ok(receipt) => {
                         if !receipt.ok() {
                             if let Some(guidance) = receipt.guidance {
-                                eprintln!("{}: {guidance}", job.id);
+                                report::error(&job.id, guidance, color);
                             } else {
-                                eprintln!(
-                                    "{}: recovery failed, see receipt {}",
-                                    job.id, receipt.run_id
-                                );
+                                let why =
+                                    format!("recovery failed, see receipt {}", receipt.run_id);
+                                report::error(&job.id, &why, color);
                             }
                             ok = false;
                         }
                         receipts.push(receipt);
                     }
                     Err(error) => {
-                        eprintln!("{}: {error}", job.id);
+                        report::error(&job.id, &error.to_string(), color);
                         ok = false;
                     }
                 }
@@ -218,13 +295,27 @@ fn main() -> Result<ExitCode> {
         }
         Command::Status(ref health) | Command::Doctor(ref health) => {
             let workspace = Workspace::lock(&root)?;
-            let report = if health.diagnose {
+            let doctor = matches!(cli.command, Command::Doctor(_));
+            let report = if health.diagnose || !cli.json {
                 workspace.diagnose(&adapter)?
             } else {
                 workspace.status(&adapter)?
             };
-            print(&report)?;
-            matches!(cli.command, Command::Status(_)) || report.healthy()
+            if cli.json {
+                print(&report)?;
+            } else {
+                let call = report::Invocation {
+                    workspace: &root,
+                    scheduler: match cli.scheduler {
+                        Scheduler::Launchd => "launchd",
+                        Scheduler::Systemd => "systemd",
+                    },
+                    live: cli.live,
+                    doctor,
+                };
+                report::print(&report, &call, color)?;
+            }
+            !doctor || report.healthy()
         }
     };
     Ok(if ok {

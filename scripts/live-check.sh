@@ -107,7 +107,7 @@ def calendar():
                 assert row["source"] == "calendar" and row["scheduledFireAt"] == due, row
                 assert row["processOutcome"] == "exited" and row["exitCode"] == 0, row
                 assert (root / "marker").read_text() == "ran\n"
-                report = json.loads(run(*cli, "doctor").stdout)
+                report = json.loads(run(*cli, "--json", "doctor").stdout)
                 assert report["confirmed"]["probe"] == "healthy", report
                 return
         time.sleep(2)

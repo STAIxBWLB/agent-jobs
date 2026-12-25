@@ -1,0 +1,41 @@
+{
+  "confirmed": {},
+  "deferred": {
+    "calendar-sync": "calendar reconciliation pending",
+    "paused": "disabled or retired",
+    "sample": "awaiting import"
+  },
+  "drift": {},
+  "diagnosis": {
+    "calendar-sync": {
+      "inventory": "unregistered",
+      "fire": {
+        "outcome": "unknown"
+      },
+      "verification": {
+        "state": "unknown",
+        "reason": "no current declaration"
+      }
+    },
+    "paused": {
+      "inventory": "unregistered",
+      "fire": {
+        "outcome": "unknown"
+      },
+      "verification": {
+        "state": "unknown",
+        "reason": "no current declaration"
+      }
+    },
+    "sample": {
+      "inventory": "unregistered",
+      "fire": {
+        "outcome": "unknown"
+      },
+      "verification": {
+        "state": "unknown",
+        "reason": "no current declaration"
+      }
+    }
+  }
+}

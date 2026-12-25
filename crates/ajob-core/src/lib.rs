@@ -39,8 +39,9 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn lock(root: &Path) -> Result<Self> {
-        // The directory lock guarantees one runner per job. std cannot open a
-        // directory on Windows, so refuse there instead of running unlocked.
+        // The directory lock guarantees one runner per job. A plain `File::open`
+        // cannot open a directory on Windows, so refuse there instead of
+        // running unlocked.
         ensure!(!cfg!(windows), "workspaces are not supported on Windows");
         let root = root
             .canonicalize()

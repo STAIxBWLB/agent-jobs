@@ -67,6 +67,7 @@ impl Fixture {
         command
             .arg("--workspace")
             .arg(self.root())
+            .arg("--json")
             .args(args)
             .env("HOME", self.root().canonicalize().unwrap().join("home"))
             .env("WORKSPACE_CONFIG", "inherited")
@@ -168,6 +169,7 @@ mod history;
 mod install;
 mod interruption;
 mod migration;
+mod output;
 mod recovery;
 mod rollback;
 mod steps;

@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 plist = "1"
 
 libc = "0.2"
+staix-cli-output = { git = "https://github.com/STAIxBWLB/cli-output.git", tag = "v0.1.7" }
 tempfile.workspace = true
 
 [dev-dependencies]
