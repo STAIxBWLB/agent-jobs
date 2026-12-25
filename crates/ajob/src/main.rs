@@ -80,8 +80,15 @@ enum Command {
         id: String,
     },
     Tick,
-    Status,
-    Doctor,
+    Status(Health),
+    Doctor(Health),
+}
+
+#[derive(clap::Args)]
+struct Health {
+    /// Add inventory, due fire and verification for each job
+    #[arg(long)]
+    diagnose: bool,
 }
 
 #[derive(Subcommand)]
@@ -209,10 +216,15 @@ fn main() -> Result<ExitCode> {
             print(&receipts)?;
             ok
         }
-        Command::Status | Command::Doctor => {
-            let report = Workspace::lock(&root)?.status(&adapter)?;
+        Command::Status(ref health) | Command::Doctor(ref health) => {
+            let workspace = Workspace::lock(&root)?;
+            let report = if health.diagnose {
+                workspace.diagnose(&adapter)?
+            } else {
+                workspace.status(&adapter)?
+            };
             print(&report)?;
-            matches!(cli.command, Command::Status) || report.healthy()
+            matches!(cli.command, Command::Status(_)) || report.healthy()
         }
     };
     Ok(if ok {
