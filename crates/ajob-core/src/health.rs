@@ -287,7 +287,12 @@ impl Workspace {
             for id in ids {
                 let inventory = if aligned.contains(&id) {
                     Inventory::Aligned
-                } else if report.drift.contains_key(&id) {
+                } else if state
+                    .scheduler
+                    .for_id(&id)
+                    .iter()
+                    .any(|u| u.owner == Owner::Ajob)
+                {
                     Inventory::Drift
                 } else {
                     Inventory::Unregistered
