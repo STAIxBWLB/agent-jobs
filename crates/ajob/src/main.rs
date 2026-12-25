@@ -1,5 +1,6 @@
 mod host;
 mod launchd;
+mod mcp;
 mod report;
 mod systemd;
 
@@ -54,6 +55,23 @@ impl Cli {
 enum Scheduler {
     Launchd,
     Systemd,
+}
+
+impl Scheduler {
+    fn name(self) -> &'static str {
+        match self {
+            Scheduler::Launchd => "launchd",
+            Scheduler::Systemd => "systemd",
+        }
+    }
+
+    /// This platform can run it.
+    fn native(self) -> bool {
+        match self {
+            Scheduler::Launchd => cfg!(target_os = "macos"),
+            Scheduler::Systemd => cfg!(target_os = "linux"),
+        }
+    }
 }
 
 struct Adapter {
@@ -125,6 +143,16 @@ enum Command {
     #[command(after_help = "Example: ajob --workspace . doctor\n         \
                             ajob --workspace . doctor --json --diagnose")]
     Doctor(Health),
+    /// Describe this release to Agent Suite. Needs no workspace.
+    #[command(after_help = "Example: ajob manifest --json")]
+    Manifest,
+    /// Serve read-only MCP tools on stdin and stdout.
+    ///
+    /// Without --workspace it serves the directory it starts in.
+    ///
+    /// The workspace says whether it is live or simulated. --live is refused.
+    #[command(after_help = "Example: ajob --workspace . mcp")]
+    Mcp,
 }
 
 #[derive(clap::Args)]
@@ -168,6 +196,8 @@ impl Command {
             Command::Tick => "tick",
             Command::Status(_) => "status",
             Command::Doctor(_) => "doctor",
+            Command::Manifest => "manifest",
+            Command::Mcp => "mcp",
         }
     }
 }
@@ -248,8 +278,14 @@ fn main() -> ExitCode {
         }
     };
     let (style, name) = (cli.style(), cli.command.name());
-    let Some(root) = cli.workspace.clone() else {
-        return refuse("specify --workspace", &command_usage(&args), style);
+    if cli.live && matches!(cli.command, Command::Mcp) {
+        let reason = "mcp reads the mode from the workspace, remove --live";
+        return refuse(reason, &command_usage(&args), style);
+    }
+    let root = match (&cli.workspace, &cli.command) {
+        (Some(root), _) => root.clone(),
+        (None, Command::Manifest | Command::Mcp) => ".".into(),
+        (None, _) => return refuse("specify --workspace", &command_usage(&args), style),
     };
     run(cli, root).unwrap_or_else(|error| {
         report::error(name, &format!("{error:#}"), style);
@@ -279,10 +315,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
     };
     if cli.live {
         anyhow::ensure!(
-            match cli.scheduler {
-                Scheduler::Launchd => cfg!(target_os = "macos"),
-                Scheduler::Systemd => cfg!(target_os = "linux"),
-            },
+            cli.scheduler.native(),
             "live scheduler unsupported on this platform"
         );
     }
@@ -373,10 +406,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             let doctor = matches!(cli.command, Command::Doctor(_));
             let call = report::Invocation {
                 workspace: &root,
-                scheduler: match cli.scheduler {
-                    Scheduler::Launchd => "launchd",
-                    Scheduler::Systemd => "systemd",
-                },
+                scheduler: cli.scheduler.name(),
                 live: cli.live,
                 doctor,
             };
@@ -400,6 +430,14 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 report::print(&report, &call, style)?;
             }
             !doctor || report.healthy()
+        }
+        Command::Manifest => {
+            print(&mcp::manifest())?;
+            true
+        }
+        Command::Mcp => {
+            mcp::run(&root, cli.scheduler)?;
+            true
         }
     };
     Ok(if ok {

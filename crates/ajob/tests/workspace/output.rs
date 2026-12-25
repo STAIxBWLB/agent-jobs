@@ -273,6 +273,8 @@ fn help_fits_eighty_columns() {
         "tick",
         "status",
         "doctor",
+        "manifest",
+        "mcp",
     ] {
         for flag in ["-h", "--help"] {
             let args: Vec<_> = command.split_whitespace().chain([flag]).collect();

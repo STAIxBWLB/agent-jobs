@@ -112,7 +112,7 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `ajob` as an opt-in, binary-only release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. The Suite manifest, MCP server and console dashboard are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `ajob` as an opt-in, binary-only release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. `ajob manifest --json` describes a release to Suite. Suite registration of the MCP server and the console dashboard are separate work.
 
 ### Cut a release
 
@@ -153,6 +153,27 @@ Live mode excludes Maru imports, external registrations and simulation-only heal
 - Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. ajob 0.3.0 and earlier print this JSON without the flag.
 - `--color=always` or `--color=never` overrides `NO_COLOR`, `FORCE_COLOR` and `CLICOLOR`. By default only a terminal gets color. JSON is never colored. Without a UTF-8 locale, or with `--ascii`, markers are ASCII.
 - `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2.
+
+## Query from an agent
+
+`ajob mcp` serves three read-only MCP tools on stdin and stdout. Register it with `--workspace`, or start it in the workspace directory:
+
+```sh
+ajob --workspace /absolute/workspace mcp
+```
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `ajob_status` | none | The object of `status --diagnose --json` |
+| `ajob_next` | `id`, optional `after` (Unix seconds) and `count` (1 to 100, default 5) | The next calendar occurrences of one job |
+| `ajob_receipts` | `id` | The latest 20 receipts of one job, newest first, without process identities |
+
+- Each result also names the `mode` (`live` or `simulated`) and `scheduler`. Both come from the workspace at each call, so `--live` is refused. `--scheduler` only selects what a simulated workspace is compared with.
+- No tool changes the workspace or a registration, or starts a job. A live `ajob_status` queries the host scheduler.
+- Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by a pointer to `ajob doctor`.
+- The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later.
+- Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
+- If the workspace directory is moved or replaced by a link, calls are refused until the server is restarted.
 
 ## Migrate synthetic schedules
 

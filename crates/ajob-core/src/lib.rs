@@ -18,9 +18,10 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -37,8 +38,46 @@ pub struct Workspace {
     interrupt_after: std::cell::Cell<usize>,
 }
 
+/// `Workspace::lock_within` ran out of time.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("workspace busy")
+    }
+}
+
+impl std::error::Error for Busy {}
+
 impl Workspace {
     pub fn lock(root: &Path) -> Result<Self> {
+        Self::open(root, |lock| {
+            lock.lock().context("cannot lock the workspace")
+        })
+    }
+
+    /// Like `lock`, but fails with `Busy` when another process keeps the lock
+    /// for longer than `wait`.
+    pub fn lock_within(root: &Path, wait: Duration) -> Result<Self> {
+        let start = Instant::now();
+        Self::open(root, |lock| {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => return Ok(()),
+                    Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(TryLockError::WouldBlock) => return Err(Busy.into()),
+                    Err(TryLockError::Error(error)) => {
+                        return Err(error).context("cannot lock the workspace");
+                    }
+                }
+            }
+        })
+    }
+
+    fn open(root: &Path, acquire: impl FnOnce(&File) -> Result<()>) -> Result<Self> {
         // The directory lock guarantees one runner per job. A plain `File::open`
         // cannot open a directory on Windows, so refuse there instead of
         // running unlocked.
@@ -48,7 +87,7 @@ impl Workspace {
             .context("open the workspace directory")?;
         ensure!(root.is_dir(), "workspace must be a directory");
         let lock = File::open(&root)?;
-        lock.lock().context("cannot lock the workspace")?;
+        acquire(&lock)?;
         for name in [".ajob", ".maru", ".maru/jobs-state"] {
             ensure!(
                 !root.join(name).is_symlink(),

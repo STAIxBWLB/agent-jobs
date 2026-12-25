@@ -617,3 +617,57 @@ fn repeated_diagnosis_only_queries_the_host() {
     assert_eq!(found["inventory"], "drift");
     assert_eq!(found["verification"]["state"], "verified");
 }
+
+#[test]
+fn the_mcp_server_follows_the_inventory_and_only_queries_the_manager() {
+    let f = fixture();
+    // No mode or scheduler is given. The inventory decides for each call.
+    let mut server = mcp::Session::open(&f, &mut cmd(&f, &["mcp"]));
+    f.put(SCHEDULER, json!({"units":[]}));
+    let status = server.call("ajob_status", json!({}));
+    assert_eq!(status["mode"], "simulated");
+    assert!(!f.root().join("trace").exists());
+
+    fs::remove_file(f.root().join(SCHEDULER)).unwrap();
+    apply(&f, "install");
+    let durable = f.durable();
+    let mutations = f.read("mutations");
+    fs::remove_file(f.root().join("trace")).unwrap();
+    let status = server.call("ajob_status", json!({}));
+    assert_eq!(
+        status["confirmed"],
+        json!({"explicit":"successful run required"})
+    );
+    for (tool, arguments) in [
+        ("ajob_status", json!({})),
+        ("ajob_next", json!({"id":"explicit"})),
+        ("ajob_receipts", json!({"id":"explicit"})),
+    ] {
+        let result = server.call(tool, arguments);
+        assert_eq!(result["mode"], "live");
+        assert_eq!(result["scheduler"], BACKEND);
+    }
+    let queries = f.read("trace");
+    assert!(!queries.is_empty());
+    for query in queries.lines() {
+        assert!(
+            ["print ", "--user is-active ", "--user is-enabled "]
+                .iter()
+                .any(|allowed| query.starts_with(allowed)),
+            "{query}"
+        );
+    }
+    assert_eq!(f.durable(), durable);
+    assert_eq!(f.read("mutations"), mutations);
+
+    // The manager's own words can name anything, so they stay in `ajob doctor`.
+    for name in ["launchctl", "systemctl"] {
+        let script = format!("#!/bin/sh\necho \"$ROOT {SECRET}\" >&2\nexit 42\n");
+        fs::write(f.root().join("bin").join(name), script).unwrap();
+    }
+    let status = server.call("ajob_status", json!({}));
+    let reason = "cannot check the registration, see ajob doctor";
+    assert_eq!(status["drift"]["explicit"], reason);
+    assert_eq!(status["drift"]["guard"], reason);
+    server.close();
+}

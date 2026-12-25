@@ -168,14 +168,15 @@ mod diagnosis;
 mod history;
 mod install;
 mod interruption;
+mod mcp;
 mod migration;
 mod output;
 mod recovery;
 mod rollback;
 mod steps;
 
-/// A cooperating legacy writer in a second process. It holds the named
-/// `.maru/jobs-state` locks until dropped, synchronized through pipes, not sleeps.
+/// A cooperating process that holds locks until dropped, synchronized through
+/// pipes, not sleeps.
 struct Holder(std::process::Child);
 
 const HOLDER_TEST: &str = "lock_holder_process";
@@ -199,19 +200,10 @@ fn lock_holder_process() {
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
 }
 
-impl Fixture {
-    fn hold(&self, locks: &[&str]) -> Holder {
+impl Holder {
+    fn start(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Self {
         use std::io::Read;
-        let paths = std::env::join_paths(locks.iter().map(|l| {
-            let path = self.root().join(format!(".maru/jobs-state/{l}.lock"));
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .unwrap();
-            path
-        }))
-        .unwrap();
+        let paths = std::env::join_paths(paths).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", HOLDER_TEST, "--nocapture", "--test-threads=1"])
             .env("AJOB_TEST_HOLD", paths)
@@ -227,6 +219,27 @@ impl Fixture {
             seen.push(byte[0]);
         }
         Holder(child)
+    }
+}
+
+impl Fixture {
+    /// Hold the named `.maru/jobs-state` locks like a legacy writer.
+    fn hold(&self, locks: &[&str]) -> Holder {
+        let paths = locks.iter().map(|l| {
+            let path = self.root().join(format!(".maru/jobs-state/{l}.lock"));
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            path
+        });
+        Holder::start(paths)
+    }
+
+    /// Hold the workspace like another ajob process.
+    fn hold_workspace(&self) -> Holder {
+        Holder::start([self.root().to_path_buf()])
     }
 
     fn lock_files(&self) -> Vec<String> {
