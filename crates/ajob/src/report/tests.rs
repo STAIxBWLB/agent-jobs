@@ -199,3 +199,16 @@ fn a_command_line_that_does_not_parse_still_sets_the_color() {
         assert!(matches!(color(line), Color::Auto), "{line}");
     }
 }
+
+#[test]
+fn only_a_terminal_marks_the_error_line() {
+    let plain = "ajob: status: no such file";
+    let text = |tty, colored| error_text("status", "no such file", tty, colored);
+    assert_eq!(text(false, false), plain);
+    assert_eq!(text(false, true), plain);
+    // The marker follows the test environment's locale.
+    let marked = text(true, false);
+    assert!(marked.ends_with(plain) && marked.len() > plain.len());
+    let colored = text(true, true);
+    assert!(colored.starts_with("\x1b[1;31m") && colored.ends_with(&format!("\x1b[0m{plain}")));
+}

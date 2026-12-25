@@ -280,20 +280,22 @@ pub fn print(health: &Health, call: &Invocation, color: Color) -> anyhow::Result
 /// a command to copy.
 pub fn error(what: &str, why: &str, color: Color) {
     let tty = stderr().is_terminal();
+    let colored = color.enabled(&stream_env(tty, variable));
+    eprintln!("{}", error_text(what, why, tty, colored));
+}
+
+/// Only a terminal gets the marker, and the marker is the only colored part.
+fn error_text(what: &str, why: &str, tty: bool, colored: bool) -> String {
     let options = ErrorOptions {
         next: None,
         tty,
         ascii: ascii_markers(variable, false),
     };
-    let colored = color.enabled(&stream_env(tty, variable));
     let lines = error_spans("ajob", what, why, &options, None).and_then(|lines| {
         let paint = |line: &Vec<Span>| paint(line, colored, &Default::default());
         lines.iter().map(paint).collect::<Result<Vec<_>, _>>()
     });
-    match lines {
-        Ok(lines) => eprintln!("{}", lines.join("\n")),
-        Err(_) => eprintln!("ajob: {what}: {why}"),
-    }
+    lines.map_or_else(|_| format!("ajob: {what}: {why}"), |lines| lines.join("\n"))
 }
 
 #[cfg(test)]

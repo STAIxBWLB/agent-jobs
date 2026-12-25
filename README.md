@@ -150,9 +150,9 @@ Live mode excludes Maru imports, external registrations and simulation-only heal
 | `failed` | Drift, or no matching evidence of a successful run |
 | `deferred` | Not managed by ajob yet, or disabled. Not counted in the summary |
 
-- Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. Before 0.4, `status` and `doctor` printed this JSON by default.
+- Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. ajob 0.3.0 and earlier print this JSON without the flag.
 - `--color=always` or `--color=never` overrides `NO_COLOR`, `FORCE_COLOR` and `CLICOLOR`. By default only a terminal gets color. JSON is never colored. Without a UTF-8 locale the report uses ASCII markers.
-- `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. An invalid command line exits 2.
+- `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2.
 
 ## Migrate synthetic schedules
 
