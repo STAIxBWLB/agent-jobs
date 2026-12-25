@@ -158,10 +158,83 @@ fn an_unfinished_change_offers_only_the_rollback_preview() {
     let mut health = every_state();
     let reason = "unfinished change, review rollback";
     health.drift.insert("workspace".into(), reason.into());
+    health.unfinished = true;
+    let rollback = |health: &Health| {
+        let shown = text(health, &call("/w"), None, true);
+        assert!(shown.contains(&format!("workspace: {reason}")), "{shown}");
+        let next: Vec<_> = shown.lines().filter(|l| l.contains("->")).collect();
+        assert_eq!(next.len(), 1, "{shown}");
+        assert!(next[0].ends_with("ajob --workspace /w --scheduler launchd --live rollback"));
+    };
+    rollback(&health);
+
+    // A job may have the same ID, with a reason of its own or without one.
+    let job = || found(Inventory::Drift, None, Verified::Unknown, "none");
+    let all = health.diagnosis.as_mut().unwrap();
+    all.insert("workspace".into(), job());
+    rollback(&health);
+    let own = "registration file differs";
+    health.drift.insert("workspace".into(), own.into());
+    rollback(&health);
+
+    // Its drift alone is not an unfinished change.
+    health.unfinished = false;
     let shown = text(&health, &call("/w"), None, true);
-    let next: Vec<_> = shown.lines().filter(|l| l.contains("->")).collect();
-    assert_eq!(next.len(), 1, "{shown}");
-    assert!(next[0].ends_with("ajob --workspace /w --scheduler launchd --live rollback"));
+    assert!(shown.contains(&format!("workspace: {own}")), "{shown}");
+    assert!(shown.contains("install --id f-new") && shown.contains("--id g-legacy"));
+    assert!(!shown.contains("rollback"), "{shown}");
+}
+
+#[test]
+fn doctor_says_when_it_checked_nothing() {
+    let last = |health: &Health| {
+        let shown = text(health, &call("/w"), Some(80), true);
+        shown.lines().last().unwrap().to_owned()
+    };
+    let mut health = Health {
+        diagnosis: Some(Default::default()),
+        ..Default::default()
+    };
+    assert_eq!(last(&health), "No jobs checked");
+    // A deferred job is not a checked job.
+    health.deferred.insert("h-off".into(), "disabled");
+    let off = found(Inventory::Unregistered, None, Verified::Unknown, "none");
+    let all = health.diagnosis.as_mut().unwrap();
+    all.insert("h-off".into(), off);
+    assert!(health.healthy());
+    assert_eq!(last(&health), "No jobs checked");
+}
+
+#[test]
+fn a_long_job_id_stays_on_one_table_line() {
+    let mut health = every_state();
+    let id = "a-very-long-job-id-of-more-than-32-cells";
+    let reason = "registration file differs";
+    let drift = found(Inventory::Drift, None, Verified::Unknown, "none");
+    health.drift.insert(id.into(), reason.into());
+    health.diagnosis.as_mut().unwrap().insert(id.into(), drift);
+    let shown = text(&health, &call("/w"), Some(80), true);
+    assert!(shown.contains(&format!("{id}: {reason}")), "{shown}");
+    let (_, table) = shown.split_once("Jobs").unwrap();
+    let mut rows = table.lines().filter(|l| l.contains("a-very"));
+    let row = rows.next().unwrap();
+    assert!(
+        row.contains("...  failed") && rows.next().is_none(),
+        "{shown}"
+    );
+    assert!(!table.contains("cells"), "{shown}");
+}
+
+#[test]
+fn a_suggested_command_fits_the_width_when_its_path_does() {
+    let health = every_state();
+    for cells in [40, 71, 72, 73, 78] {
+        let path = format!("/{}", "w".repeat(cells - 1));
+        let shown = text(&health, &call(&path), Some(80), false);
+        let (_, steps) = shown.split_once("Attention").unwrap();
+        assert!(steps.contains(&path), "{shown}");
+        assert!(steps.lines().all(|l| cell_width(l) <= 80), "{shown}");
+    }
 }
 
 #[test]
@@ -185,6 +258,10 @@ fn suggested_commands_quote_the_workspace() {
     assert_eq!(quote("/a/b-c_1.d"), "/a/b-c_1.d");
     assert_eq!(quote("/it's here"), r"'/it'\''s here'");
     assert_eq!(quote("/a;$(id)"), "'/a;$(id)'");
+    // A leading hyphen would read as an option.
+    assert_eq!(option("--id", "daily"), "--id daily");
+    assert_eq!(option("--id", "-daily"), "--id=-daily");
+    assert_eq!(option("--workspace", "-my team"), "--workspace='-my team'");
 }
 
 #[test]

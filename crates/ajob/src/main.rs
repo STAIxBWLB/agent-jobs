@@ -3,11 +3,11 @@ mod launchd;
 mod report;
 mod systemd;
 
-use ajob_core::{Action, Job, Renderer, Source, Unit, Workspace, execute, tick};
+use ajob_core::{Action, Job, Receipt, Renderer, Source, Unit, Workspace, execute, tick};
 use anyhow::Result;
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
-use std::{path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version)]
@@ -79,8 +79,8 @@ enum Command {
         id: String,
         #[arg(long)]
         after: u64,
-        #[arg(long, default_value_t = 5)]
-        count: usize,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=100))]
+        count: u8,
     },
     #[command(hide = true)]
     Supervise {
@@ -135,16 +135,37 @@ impl Command {
     }
 }
 
+/// The usage line of the command that `args` names, as far as they parse.
+fn command_usage(args: &[OsString]) -> String {
+    // Set before the command is built, or the subcommands do not inherit it.
+    let parsed = Cli::command().ignore_errors(true);
+    let matches = parsed.try_get_matches_from(args).ok();
+    let mut command = Cli::command();
+    command.build();
+    let mut found = matches.as_ref().and_then(|m| m.subcommand());
+    while let Some((name, matches)) = found {
+        let Some(next) = command.find_subcommand(name) else {
+            break;
+        };
+        command = next.clone();
+        found = matches.subcommand();
+    }
+    command.render_usage().to_string()
+}
+
 /// A usage error: the message, the usage line, where to read more, exit 2.
-fn usage(error: &clap::Error, color: report::Color) -> ExitCode {
+fn usage(error: &clap::Error, args: &[OsString], color: report::Color) -> ExitCode {
     let text = error.render().to_string();
     let (message, usage) = match text.find("Usage: ") {
-        Some(at) => (&text[..at], text[at..].lines().next().unwrap_or_default()),
+        Some(at) => {
+            let line = text[at..].lines().next().unwrap_or_default();
+            (&text[..at], line.to_owned())
+        }
         None => (
             text.split("\n\nFor more information")
                 .next()
                 .unwrap_or(&text),
-            "Usage: ajob [OPTIONS] <COMMAND>",
+            command_usage(args),
         ),
     };
     let message = match error.kind() {
@@ -165,12 +186,15 @@ fn usage(error: &clap::Error, color: report::Color) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let args: Vec<_> = std::env::args_os().collect();
+    let color = report::Color::requested(&args);
+    let mut command = Cli::command().color(color.help());
+    let parsed = command.try_get_matches_from_mut(&args).and_then(|matches| {
+        Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))
+    });
+    let cli = match parsed {
         Ok(cli) => cli,
-        Err(error) if error.use_stderr() => {
-            let args: Vec<_> = std::env::args_os().collect();
-            return usage(&error, report::Color::requested(&args));
-        }
+        Err(error) if error.use_stderr() => return usage(&error, &args, color),
         // --help and --version
         Err(error) => error.exit(),
     };
@@ -180,12 +204,26 @@ fn main() -> ExitCode {
             ErrorKind::MissingRequiredArgument,
             "specify --workspace for the simulation",
         );
-        return usage(&error, color);
+        return usage(&error, &args, color);
     };
     run(cli, root).unwrap_or_else(|error| {
         report::error(name, &format!("{error:#}"), color);
         ExitCode::FAILURE
     })
+}
+
+/// Say on stderr why this request did not succeed.
+fn explain(id: &str, what: &str, receipt: &Receipt, color: report::Color) {
+    let why = match receipt.guidance {
+        Some(guidance) => guidance.into(),
+        None if receipt.executed() => format!("{what} failed, see receipt {}", receipt.run_id),
+        // A disabled, duplicate or overlapping request started nothing.
+        None => {
+            let outcome = report::spelled(Some(receipt.process_outcome));
+            format!("{what} outcome {outcome}, see receipt {}", receipt.run_id)
+        }
+    };
+    report::error(id, &why, color);
 }
 
 fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
@@ -249,18 +287,15 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             };
             let receipt = execute(&root, &adapter, id, source)?;
             print(&receipt)?;
-            if let Some(guidance) = receipt.guidance {
-                report::error(id, guidance, color);
-            } else if !receipt.ok() {
-                let why = format!("run failed, see receipt {}", receipt.run_id);
-                report::error(id, &why, color);
+            if receipt.guidance.is_some() || !receipt.ok() {
+                explain(id, "run", &receipt, color);
             }
             receipt.ok()
         }
         Command::Next { id, after, count } => {
             let workspace = Workspace::lock(&root)?;
             workspace.check_mode(&adapter)?;
-            print(&workspace.next_runs(&id, after, count)?)?;
+            print(&workspace.next_runs(&id, after, count.into())?)?;
             true
         }
         Command::Supervise { id } => {
@@ -273,19 +308,13 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 match job.result {
                     Ok(receipt) => {
                         if !receipt.ok() {
-                            if let Some(guidance) = receipt.guidance {
-                                report::error(&job.id, guidance, color);
-                            } else {
-                                let why =
-                                    format!("recovery failed, see receipt {}", receipt.run_id);
-                                report::error(&job.id, &why, color);
-                            }
+                            explain(&job.id, "recovery", &receipt, color);
                             ok = false;
                         }
                         receipts.push(receipt);
                     }
                     Err(error) => {
-                        report::error(&job.id, &error.to_string(), color);
+                        report::error(&job.id, &format!("{error:#}"), color);
                         ok = false;
                     }
                 }

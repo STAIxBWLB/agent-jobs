@@ -64,7 +64,16 @@ fn the_report_follows_color_locale_and_width() {
     assert!(view.contains("install --id explicit"), "{view}");
     assert!(!view.contains("1 failed"));
     assert!(check.trim_end().ends_with("1 failed"), "{check}");
-    assert_eq!(run(&["status", "--diagnose"], &[]).1, view);
+    // The calls can fall on both sides of a minute.
+    let ages = |view: &str| -> Vec<String> {
+        let words = view.split_whitespace().filter(|word| {
+            let digits = word.trim_end_matches(['m', 'h', 'd']);
+            digits == *word || digits.parse::<u64>().is_err()
+        });
+        words.map(str::to_owned).collect()
+    };
+    let diagnosed = run(&["status", "--diagnose"], &[]).1;
+    assert_eq!(ages(&diagnosed), ages(&view));
 
     let colored = |args, env| run(args, env).1.contains('\x1b');
     assert!(!colored(&["doctor"], &[]));
@@ -116,11 +125,104 @@ fn usage_errors_exit_2_and_failures_exit_1() {
         assert!(out.status.success() && out.stderr.is_empty(), "{args:?}");
     }
 
+    // clap leaves the usage line out of these errors.
+    for (args, topic) in [
+        (vec!["next", "demo", "--after", "yesterday"], "next"),
+        (vec!["import", "maru", "--color=loud"], "import maru"),
+    ] {
+        let out = human(&f, &args).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains(&format!("\nUsage: ajob {topic} ")), "{err}");
+        assert!(err.contains(&format!("'ajob help {topic}'")), "{err}");
+    }
+    let f = standalone("/usr/bin/true");
+    for (count, code) in [("0", 2), ("1", 0), ("100", 0), ("101", 2)] {
+        let args = [
+            "next",
+            "explicit",
+            "--after",
+            "1800000000",
+            "--count",
+            count,
+        ];
+        let out = human(&f, &args).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{count}: {err}");
+    }
+
     f.write(SCHEDULER, "broken");
     let out = human(&f, &["doctor"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).starts_with("ajob: doctor: "));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn help_follows_the_color_option() {
+    let f = Fixture::new();
+    let colored = |args: &[&str], name: &str| {
+        let out = human(&f, args).env(name, "1").output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{args:?}");
+        text(&out.stdout).contains('\x1b')
+    };
+    assert!(colored(&["--color=always", "status", "--help"], "NO_COLOR"));
+    let never = ["--color=never", "status", "--help"];
+    assert!(!colored(&never, "CLICOLOR_FORCE"));
+    assert!(!colored(&["status", "--help"], "NO_COLOR"));
+}
+
+#[test]
+fn a_suggested_command_with_leading_hyphens_parses() {
+    let f = standalone("/usr/bin/true");
+    let jobs = fs::read_to_string(f.root().join(JOBS)).unwrap();
+    f.write(JOBS, &jobs.replace("\"explicit\"", "\"-daily\""));
+    let workspace = f.root().join("-team");
+    std::os::unix::fs::symlink(".", &workspace).unwrap();
+    let ajob = |args: &[&str]| {
+        let mut command = Command::new(AJOB);
+        let command = command.current_dir(f.root()).args(args);
+        let out = command.env("COLUMNS", "200").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout).to_owned()
+    };
+    let shown = ajob(&["--workspace=-team", "status"]);
+    let step = shown.split_once("ajob --workspace").unwrap().1;
+    let step = format!("--workspace{}", step.lines().next().unwrap());
+    assert!(step.ends_with("install --id=-daily"), "{shown}");
+    let plan = ajob(&step.split(' ').collect::<Vec<_>>());
+    assert!(plan.contains("\"applied\": false"), "{plan}");
+}
+
+#[test]
+fn an_unfinished_change_suggests_the_rollback_preview() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    let mut history = f.json(".ajob/recovery.json");
+    history[0]["applied"] = json!(false);
+    f.put(".ajob/recovery.json", history);
+    let out = human(&f, &["status"]).output().unwrap();
+    let view = text(&out.stdout);
+    assert!(view.contains("workspace: unfinished change"), "{view}");
+    assert!(view.contains("--scheduler launchd rollback\n"), "{view}");
+}
+
+#[test]
+fn a_request_that_started_nothing_is_not_a_failed_run() {
+    let f = standalone("/usr/bin/true");
+    f.apply(&["install"]);
+    let jobs = fs::read_to_string(f.root().join(JOBS)).unwrap();
+    f.write(JOBS, &jobs.replace("[[jobs]]", "[[jobs]]\nenabled = false"));
+    let out = human(&f, &["run", "explicit"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "ajob: explicit: run outcome disabled, see receipt {}\n",
+            receipt["runId"].as_str().unwrap()
+        )
+    );
 }
 
 #[test]

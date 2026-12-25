@@ -1,9 +1,9 @@
 //! The human view of `status` and `doctor`, and the `ajob: ` error lines.
-use ajob_core::{Diagnosis, Inventory, Report as Health, Verified};
+use ajob_core::{Diagnosis, Inventory, Outcome, Report as Health, Verified};
 use staix_cli_output::{
     ColorEnv, Counts, ErrorOptions, KvOptions, MarkerName, Report, ReportOptions, Role, Span,
-    TableCell, TableOptions, ascii_markers, error_spans, paint, resolve_color, stream_env,
-    stream_width,
+    TableCell, TableOptions, ascii_markers, cell_width, error_spans, paint, resolve_color,
+    stream_env, stream_width,
 };
 use std::{
     io::{IsTerminal, stderr, stdout},
@@ -31,6 +31,13 @@ impl Color {
         value
             .and_then(|value| clap::ValueEnum::from_str(value, false).ok())
             .unwrap_or(Color::Auto)
+    }
+    /// The same decision for the help text, which clap prints to stdout.
+    pub fn help(self) -> clap::ColorChoice {
+        match self.enabled(&stream_env(stdout().is_terminal(), variable)) {
+            true => clap::ColorChoice::Always,
+            false => clap::ColorChoice::Never,
+        }
     }
     fn enabled(self, env: &ColorEnv) -> bool {
         let flag = match self {
@@ -71,8 +78,8 @@ impl Invocation<'_> {
     fn command(&self, action: &str) -> Option<String> {
         let live = if self.live { " --live" } else { "" };
         Some(format!(
-            "ajob --workspace {} --scheduler {}{live} {action}",
-            quote(self.workspace.to_str()?),
+            "ajob {} --scheduler {}{live} {action}",
+            option("--workspace", self.workspace.to_str()?),
             self.scheduler
         ))
     }
@@ -84,6 +91,19 @@ fn quote(text: &str) -> String {
         return text.into();
     }
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// A value that starts with `-` must be attached, or it reads as an option.
+fn option(name: &str, value: &str) -> String {
+    let separator = if value.starts_with('-') { '=' } else { ' ' };
+    format!("{name}{separator}{}", quote(value))
+}
+
+/// The JSON spelling, so both views name an outcome the same way.
+pub fn spelled(outcome: Option<Outcome>) -> String {
+    let value = serde_json::to_value(outcome).ok();
+    let name = value.as_ref().and_then(|value| value.as_str());
+    name.unwrap_or("unknown").into()
 }
 
 fn ago(seconds: u64) -> String {
@@ -102,11 +122,7 @@ fn fire_problem(found: &Diagnosis, now: u64) -> Option<(MarkerName, String)> {
         Verified::Failed => MarkerName::Warn,
         Verified::Unknown => MarkerName::Unknown,
     };
-    // The JSON spelling, so both views name an outcome the same way.
-    let outcome = serde_json::to_value(&found.fire)
-        .ok()
-        .and_then(|fire| fire["outcome"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".into());
+    let outcome = spelled(found.fire.outcome);
     let reason = found.verification.reason;
     let when = ago(now.saturating_sub(due));
     Some((
@@ -123,8 +139,10 @@ struct Row {
 }
 
 fn row(health: &Health, id: &str, found: &Diagnosis, call: &Invocation, now: u64) -> Row {
-    let blocked = health.drift.contains_key("workspace");
-    let next = |action: String| (!blocked).then(|| call.command(&action)).flatten();
+    let next = |action: String| {
+        let open = !health.unfinished;
+        open.then(|| call.command(&action)).flatten()
+    };
     let row = |marker, state, detail: &str, next| Row {
         marker,
         state,
@@ -136,14 +154,14 @@ fn row(health: &Health, id: &str, found: &Diagnosis, call: &Invocation, now: u64
         if found.inventory == Inventory::Unregistered
             && reason == "missing, duplicate or mismatched unit"
         {
-            let install = next(format!("install --id {id}"));
+            let install = next(format!("install {}", option("--id", id)));
             return row(MarkerName::Fail, "failed", "not registered", install);
         }
         return row(MarkerName::Fail, "failed", reason, None);
     }
     if let Some(reason) = health.deferred.get(id) {
         let import = (*reason == "awaiting import")
-            .then(|| next(format!("import maru --id {id}")))
+            .then(|| next(format!("import maru {}", option("--id", id))))
             .flatten();
         return row(MarkerName::Pending, "deferred", reason, import);
     }
@@ -156,6 +174,21 @@ fn row(health: &Health, id: &str, found: &Diagnosis, call: &Invocation, now: u64
         Some(reason) => row(MarkerName::Fail, "failed", reason, None),
         None => row(MarkerName::Unknown, "unknown", "not reported", None),
     }
+}
+
+/// A next step. The library indents the continuation lines of a long command;
+/// give up as much of that indent as a long argument needs.
+fn suggest(out: &mut Report, command: &str, columns: Option<usize>, ascii: bool) {
+    let mut step = Report::new(columns, ascii, ReportOptions::default());
+    step.next(command);
+    let mut lines = step.lines().to_vec();
+    for line in lines.iter_mut().skip(1) {
+        let width: usize = line.iter().map(|span| cell_width(&span.text)).sum();
+        let over = width.saturating_sub(columns.unwrap_or(width));
+        let indent = &mut line[0].text;
+        indent.truncate(indent.len().saturating_sub(over));
+    }
+    out.append(&lines);
 }
 
 /// `health` must come from `Workspace::diagnose`.
@@ -172,11 +205,22 @@ fn build(
         .iter()
         .map(|(id, found)| (id, found, row(health, id, found, call, now)))
         .collect();
-    // Drift of the workspace itself or its guard belongs to no job.
-    let shared: Vec<_> = health
-        .drift
+    // Drift of the workspace itself or its guard belongs to no job. A job may
+    // also be named `workspace`, so an unfinished change is listed by its flag.
+    let unfinished = health
+        .unfinished
+        .then_some("unfinished change, review rollback");
+    let shared: Vec<_> = unfinished
         .iter()
-        .filter(|(id, _)| !diagnosis.contains_key(*id))
+        .map(|reason| ("workspace", *reason))
+        .chain(
+            health
+                .drift
+                .iter()
+                .map(|(id, reason)| (id.as_str(), reason.as_str()))
+                .filter(|(id, _)| !diagnosis.contains_key(*id))
+                .filter(|(id, _)| !(health.unfinished && *id == "workspace")),
+        )
         .collect();
 
     let mut out = Report::new(columns, ascii, ReportOptions::default());
@@ -207,10 +251,11 @@ fn build(
     }
     for (id, reason) in &shared {
         out.bullet(MarkerName::Fail, &format!("{id}: {reason}"), false);
-        if *id == "workspace"
+        if health.unfinished
+            && *id == "workspace"
             && let Some(command) = call.command("rollback")
         {
-            out.next(&command);
+            suggest(&mut out, &command, columns, ascii);
         }
     }
     for (id, found, row) in problems {
@@ -221,7 +266,7 @@ fn build(
             out.bullet(marker, &detail, true);
         }
         if let Some(command) = &row.next {
-            out.next(command);
+            suggest(&mut out, command, columns, ascii);
         }
     }
 
@@ -249,16 +294,27 @@ fn build(
             })
             .collect();
         let head = ["job", "state", "due", "detail"];
-        out.table(&head, &cells, None, &TableOptions::default())?;
+        // A long ID stays on one line. The JSON and the commands have all of it.
+        let options = TableOptions {
+            clip: true,
+            ..Default::default()
+        };
+        out.table(&head, &cells, None, &options)?;
     }
     if call.doctor {
         let count = |marker| rows.iter().filter(|(_, _, r)| r.marker == marker).count() as i64;
-        out.summary(&Counts {
+        let counts = Counts {
             failed: shared.len() as i64 + count(MarkerName::Fail),
             warnings: count(MarkerName::Warn),
             unknown: count(MarkerName::Unknown),
             ok: count(MarkerName::Ok),
-        });
+        };
+        if counts.failed + counts.warnings + counts.unknown + counts.ok == 0 {
+            // A summary of zeros prints nothing.
+            out.append(&[vec![], vec![Span::role("No jobs checked", Role::Hint)]]);
+        } else {
+            out.summary(&counts);
+        }
     }
     Ok(out)
 }

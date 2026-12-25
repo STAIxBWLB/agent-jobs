@@ -12,6 +12,10 @@ pub struct Report {
     pub drift: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<BTreeMap<String, Diagnosis>>,
+    /// `drift` files an unfinished change under `workspace`, which can also be
+    /// a job ID. Only this tells the two apart. Not part of the JSON.
+    #[serde(skip)]
+    pub unfinished: bool,
 }
 
 /// Three independent facts. None of them is derived from another.
@@ -165,6 +169,7 @@ impl Workspace {
         let mut report = Report::default();
         let states = self.states()?;
         if self.check_recovery().is_err() {
+            report.unfinished = true;
             report.drift.insert(
                 "workspace".into(),
                 "unfinished change, review rollback".into(),

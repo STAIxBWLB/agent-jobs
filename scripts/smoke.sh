@@ -34,8 +34,10 @@ apply install
 run --json run smoke > "$work/receipt"
 grep -q '"exitCode": 0' "$work/receipt"
 [ "$(cat "$work/result")" = ran ]
-run status | grep -q 'ajob Status'
-run --json status | grep -q '"confirmed": {'
+run status > "$work/status"
+grep -q 'ajob Status' "$work/status"
+run --json status > "$work/status"
+grep -q '"confirmed": {' "$work/status"
 apply rollback
 grep -Fq '"units": []' "$work/.ajob/scheduler.json"
 echo "Simulated install, run and rollback passed for ajob $version"
