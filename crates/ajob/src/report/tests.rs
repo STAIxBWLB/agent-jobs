@@ -252,6 +252,46 @@ fn a_suggested_command_fits_the_width_when_its_path_does() {
 }
 
 #[test]
+fn a_suggested_command_fits_the_width_with_a_long_id_and_path() {
+    for id in [70, 77, 78, 79].map(|cells| "j".repeat(cells)) {
+        for (first, cells) in [("/", 40), ("/", 78), ("/", 79), ("/", 80), ("-", 66)] {
+            let path = format!("{first}{}", "w".repeat(cells - 1));
+            let mut health = Health::default();
+            let new = found(Inventory::Unregistered, None, Verified::Unknown, "none");
+            let reason = "missing, duplicate or mismatched unit";
+            health.drift.insert(id.clone(), reason.into());
+            health.diagnosis = Some([(id.clone(), new)].into());
+            let shown = text(&health, &call(&path), Some(80), true);
+            let steps = shown.split("->").nth(1).unwrap();
+            let step = steps.split("\n\n").next().unwrap();
+            assert!(step.lines().all(|l| cell_width(l) <= 80), "{shown}");
+            // What a shell reads from the wrapped lines.
+            let script = step.trim_start().replacen("ajob", "printf '%s\\n'", 1);
+            let mut shell = std::process::Command::new("/bin/sh");
+            let out = shell.arg("-c").arg(&script).output().unwrap();
+            let words = String::from_utf8(out.stdout).unwrap();
+            let words: Vec<_> = words.lines().collect();
+            assert!(words.windows(2).any(|w| w == ["--id", &id]), "{script}");
+            let attached = format!("--workspace={path}");
+            let apart = words.windows(2).any(|w| w == ["--workspace", &path]);
+            assert!(apart || words.contains(&&*attached), "{script}");
+            assert_eq!(words.len(), if apart { 8 } else { 7 }, "{script}");
+        }
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_shown_gets_no_command() {
+    let health = every_state();
+    for path in ["/a\rb", "/a\nb", "/a\x1b[31mb", "/a\u{85}b"] {
+        assert!(call(path).command("rollback", None).is_none(), "{path:?}");
+        let shown = text(&health, &call(path), Some(80), true);
+        assert!(!shown.contains("->"), "{shown}");
+    }
+    assert!(call("/가 나").command("rollback", None).is_some());
+}
+
+#[test]
 fn eighty_columns_hold_long_paths_and_reasons() {
     let mut health = every_state();
     let long = "cannot read the registration file of this job because ".repeat(4);
@@ -296,12 +336,13 @@ fn a_command_line_that_does_not_parse_still_sets_the_color() {
 #[test]
 fn only_a_terminal_marks_the_error_line() {
     let plain = "ajob: status: no such file";
-    let text = |tty, colored| error_text("status", "no such file", tty, colored);
+    let text = |tty, colored| error_text("status", "no such file", tty, colored, false);
     assert_eq!(text(false, false), plain);
     assert_eq!(text(false, true), plain);
-    // The marker follows the test environment's locale.
     let marked = text(true, false);
-    assert!(marked.ends_with(plain) && marked.len() > plain.len());
+    assert!(marked.ends_with(plain) && !marked.is_ascii());
+    let ascii = error_text("status", "no such file", true, false, true);
+    assert!(ascii.ends_with(plain) && ascii.len() > plain.len() && ascii.is_ascii());
     let colored = text(true, true);
     assert!(colored.starts_with("\x1b[1;31m") && colored.ends_with(&format!("\x1b[0m{plain}")));
 }

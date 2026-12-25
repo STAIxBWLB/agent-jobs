@@ -91,6 +91,9 @@ fn the_report_follows_color_locale_and_width() {
     assert!(!view.is_ascii());
     let (_, narrow) = run(&["doctor"], &[("LANG", "C"), ("COLUMNS", "80")]);
     assert!(narrow.is_ascii(), "{narrow}");
+    assert!(run(&["doctor", "--ascii"], &[]).1.is_ascii());
+    let json = run(&["doctor", "--json"], &[]);
+    assert_eq!(run(&["doctor", "--json", "--ascii"], &[]), json);
     let root = f.root().to_str().unwrap();
     for line in narrow.lines() {
         assert!(line.len() <= 80 || line.contains(root), "{line}");
@@ -168,6 +171,20 @@ fn usage_errors_exit_2_and_failures_exit_1() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).starts_with("ajob: doctor: "));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn output_that_cannot_be_written_is_an_error() {
+    let f = Fixture::new();
+    for args in [&["status"][..], &["doctor"], &["status", "--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = human(&f, args).stdout(writer).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        let expected = format!("ajob: {}: cannot write to stdout: ", args[0]);
+        assert!(err.starts_with(&expected), "{args:?}: {err}");
+    }
 }
 
 #[test]

@@ -3,10 +3,10 @@ use ajob_core::{Diagnosis, Inventory, Outcome, Report as Health, UNFINISHED, Ver
 use staix_cli_output::{
     ColorEnv, Counts, ErrorOptions, KvOptions, MarkerName, Report, ReportOptions, Role, Span,
     TableCell, TableOptions, ascii_markers, cell_width, error_spans, paint, resolve_color,
-    stream_env, stream_width,
+    stream_env, stream_width, terminal_text,
 };
 use std::{
-    io::{IsTerminal, stderr, stdout},
+    io::{IsTerminal, Write, stderr, stdout},
     path::Path,
 };
 
@@ -17,9 +17,28 @@ pub enum Color {
     Never,
 }
 
-impl Color {
-    /// The `--color` value of a command line that did not parse.
+/// How the report and the errors look.
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub color: Color,
+    pub ascii: bool,
+}
+
+impl Style {
+    /// The style of a command line that did not parse.
     pub fn requested(args: &[std::ffi::OsString]) -> Self {
+        Style {
+            color: Color::requested(args),
+            ascii: args.iter().any(|arg| arg == "--ascii"),
+        }
+    }
+    fn ascii(self) -> bool {
+        ascii_markers(variable, self.ascii)
+    }
+}
+
+impl Color {
+    fn requested(args: &[std::ffi::OsString]) -> Self {
         let value = args.iter().enumerate().rev().find_map(|(i, arg)| {
             let arg = arg.to_str()?;
             match arg.strip_prefix("--color=") {
@@ -74,16 +93,23 @@ pub struct Invocation<'a> {
 }
 
 impl Invocation<'_> {
-    /// A complete command, or nothing when the path cannot be written as text.
+    /// A complete command, or nothing when the path cannot be shown as it is.
     pub fn command(&self, action: &str, columns: Option<usize>) -> Option<String> {
         let live = if self.live { " --live" } else { "" };
-        let workspace = option("--workspace", self.workspace.to_str()?);
+        let path = self.workspace.to_str()?;
+        // The renderer drops control characters, so the command would name
+        // another path.
+        if path.contains('\n') || terminal_text(path, false) != path {
+            return None;
+        }
+        let workspace = option("--workspace", path);
         let scheduler = self.scheduler;
-        // A path that leaves no room for the ` \` of a continued line goes last.
+        // A path that leaves no room for the ` \` of a continued line goes last,
+        // with the short words between it and a long ID.
         let word = workspace.strip_prefix("--workspace ").unwrap_or(&workspace);
         Some(match columns {
             Some(columns) if cell_width(word) + 2 > columns => {
-                format!("ajob --scheduler {scheduler}{live} {action} {workspace}")
+                format!("ajob {action} --scheduler {scheduler}{live} {workspace}")
             }
             _ => format!("ajob {workspace} --scheduler {scheduler}{live} {action}"),
         })
@@ -205,6 +231,17 @@ fn suggest(out: &mut Report, command: &str, columns: Option<usize>, ascii: bool)
         let over = width.saturating_sub(columns.unwrap_or(width));
         let indent = &mut line[0].text;
         indent.truncate(indent.len().saturating_sub(over));
+    }
+    // An indented next line separates the words, so ` \` can lose its space.
+    for i in 1..lines.len() {
+        let width: usize = lines[i - 1].iter().map(|s| cell_width(&s.text)).sum();
+        let indented = lines[i][0].text.starts_with(' ');
+        let last = lines[i - 1].last_mut();
+        if let Some(span) = last.filter(|_| indented && columns.is_some_and(|c| width > c))
+            && let Some(word) = span.text.strip_suffix(" \\")
+        {
+            span.text = format!("{word}\\");
+        }
     }
     out.append(&lines);
 }
@@ -337,33 +374,40 @@ fn build(
     Ok(out)
 }
 
-pub fn print(health: &Health, call: &Invocation, color: Color) -> anyhow::Result<()> {
+/// A full disk or a closed pipe is an error to report, not a panic.
+pub fn write(text: &str) -> anyhow::Result<()> {
+    let mut out = stdout().lock();
+    writeln!(out, "{text}")
+        .and_then(|()| out.flush())
+        .map_err(|why| anyhow::anyhow!("cannot write to stdout: {why}"))
+}
+
+pub fn print(health: &Health, call: &Invocation, style: Style) -> anyhow::Result<()> {
     let tty = stdout().is_terminal();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let columns = stream_width(tty, terminal_columns(), variable);
-    let lines = build(health, call, now, columns, ascii_markers(variable, false))
-        .and_then(|report| report.render(color.enabled(&stream_env(tty, variable))))
+    let lines = build(health, call, now, columns, style.ascii())
+        .and_then(|report| report.render(style.color.enabled(&stream_env(tty, variable))))
         .map_err(|why| anyhow::anyhow!("cannot format the report, retry with --json: {why}"))?;
-    println!("{}", lines.join("\n"));
-    Ok(())
+    write(&lines.join("\n"))
 }
 
 /// `ajob: <what>: <why>` on stderr. Never wrapped, because the text can carry
 /// a command to copy.
-pub fn error(what: &str, why: &str, color: Color) {
+pub fn error(what: &str, why: &str, style: Style) {
     let tty = stderr().is_terminal();
-    let colored = color.enabled(&stream_env(tty, variable));
-    eprintln!("{}", error_text(what, why, tty, colored));
+    let colored = style.color.enabled(&stream_env(tty, variable));
+    eprintln!("{}", error_text(what, why, tty, colored, style.ascii()));
 }
 
 /// Only a terminal gets the marker, and the marker is the only colored part.
-fn error_text(what: &str, why: &str, tty: bool, colored: bool) -> String {
+fn error_text(what: &str, why: &str, tty: bool, colored: bool, ascii: bool) -> String {
     let options = ErrorOptions {
         next: None,
         tty,
-        ascii: ascii_markers(variable, false),
+        ascii,
     };
     let lines = error_spans("ajob", what, why, &options, None).and_then(|lines| {
         let paint = |line: &Vec<Span>| paint(line, colored, &Default::default());

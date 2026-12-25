@@ -34,8 +34,20 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value = "auto")]
     #[arg(value_name = "auto|always|never", hide_possible_values = true)]
     color: report::Color,
+    /// Use ASCII markers.
+    #[arg(long, global = true)]
+    ascii: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    fn style(&self) -> report::Style {
+        report::Style {
+            color: self.color,
+            ascii: self.ascii,
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -66,23 +78,32 @@ impl Renderer for Adapter {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview registering jobs, or register them with --confirm.
+    #[command(after_help = "Example: ajob --workspace . install --id backup")]
     Install(Selection),
+    /// Like install: preview, then register with --confirm.
+    #[command(after_help = "Example: ajob --workspace . start --id backup")]
     Start(Selection),
+    /// Take over jobs from another scheduler.
+    #[command(after_help = "Example: ajob --workspace . import maru --id backup")]
     Import {
         #[command(subcommand)]
         source: Import,
     },
+    /// Preview undoing the latest change, or undo it with --confirm.
+    #[command(after_help = "Example: ajob --workspace . rollback")]
     Rollback {
         #[arg(long)]
         confirm: Option<String>,
     },
-    Run {
-        id: String,
-    },
-    Exec {
-        id: String,
-    },
+    /// Run a job now, as a manual request.
+    #[command(after_help = "Example: ajob --workspace . run backup")]
+    Run { id: String },
+    /// Run a job for its due fire, as a registered timer does.
+    #[command(after_help = "Example: ajob --workspace . exec backup")]
+    Exec { id: String },
     /// Calendar occurrences strictly after a Unix timestamp, in seconds.
+    #[command(after_help = "Example: ajob --workspace . next backup --after 1800000000")]
     Next {
         id: String,
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=LAST_INSTANT))]
@@ -91,11 +112,17 @@ enum Command {
         count: u8,
     },
     #[command(hide = true)]
-    Supervise {
-        id: String,
-    },
+    Supervise { id: String },
+    /// Run the jobs whose scheduled fire was missed.
+    #[command(after_help = "Example: ajob --workspace . tick")]
     Tick,
+    /// Report the state of every job. Exits 0 whatever it finds.
+    #[command(after_help = "Example: ajob --workspace . status\n         \
+                            ajob --workspace . status --json")]
     Status(Health),
+    /// Check every job and sum up. Exits 1 when a job failed.
+    #[command(after_help = "Example: ajob --workspace . doctor\n         \
+                            ajob --workspace . doctor --json --diagnose")]
     Doctor(Health),
 }
 
@@ -108,6 +135,8 @@ struct Health {
 
 #[derive(Subcommand)]
 enum Import {
+    /// Preview taking over Maru jobs, or do it with --confirm.
+    #[command(after_help = "Example: ajob --workspace . import maru --id backup")]
     Maru(Selection),
 }
 
@@ -121,8 +150,7 @@ struct Selection {
 }
 
 fn print(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    report::write(&serde_json::to_string_pretty(value)?)
 }
 
 impl Command {
@@ -162,7 +190,7 @@ fn command_usage(args: &[OsString]) -> String {
 }
 
 /// A usage error: the message, the usage line, where to read more, exit 2.
-fn usage(error: &clap::Error, args: &[OsString], color: report::Color) -> ExitCode {
+fn usage(error: &clap::Error, args: &[OsString], style: report::Style) -> ExitCode {
     let text = error.render().to_string();
     let (message, usage) = match text.find("Usage: ") {
         Some(at) => {
@@ -181,10 +209,10 @@ fn usage(error: &clap::Error, args: &[OsString], color: report::Color) -> ExitCo
         ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => "a command is required",
         _ => message.trim().trim_start_matches("error: "),
     };
-    refuse(message, &usage, color)
+    refuse(message, &usage, style)
 }
 
-fn refuse(message: &str, usage: &str, color: report::Color) -> ExitCode {
+fn refuse(message: &str, usage: &str, style: report::Style) -> ExitCode {
     // The subcommand words of `Usage: ajob import maru [OPTIONS]`.
     let topic: String = usage
         .split(' ')
@@ -192,36 +220,36 @@ fn refuse(message: &str, usage: &str, color: report::Color) -> ExitCode {
         .take_while(|word| word.starts_with(|c: char| c.is_ascii_lowercase()))
         .map(|word| format!(" {word}"))
         .collect();
-    report::error("invalid arguments", message, color);
+    report::error("invalid arguments", message, style);
     eprintln!("{usage}\nRun 'ajob help{topic}' for details.");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
-    let color = report::Color::requested(&args);
-    let mut command = Cli::command().color(color.help());
+    let style = report::Style::requested(&args);
+    let mut command = Cli::command().color(style.color.help());
     let parsed = command.try_get_matches_from_mut(&args).and_then(|matches| {
         Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))
     });
     let cli = match parsed {
         Ok(cli) => cli,
-        Err(error) if error.use_stderr() => return usage(&error, &args, color),
+        Err(error) if error.use_stderr() => return usage(&error, &args, style),
         // --help and --version
         Err(error) => error.exit(),
     };
-    let (color, name) = (cli.color, cli.command.name());
+    let (style, name) = (cli.style(), cli.command.name());
     let Some(root) = cli.workspace.clone() else {
-        return refuse("specify --workspace", &command_usage(&args), color);
+        return refuse("specify --workspace", &command_usage(&args), style);
     };
     run(cli, root).unwrap_or_else(|error| {
-        report::error(name, &format!("{error:#}"), color);
+        report::error(name, &format!("{error:#}"), style);
         ExitCode::FAILURE
     })
 }
 
 /// Say on stderr why this request did not succeed.
-fn explain(id: &str, what: &str, receipt: &Receipt, color: report::Color) {
+fn explain(id: &str, what: &str, receipt: &Receipt, style: report::Style) {
     let why = match receipt.guidance {
         Some(guidance) => guidance.into(),
         None if receipt.executed() => format!("{what} failed, see receipt {}", receipt.run_id),
@@ -231,11 +259,11 @@ fn explain(id: &str, what: &str, receipt: &Receipt, color: report::Color) {
             format!("{what} outcome {outcome}, see receipt {}", receipt.run_id)
         }
     };
-    report::error(id, &why, color);
+    report::error(id, &why, style);
 }
 
 fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
-    let color = cli.color;
+    let style = cli.style();
     let adapter = Adapter {
         scheduler: cli.scheduler,
         live: cli.live,
@@ -296,7 +324,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             let receipt = execute(&root, &adapter, id, source)?;
             print(&receipt)?;
             if receipt.guidance.is_some() || !receipt.ok() {
-                explain(id, "run", &receipt, color);
+                explain(id, "run", &receipt, style);
             }
             receipt.ok()
         }
@@ -316,13 +344,13 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 match job.result {
                     Ok(receipt) => {
                         if !receipt.ok() {
-                            explain(&job.id, "recovery", &receipt, color);
+                            explain(&job.id, "recovery", &receipt, style);
                             ok = false;
                         }
                         receipts.push(receipt);
                     }
                     Err(error) => {
-                        report::error(&job.id, &format!("{error:#}"), color);
+                        report::error(&job.id, &format!("{error:#}"), style);
                         ok = false;
                     }
                 }
@@ -359,7 +387,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             if cli.json {
                 print(&report)?;
             } else {
-                report::print(&report, &call, color)?;
+                report::print(&report, &call, style)?;
             }
             !doctor || report.healthy()
         }
@@ -369,4 +397,29 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_has_a_summary_and_examples_that_parse() {
+        let mut open = vec![Cli::command()];
+        while let Some(command) = open.pop() {
+            let nested = command.get_subcommands().filter(|c| !c.is_hide_set());
+            open.extend(nested.cloned());
+            let name = command.get_name();
+            assert!(command.get_about().is_some(), "{name}");
+            if name == "ajob" {
+                continue;
+            }
+            let help = command.get_after_help().expect(name).to_string();
+            for line in help.lines() {
+                let example = line.trim_start_matches("Example:").trim();
+                let parsed = Cli::try_parse_from(example.split(' '));
+                assert!(parsed.is_ok() && example.contains(name), "{example}");
+            }
+        }
+    }
 }
