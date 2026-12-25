@@ -34,6 +34,18 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - run: scripts/check.sh
 
+  windows-core:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.93.0 --profile minimal
+      - run: cargo +1.93.0 build --locked --jobs 2 -p ajob-core
+      - run: cargo +1.93.0 test --locked --jobs 2 -p ajob-core --lib -- --test-threads=2
+
   live:
     if: github.event_name == 'workflow_dispatch' && inputs.live
     strategy:

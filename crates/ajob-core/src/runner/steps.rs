@@ -274,7 +274,8 @@ pub(super) fn run_steps(
     finish(r, publish, writes, at)
 }
 
-#[cfg(test)]
+// Every test here needs a workspace.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
