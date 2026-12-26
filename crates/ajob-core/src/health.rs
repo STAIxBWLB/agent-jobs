@@ -91,6 +91,46 @@ pub enum Verified {
     Unknown,
 }
 
+/// One job for another program. An ID, numbers and fixed words, never a reason,
+/// which can carry the text of a host error.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub id: String,
+    pub inventory: Inventory,
+    pub due_at: Option<u64>,
+    #[serde(serialize_with = "outcome_or_unknown")]
+    pub outcome: Option<Outcome>,
+    pub verification: Verified,
+    pub next_at: Option<u64>,
+    pub failure: Option<Failure>,
+}
+
+/// The latest run that ended, when it did not succeed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    pub outcome: Outcome,
+    pub exit_code: Option<i32>,
+    pub finished_at: Option<u64>,
+}
+
+/// A run in progress and a request that started nothing decide nothing, so an
+/// earlier failure stays until a run succeeds.
+fn failure(rows: &[Receipt]) -> Option<Failure> {
+    let (last, finished_at) = rows.iter().rev().find_map(|row| {
+        let mut copy = row.clone();
+        copy.reconcile_owner();
+        (copy.executed() || copy.process_outcome == Outcome::Interrupted)
+            .then_some((copy, row.finished_at))
+    })?;
+    (!last.ok()).then_some(Failure {
+        outcome: last.process_outcome,
+        exit_code: last.exit_code,
+        finished_at,
+    })
+}
+
 fn diagnose(
     job: Option<&Job>,
     ledger: &runner::Ledger,
@@ -176,6 +216,35 @@ impl Workspace {
     /// The same report with a `diagnosis` for each job. Reads only.
     pub fn diagnose(&self, renderer: &impl Renderer) -> Result<Report> {
         self.report(renderer, Some(runner::now()))
+    }
+
+    /// The jobs that ajob declares or has registered. Reads only.
+    pub fn entries(&self, renderer: &impl Renderer) -> Result<Vec<Entry>> {
+        let at = runner::now();
+        let diagnosis = self.report(renderer, Some(at))?.diagnosis;
+        let state = self.snapshot()?;
+        let mut entries = Vec::new();
+        for (id, found) in diagnosis.unwrap_or_default() {
+            let job = state.jobs.get(&id);
+            let registered = found.inventory != Inventory::Unregistered;
+            if job.is_none() && !registered {
+                continue;
+            }
+            let active = job.filter(|job| job.enabled && !job.retired);
+            entries.push(Entry {
+                inventory: found.inventory,
+                due_at: found.fire.due_at,
+                outcome: found.fire.outcome,
+                verification: found.verification.state,
+                next_at: active.and_then(|job| job.schedule.next_runs(at, 1).ok()?.pop()),
+                // Without a registration the job is another owner's, or nobody's.
+                failure: active
+                    .filter(|_| registered)
+                    .and_then(|_| failure(state.ledger.rows(&id))),
+                id,
+            });
+        }
+        Ok(entries)
     }
 
     fn report(&self, renderer: &impl Renderer, diagnose_at: Option<u64>) -> Result<Report> {

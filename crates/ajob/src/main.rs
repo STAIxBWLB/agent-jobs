@@ -5,9 +5,9 @@ mod report;
 mod systemd;
 
 use ajob_core::{
-    Action, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
+    Action, Backend, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -79,6 +79,33 @@ impl Scheduler {
 struct Adapter {
     scheduler: Scheduler,
     live: bool,
+}
+
+impl Adapter {
+    /// The workspace says whether it is live or simulated.
+    fn of(workspace: &Workspace, simulated: Scheduler) -> Result<Self> {
+        let backend = workspace.backend()?;
+        Ok(Self {
+            scheduler: match backend {
+                Some(Backend::Launchd) => Scheduler::Launchd,
+                Some(Backend::Systemd) => Scheduler::Systemd,
+                None => simulated,
+            },
+            live: backend.is_some(),
+        })
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.live { "live" } else { "simulated" }
+    }
+
+    fn supported(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.live || self.scheduler.native(),
+            "live scheduler unsupported on this platform"
+        );
+        Ok(())
+    }
 }
 
 impl Renderer for Adapter {
@@ -157,6 +184,13 @@ enum Command {
     #[command(after_help = "Example: ajob --workspace . doctor\n         \
                             ajob --workspace . doctor --json --diagnose")]
     Doctor(Health),
+    /// List every job for another program, as JSON.
+    ///
+    /// Prints IDs, times and fixed words, never a reason or a path.
+    ///
+    /// The workspace says whether it is live or simulated. --live is refused.
+    #[command(after_help = "Example: ajob --workspace . jobs")]
+    Jobs,
     /// Describe this release to Agent Suite. Needs no workspace.
     #[command(after_help = "Example: ajob manifest --json")]
     Manifest,
@@ -211,6 +245,7 @@ impl Command {
             Command::Tick => "tick",
             Command::Status(_) => "status",
             Command::Doctor(_) => "doctor",
+            Command::Jobs => "jobs",
             Command::Manifest => "manifest",
             Command::Mcp => "mcp",
         }
@@ -293,9 +328,9 @@ fn main() -> ExitCode {
         }
     };
     let (style, name) = (cli.style(), cli.command.name());
-    if cli.live && matches!(cli.command, Command::Mcp) {
-        let reason = "mcp reads the mode from the workspace, remove --live";
-        return refuse(reason, &command_usage(&args), style);
+    if cli.live && matches!(cli.command, Command::Mcp | Command::Jobs) {
+        let reason = format!("{name} reads the mode from the workspace, remove --live");
+        return refuse(&reason, &command_usage(&args), style);
     }
     let root = match (&cli.workspace, &cli.command) {
         (Some(root), _) => root.clone(),
@@ -328,12 +363,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         scheduler: cli.scheduler,
         live: cli.live,
     };
-    if cli.live {
-        anyhow::ensure!(
-            cli.scheduler.native(),
-            "live scheduler unsupported on this platform"
-        );
-    }
+    adapter.supported()?;
     let agent = ["CODEX_THREAD_ID", "CLAUDECODE", "AGENT_HUB_PEER"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -453,6 +483,22 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 report::print(&report, &call, style)?;
             }
             !doctor || report.healthy()
+        }
+        Command::Jobs => {
+            let root = root
+                .canonicalize()
+                .context("open the workspace directory")?;
+            let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
+            // A directory that never had ajob has no jobs, which is no error.
+            let (mode, jobs) = if root.join(".ajob").try_exists()? {
+                let adapter = Adapter::of(&workspace, cli.scheduler)?;
+                adapter.supported()?;
+                (Some(adapter.mode()), workspace.entries(&adapter)?)
+            } else {
+                (None, Vec::new())
+            };
+            print(&serde_json::json!({"api":1, "mode":mode, "jobs":jobs}))?;
+            true
         }
         Command::Manifest => {
             print(&mcp::manifest())?;

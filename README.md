@@ -1,6 +1,6 @@
 # Agent Jobs
 
-ajob previews macOS LaunchAgents and Linux systemd user timers. Simulation is the default. Only `--live` uses the host scheduler, except that `ajob mcp` queries it for a live workspace. The runner executes local programs even in simulation, so use trusted fixtures.
+ajob previews macOS LaunchAgents and Linux systemd user timers. Simulation is the default. Only `--live` uses the host scheduler, except that `ajob mcp` and `ajob jobs` query it for a live workspace. The runner executes local programs even in simulation, so use trusted fixtures.
 
 ## Preview a Linux user timer
 
@@ -98,7 +98,7 @@ install -m 755 "$unpack/ajob" "$HOME/.local/bin/ajob"
 "$HOME/.local/bin/ajob" --version
 ```
 
-Keep the included `LICENSE` with the binary when redistributing it.
+Keep the included `LICENSE` with the binary when redistributing it. `console/plugin.ts` is the panel for Agent Console and runs the `ajob` beside its directory. The command line does not need it.
 
 ### Standalone from source
 
@@ -112,11 +112,11 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the console dashboard are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server and, after 0.4.0, the console panel. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the registration of the panel are separate work in Agent Suite.
 
 ### Cut a release
 
-1. Update the workspace version and lockfile together, and write `release-notes/v<version>.md`. The GitHub release starts with that file, so put a change that breaks scripts first. Without the file the release build fails. That PR runs the release build and smoke jobs for all four targets; review them before merging. For local checks, run `cargo fetch --locked`, `cargo build --locked --release --bin ajob` and `scripts/test-release.sh target/release/ajob`. These checks use synthetic CI and signing results. Packaging reads the linked crates' notices and the Rust standard library notice offline. When changing the toolchain, update the matching notice in `licenses/`.
+1. Update the workspace version, the lockfile and the version in `console/plugin.ts` together, and write `release-notes/v<version>.md`. The GitHub release starts with that file, so put a change that breaks scripts first. Without the file the release build fails. That PR runs the release build and smoke jobs for all four targets; review them before merging. For local checks, run `cargo fetch --locked`, `cargo build --locked --release --bin ajob` and `scripts/test-release.sh target/release/ajob`. These checks use synthetic CI and signing results. Packaging reads the linked crates' notices and the Rust standard library notice offline. When changing the toolchain, update the matching notice in `licenses/`.
 2. The release requires a successful `ci.yml` run on the same Git tree. PR CI tests the PR head. If `main` moved after PR CI, run `ci.yml` on the commit to be tagged first. After separate release approval, tag the reviewed commit with `v` followed by the workspace version and push that tag. A suffix such as `-rc.1` keeps the draft unpublished.
 3. Never move a release tag once pushed. The workflow builds and tests each archive, including offline Linux checks on glibc 2.17. It verifies the tested digests, attests the archives, uploads a draft and compares all eight downloaded files byte for byte. Retry a partial upload by rerunning the workflow for the same tag. It replaces matching draft assets and stops if the release is already published.
 4. Only a stable tag with both macOS binaries signed and notarized can publish automatically. Without Apple signing values, the notes explain why the release remains a draft. Partial signing configuration fails the build. Pull requests run read-only builds and smoke tests without signing.
@@ -237,6 +237,31 @@ Automatic rollback and recovery refuse **every import journal without versioned 
 1. Keep the original files and backups. Preserve the private journal and both runners' state and receipt files.
 2. Compare `.ajob/recovery.json`, `.ajob/state.json`, `.ajob/receipts.json` and the state and receipt histories in `.maru/jobs-state/` with the job's external effects. Check which scheduled fires actually completed.
 3. Verify which runner owns the job using the registrations and enabled flags. Reconcile discrepancies with the workspace owner before reactivating either runner. Never execute the payload to recreate evidence or bypass the guard.
+
+## List jobs for another program
+
+`ajob jobs` is for a program that shows jobs, such as the console panel. It always prints JSON:
+
+```sh
+ajob --workspace /absolute/workspace jobs
+```
+
+```json
+{"api": 1, "mode": "live", "jobs": [{
+  "id": "digest", "inventory": "aligned", "dueAt": 1798236000, "outcome": "exited",
+  "verification": "failed", "nextAt": 1798322400,
+  "failure": {"outcome": "exited", "exitCode": 1, "finishedAt": 1798236004}
+}]}
+```
+
+- Every value is an ID, a number or a fixed word. Reasons, paths, titles and commands are left out. Times are Unix seconds.
+- `inventory` is `aligned`, `drift` or `unregistered`. `dueAt`, `outcome` and `verification` describe the latest due fire, as `status --diagnose --json` does. `nextAt` is `null` for a disabled or retired job.
+- `failure` is the latest run that ended, scheduled or manual, when it did not succeed. An interrupted run counts. A run in progress and a request that started nothing do not, so a failure stays until a run succeeds. It is `null` for a job that is disabled, retired or not registered by ajob.
+- A job that waits for import from another owner is not listed. A directory without `.ajob` has no jobs and the mode `null`.
+- The mode comes from the workspace, so `--live` is refused. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. Releases up to 0.4.0 do not have the command and exit 2.
+- Run it from the same `ajob` path that installed the timers. A registration names that path, so another path reports it as drift.
+
+The console panel in `console/plugin.ts` shows this list for the workspace that Agent Console passes to it, and changes nothing. The route `/#/local/ajob/jobs?id=<job>` opens it at one job. Without a workspace, or when the command fails, it shows a fixed hint.
 
 ## Scope
 

@@ -19,6 +19,8 @@ export COPYFILE_DISABLE=1
 unset TAR_OPTIONS
 install -m 755 "$binary" "$work/ajob"
 install -m 644 "$project/LICENSE" "$work/LICENSE"
+mkdir "$work/console"
+install -m 644 "$project/console/plugin.ts" "$work/console/plugin.ts"
 "$project/scripts/notices.py" "$target" >> "$work/LICENSE"
 
 stem=ajob-$tag-$target
@@ -28,7 +30,7 @@ if tar --version | grep -q bsdtar; then
 else
   flags=(--owner=0 --group=0 --numeric-owner)
 fi
-tar "${flags[@]}" -czf "$stem.tar.gz" -C "$work" ajob LICENSE
+tar "${flags[@]}" -czf "$stem.tar.gz" -C "$work" ajob LICENSE console/plugin.ts
 if command -v sha256sum >/dev/null; then
   sha256sum "$stem.tar.gz" > "$stem.sha256"
 else

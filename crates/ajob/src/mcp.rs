@@ -1,6 +1,6 @@
 //! Read-only MCP over stdio. Nothing else may write to stdout.
 use super::{Adapter, LAST_INSTANT, Scheduler};
-use ajob_core::{Backend, Busy, Receipt, Workspace};
+use ajob_core::{Busy, Receipt, Workspace};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -32,7 +32,7 @@ const TOOLS: [(&str, &str); 3] = [
 ];
 const RECEIPT_LIMIT: usize = 20;
 /// Runs take the lock briefly. Only a live change can hold it for longer.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 pub fn manifest() -> Value {
     let tools: Vec<_> = TOOLS
@@ -41,7 +41,8 @@ pub fn manifest() -> Value {
         .collect();
     json!({
         "version":env!("CARGO_PKG_VERSION"),
-        "mcp":{"server":"ajob", "shared":false, "tools":tools}
+        "mcp":{"server":"ajob", "shared":false, "tools":tools},
+        "consolePlugin":{"path":"console/plugin.ts", "api":1}
     })
 }
 
@@ -202,21 +203,10 @@ impl<'a> Query<'a> {
     fn answer(&self, root: &Path, simulated: Scheduler) -> Result<Value> {
         let workspace = Workspace::lock_within(root, Path::new("."), LOCK_WAIT)?;
         // Read for each call, because a first live installation changes it.
-        let backend = workspace.backend()?;
-        let adapter = Adapter {
-            scheduler: match backend {
-                Some(Backend::Launchd) => Scheduler::Launchd,
-                Some(Backend::Systemd) => Scheduler::Systemd,
-                None => simulated,
-            },
-            live: backend.is_some(),
-        };
+        let adapter = Adapter::of(&workspace, simulated)?;
         let mut result = match *self {
             Query::Status => {
-                ensure!(
-                    !adapter.live || adapter.scheduler.native(),
-                    "live scheduler unsupported on this platform"
-                );
+                adapter.supported()?;
                 let mut report = workspace.diagnose(&adapter)?;
                 for id in std::mem::take(&mut report.errors) {
                     let reason = format!(
@@ -241,7 +231,7 @@ impl<'a> Query<'a> {
                 json!({"id":id, "receipts":rows.iter().map(public).collect::<Vec<_>>()})
             }
         };
-        result["mode"] = json!(if adapter.live { "live" } else { "simulated" });
+        result["mode"] = json!(adapter.mode());
         result["scheduler"] = json!(adapter.scheduler.name());
         Ok(result)
     }

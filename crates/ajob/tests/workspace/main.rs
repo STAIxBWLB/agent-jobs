@@ -168,6 +168,7 @@ mod diagnosis;
 mod history;
 mod install;
 mod interruption;
+mod jobs;
 mod mcp;
 mod migration;
 mod output;

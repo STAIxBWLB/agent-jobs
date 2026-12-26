@@ -7,6 +7,8 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/**"
+      - "console/**"
+      - "tests/console.test.ts"
       - "licenses/**"
       - "release-notes/**"
       - "LICENSE"
@@ -145,6 +147,11 @@ jobs:
           scripts/smoke.sh "$PWD/unpacked/ajob" "${base#v}"
           echo "SUM=$sum" >> "$GITHUB_ENV"
           echo "VERSION=${base#v}" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Test the console panel from the archive
+        run: AJOB_PACKAGE="$PWD/unpacked" bun test tests/console.test.ts
       - name: Test offline with glibc 2.17
         if: runner.os == 'Linux'
         run: |

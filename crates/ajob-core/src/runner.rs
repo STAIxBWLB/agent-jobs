@@ -549,7 +549,7 @@ impl Receipt {
         !self.settled()
     }
 
-    fn reconcile_owner(&mut self) {
+    pub(crate) fn reconcile_owner(&mut self) {
         if matches!(self.process_outcome, Outcome::Running | Outcome::Admitted)
             && self.owner.as_ref().is_some_and(|p| !p.possibly_live())
         {

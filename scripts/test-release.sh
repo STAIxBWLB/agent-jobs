@@ -16,8 +16,9 @@ reject() {
 }
 
 # Missing release notes must fail before a tag exists.
-mkdir -p "$work/bare/scripts"
+mkdir -p "$work/bare/scripts" "$work/bare/console"
 cp Cargo.toml "$work/bare/"
+cp console/plugin.ts "$work/bare/console/"
 cp scripts/check-versions.sh "$work/bare/scripts/"
 reject "$work/bare/scripts/check-versions.sh"
 grep -q "release-notes/$tag.md" "$work/log"
@@ -29,6 +30,14 @@ rm -r "$work/bare/release-notes"
 mkdir "$work/bare/release-notes" "$work/notes"
 echo Notes | tee "$work/notes/$tag.md" > "$work/bare/release-notes/$tag.md"
 test "$("$work/bare/scripts/check-versions.sh")" = "$tag"
+# The console plugin has the version of the binary.
+sed 's/^    version: ".*",$/    version: "0.0.0",/' console/plugin.ts > "$work/bare/console/plugin.ts"
+reject "$work/bare/scripts/check-versions.sh"
+grep -q 'Console version mismatch' "$work/log"
+rm "$work/bare/console/plugin.ts"
+reject "$work/bare/scripts/check-versions.sh"
+grep -q 'Console version mismatch' "$work/log"
+cp console/plugin.ts "$work/bare/console/"
 ln -sf "$work/notes/$tag.md" "$work/bare/release-notes/$tag.md"
 reject "$work/bare/scripts/check-versions.sh"
 grep -q 'not a link' "$work/log"
@@ -157,7 +166,7 @@ mkdir -p "$work/job/tested"
 ln -s "$dist" "$work/job/tested/dist"
 ln -s "$PWD/scripts" "$work/job/scripts"
 cp -R release-notes "$work/job/release-notes"
-for tool in bash cp dirname git python3 sed touch; do
+for tool in bash cp dirname git grep python3 sed touch; do
   ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
 git_dir=$(git rev-parse --absolute-git-dir)
@@ -222,6 +231,29 @@ check.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.
 PY
 reject verify
 grep -q 'Unexpected members' "$work/log"
+cp "$work/${targets[0]}"/* "$dist/"
+
+# Nor can one whose console plugin differs from the source.
+python3 - "$archive" "$dist/$stem.sha256" <<'PY'
+import hashlib
+import io
+from pathlib import Path
+import sys
+import tarfile
+
+archive, check = map(Path, sys.argv[1:])
+with tarfile.open(archive, "r:gz") as tar:
+    files = [(m, tar.extractfile(m).read()) for m in tar.getmembers()]
+with tarfile.open(archive, "w:gz") as tar:
+    for member, data in files:
+        if member.name == "console/plugin.ts":
+            data += b"\n"
+            member.size = len(data)
+        tar.addfile(member, io.BytesIO(data))
+check.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+PY
+reject verify
+grep -q 'Altered console plugin' "$work/log"
 cp "$work/${targets[0]}"/* "$dist/"
 
 # A substituted archive cannot pass by supplying a corresponding checksum.

@@ -41,6 +41,9 @@ run status > "$work/status"
 grep -q 'ajob Status' "$work/status"
 run --json status > "$work/status"
 grep -q '"confirmed": {' "$work/status"
+run jobs > "$work/jobs"
+grep -q '"verification": "unknown"' "$work/jobs"
+grep -q '"failure": null' "$work/jobs"
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
