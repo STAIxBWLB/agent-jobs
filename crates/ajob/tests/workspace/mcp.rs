@@ -175,6 +175,10 @@ fn the_manifest_needs_no_workspace_and_lists_the_served_tools() {
     assert_eq!(shown["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(shown["mcp"]["server"], "ajob");
     assert_eq!(shown["mcp"]["shared"], false);
+    assert_eq!(
+        shown["consolePlugin"],
+        json!({"path":"console/plugin.ts", "api":1})
+    );
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 
     let f = Fixture::new();

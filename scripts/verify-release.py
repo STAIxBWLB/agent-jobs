@@ -30,7 +30,8 @@ def check(directory, stem):
             f"{checksum}  {archive.name}\n".encode(), f"Bad checksum for {stem}")
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
-        require(sorted(m.name for m in members) == ["LICENSE", "ajob"], f"Unexpected members in {stem}")
+        require(sorted(m.name for m in members) == ["LICENSE", "ajob", "console/plugin.ts"],
+                f"Unexpected members in {stem}")
         for m in members:
             require(m.isfile() and m.size > 0 and m.uid == m.gid == 0 and
                     m.uname in ("", "root") and m.gname in ("", "root") and not m.pax_headers and
@@ -39,6 +40,8 @@ def check(directory, stem):
         require(license_text.startswith((ROOT / "LICENSE").read_bytes()) and
                 b"Rust standard library " in license_text and b"plist v" in license_text,
                 f"Missing notices in {stem}")
+        require(tar.extractfile("console/plugin.ts").read() == (ROOT / "console/plugin.ts").read_bytes(),
+                f"Altered console plugin in {stem}")
     return checksum
 
 

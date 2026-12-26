@@ -5,12 +5,17 @@ mod report;
 mod systemd;
 
 use ajob_core::{
-    Action, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
+    Action, Backend, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 /// The calendar ends with the year 262142. A day less keeps every local date in it.
 const LAST_INSTANT: u64 = 8_210_266_790_399;
@@ -79,6 +84,34 @@ impl Scheduler {
 struct Adapter {
     scheduler: Scheduler,
     live: bool,
+}
+
+impl Adapter {
+    /// The workspace says whether it is live or simulated, and for which
+    /// scheduler. `simulated` decides before anything is registered.
+    fn of(workspace: &Workspace, simulated: Scheduler) -> Result<Self> {
+        let (backend, live) = workspace.backend()?;
+        Ok(Self {
+            scheduler: match backend {
+                Some(Backend::Launchd) => Scheduler::Launchd,
+                Some(Backend::Systemd) => Scheduler::Systemd,
+                None => simulated,
+            },
+            live,
+        })
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.live { "live" } else { "simulated" }
+    }
+
+    fn supported(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.live || self.scheduler.native(),
+            "live scheduler unsupported on this platform"
+        );
+        Ok(())
+    }
 }
 
 impl Renderer for Adapter {
@@ -157,6 +190,13 @@ enum Command {
     #[command(after_help = "Example: ajob --workspace . doctor\n         \
                             ajob --workspace . doctor --json --diagnose")]
     Doctor(Health),
+    /// List every job for another program, as JSON.
+    ///
+    /// Prints IDs, times and fixed words, never a reason or a path.
+    ///
+    /// The workspace says whether it is live or simulated. --live is refused.
+    #[command(after_help = "Example: ajob --workspace . jobs")]
+    Jobs,
     /// Describe this release to Agent Suite. Needs no workspace.
     #[command(after_help = "Example: ajob manifest --json")]
     Manifest,
@@ -211,6 +251,7 @@ impl Command {
             Command::Tick => "tick",
             Command::Status(_) => "status",
             Command::Doctor(_) => "doctor",
+            Command::Jobs => "jobs",
             Command::Manifest => "manifest",
             Command::Mcp => "mcp",
         }
@@ -293,9 +334,9 @@ fn main() -> ExitCode {
         }
     };
     let (style, name) = (cli.style(), cli.command.name());
-    if cli.live && matches!(cli.command, Command::Mcp) {
-        let reason = "mcp reads the mode from the workspace, remove --live";
-        return refuse(reason, &command_usage(&args), style);
+    if cli.live && matches!(cli.command, Command::Mcp | Command::Jobs) {
+        let reason = format!("{name} reads the mode from the workspace, remove --live");
+        return refuse(&reason, &command_usage(&args), style);
     }
     let root = match (&cli.workspace, &cli.command) {
         (Some(root), _) => root.clone(),
@@ -328,12 +369,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         scheduler: cli.scheduler,
         live: cli.live,
     };
-    if cli.live {
-        anyhow::ensure!(
-            cli.scheduler.native(),
-            "live scheduler unsupported on this platform"
-        );
-    }
+    adapter.supported()?;
     let agent = ["CODEX_THREAD_ID", "CLAUDECODE", "AGENT_HUB_PEER"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -453,6 +489,32 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 report::print(&report, &call, style)?;
             }
             !doctor || report.healthy()
+        }
+        Command::Jobs => {
+            // The console panel stops this process after 4 seconds.
+            let end = Instant::now() + Duration::from_secs(3);
+            let _ = host::DEADLINE.set(end);
+            let read = || {
+                let root = root
+                    .canonicalize()
+                    .context("open the workspace directory")?;
+                let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
+                // Without an inventory nothing is registered, which is no error.
+                if let Some(jobs) = workspace.declared()? {
+                    return Ok((None, jobs));
+                }
+                let adapter = Adapter::of(&workspace, cli.scheduler)?;
+                adapter.supported()?;
+                let jobs = workspace.entries(&adapter)?;
+                // A query that ran out of time says nothing about its job.
+                anyhow::ensure!(Instant::now() < end, "the scheduler queries timed out");
+                Ok((Some(adapter.mode()), jobs))
+            };
+            // The caller can show what this prints, and an error can quote the
+            // workspace. A reader that stops reading must not keep it locked.
+            let (mode, jobs) = read().map_err(|error| anyhow::anyhow!(mcp::failure(&error)))?;
+            print(&serde_json::json!({"api":1, "mode":mode, "jobs":jobs}))?;
+            true
         }
         Command::Manifest => {
             print(&mcp::manifest())?;

@@ -19,4 +19,9 @@ if [[ ! -f "release-notes/v$version.md" || ! -s "release-notes/v$version.md" ]];
   echo "Expected release notes in release-notes/v$version.md" >&2
   exit 1
 fi
+# The panel and the binary ship as one version.
+if ! grep -Fxq "    version: \"$version\"," console/plugin.ts; then
+  echo "Console version mismatch. Update console/plugin.ts to $version." >&2
+  exit 1
+fi
 printf '%s\n' "$tag"

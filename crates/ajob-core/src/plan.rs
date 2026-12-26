@@ -225,6 +225,39 @@ impl Workspace {
             .collect())
     }
 
+    /// When each imported job last succeeded under its legacy owner. The state
+    /// here does not say so: its success pair is ordered by the covered fire.
+    /// An import also takes a success that only a legacy receipt proves. The
+    /// journal has no copy of that, but the receipt stays while ajob owns the job.
+    pub(crate) fn imported_successes(
+        &self,
+        evidence: &BTreeMap<String, crate::legacy::Evidence>,
+    ) -> Result<BTreeMap<String, u64>> {
+        let history = self.history()?;
+        let mut successes = BTreeMap::new();
+        for migration in history.iter().filter_map(|c| c.migration.as_ref()) {
+            for id in migration.ids() {
+                // Rollback reports an original state that cannot be read.
+                let at = migration.original_pair(id).ok().and_then(|(_, at)| {
+                    at.or_else(|| {
+                        let state = evidence.get(id)?.checked_state().ok()?;
+                        state.run.last_success_at
+                    })
+                });
+                match at {
+                    Some(at) => successes.insert(id.clone(), at),
+                    None => successes.remove(id),
+                };
+            }
+        }
+        Ok(successes)
+    }
+
+    /// The journal holds a change, finished or not.
+    pub(crate) fn changed(&self) -> Result<bool> {
+        Ok(!self.history()?.is_empty())
+    }
+
     pub(crate) fn check_recovery(&self) -> Result<()> {
         ensure!(
             self.history()?.last().is_none_or(|c| c.applied),
@@ -354,7 +387,10 @@ impl Workspace {
             || history
                 .last()
                 .is_some_and(|c| !c.applied && c.before.is_empty());
-        let state = self.snapshot_for(backend.filter(|_| first))?;
+        let state = self.snapshot_for(backend.filter(|_| first).map(|backend| Scheduler {
+            backend: Some(backend),
+            ..Scheduler::default()
+        }))?;
         state.scheduler.check_mode(renderer)?;
         ensure!(
             action != Action::Import || !state.invalid_legacy,

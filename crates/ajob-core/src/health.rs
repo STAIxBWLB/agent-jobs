@@ -1,5 +1,5 @@
 use crate::{Outcome, Receipt, Renderer, Source, StepReceipt, Workspace, digest, model::*, runner};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,6 +91,76 @@ pub enum Verified {
     Unknown,
 }
 
+/// One job for another program. An ID, numbers and fixed words, never a reason,
+/// which can carry the text of a host error.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub id: String,
+    pub inventory: Inventory,
+    pub due_at: Option<u64>,
+    #[serde(serialize_with = "outcome_or_unknown")]
+    pub outcome: Option<Outcome>,
+    pub verification: Verified,
+    pub next_at: Option<u64>,
+    pub failure: Option<Failure>,
+}
+
+/// The latest run that ended, when it did not succeed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    pub outcome: Outcome,
+    pub exit_code: Option<i32>,
+    pub finished_at: Option<u64>,
+}
+
+/// A run in progress and a request that started nothing decide nothing, so an
+/// earlier failure stays until a run succeeds. Receipts are in the order of
+/// their admission. `imported` is when the legacy owner had its last success,
+/// which counts until a run here decides again.
+fn failure(rows: &[Receipt], decided: bool, imported: Option<u64>) -> Option<Failure> {
+    let (last, finished_at) = rows.iter().rev().find_map(|row| {
+        let mut copy = row.clone();
+        copy.reconcile_owner();
+        copy.decides().then_some((copy, row.finished_at))
+    })?;
+    let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
+    // Rollback hands our own success over, and an import brings it back.
+    let own = |at| rows.iter().any(|r| r.ok() && r.finished_at == Some(at));
+    let succeeded = !decided && imported.is_some_and(|at| at >= ended && !own(at));
+    (!last.ok() && !succeeded).then_some(Failure {
+        outcome: last.process_outcome,
+        exit_code: last.exit_code,
+        finished_at,
+    })
+}
+
+fn entry(
+    id: String,
+    job: Option<&Job>,
+    found: Diagnosis,
+    ledger: &runner::Ledger,
+    state: Option<&runner::RunState>,
+    imported: Option<u64>,
+    at: u64,
+) -> Entry {
+    let decided = state.is_some_and(|s| s.decided_since_import);
+    let active = job.filter(|job| job.enabled && !job.retired);
+    Entry {
+        due_at: found.fire.due_at,
+        outcome: found.fire.outcome,
+        verification: found.verification.state,
+        next_at: active.and_then(|job| job.schedule.next_runs(at, 1).ok()?.pop()),
+        // Without a registration the job is another owner's, or nobody's.
+        failure: active
+            .filter(|_| found.inventory != Inventory::Unregistered)
+            .and_then(|_| failure(ledger.rows(&id), decided, imported)),
+        inventory: found.inventory,
+        id,
+    }
+}
+
 fn diagnose(
     job: Option<&Job>,
     ledger: &runner::Ledger,
@@ -176,6 +246,46 @@ impl Workspace {
     /// The same report with a `diagnosis` for each job. Reads only.
     pub fn diagnose(&self, renderer: &impl Renderer) -> Result<Report> {
         self.report(renderer, Some(runner::now()))
+    }
+
+    /// The jobs that ajob declares or has registered. Reads only.
+    pub fn entries(&self, renderer: &impl Renderer) -> Result<Vec<Entry>> {
+        let at = runner::now();
+        let diagnosis = self.report(renderer, Some(at))?.diagnosis;
+        let state = self.snapshot()?;
+        let states = self.states()?;
+        let imported = self.imported_successes(&state.evidence)?;
+        let mut entries = Vec::new();
+        for (id, found) in diagnosis.unwrap_or_default() {
+            let job = state.jobs.get(&id);
+            if job.is_some() || found.inventory != Inventory::Unregistered {
+                let (last, success) = (states.get(&id), imported.get(&id).copied());
+                entries.push(entry(id, job, found, &state.ledger, last, success, at));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The same list before the first live installation and after its rollback,
+    /// when there is no inventory. `None` with one. A missing inventory that a
+    /// change once wrote is damage.
+    pub fn declared(&self) -> Result<Option<Vec<Entry>>> {
+        if self.read(SCHEDULER)?.is_some() {
+            return Ok(None);
+        }
+        ensure!(!self.changed()?, "missing scheduler inventory");
+        let state = self.snapshot_for(Some(Scheduler::default()))?;
+        let states = self.states()?;
+        let at = runner::now();
+        let mut entries = Vec::new();
+        for job in &state.jobs.jobs {
+            let (id, last) = (job.id.clone(), states.get(&job.id));
+            let found = Inventory::Unregistered;
+            let found = diagnose(Some(job), &state.ledger, &id, last, found, at)?;
+            entries.push(entry(id, Some(job), found, &state.ledger, last, None, at));
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some(entries))
     }
 
     fn report(&self, renderer: &impl Renderer, diagnose_at: Option<u64>) -> Result<Report> {

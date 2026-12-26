@@ -13,7 +13,15 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
+
+const CALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// When a reader with a limited time ends its queries. The process that stops
+/// such a reader does not know the scheduler command that it started.
+pub static DEADLINE: OnceLock<Instant> = OnceLock::new();
 
 pub fn home() -> Result<PathBuf> {
     env::home_dir()
@@ -47,8 +55,11 @@ pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
         .stderr(OwnedFd::from(writer))
         .spawn()
         .with_context(|| format!("cannot start {command}"))?;
+    let limit = DEADLINE.get().map_or(CALL_LIMIT, |at| {
+        CALL_LIMIT.min(at.saturating_duration_since(Instant::now()))
+    });
     let (outcome, status) =
-        wait_child(child, Some(5)).with_context(|| format!("waiting for {command}"))?;
+        wait_child(child, Some(limit)).with_context(|| format!("waiting for {command}"))?;
     if status == Some(0) {
         return Ok(true);
     }
@@ -59,7 +70,7 @@ pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
     let mut bytes = [0; 8192];
     let n = errors.read(&mut bytes).unwrap_or(0);
     let reason = match (outcome, status) {
-        (Outcome::TimedOut, _) => "timed out after 5s".into(),
+        (Outcome::TimedOut, _) => format!("timed out after {}s", limit.as_secs()),
         (_, Some(code)) => format!("exit status {code}"),
         _ => "killed by signal".into(),
     };

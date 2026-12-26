@@ -213,16 +213,26 @@ impl Workspace {
         self.snapshot()?.scheduler.check_mode(renderer)
     }
 
-    /// The scheduler of a live inventory, or `None` for a simulated one.
-    pub fn backend(&self) -> Result<Option<Backend>> {
-        Ok(self.snapshot()?.scheduler.backend)
+    /// The scheduler of the inventory and whether it is live. A simulated one
+    /// does not name it, so its units do. `None` before ajob registers any.
+    pub fn backend(&self) -> Result<(Option<Backend>, bool)> {
+        let scheduler = self.snapshot()?.scheduler;
+        if scheduler.backend.is_some() {
+            return Ok((scheduler.backend, true));
+        }
+        let unit = scheduler.units.iter().find(|u| u.owner == Owner::Ajob);
+        let backend = unit.map(|unit| match unit.timer {
+            Some(_) => Backend::Systemd,
+            None => Backend::Launchd,
+        });
+        Ok((backend, false))
     }
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         self.snapshot_for(None)
     }
 
-    pub(crate) fn snapshot_for(&self, first: Option<Backend>) -> Result<Snapshot> {
+    pub(crate) fn snapshot_for(&self, first: Option<Scheduler>) -> Result<Snapshot> {
         let inventory = self.read(SCHEDULER)?;
         let scheduler = if let Some(text) = &inventory {
             let parsed: Scheduler = serde_json::from_str(text)
@@ -237,10 +247,7 @@ impl Workspace {
             }
             parsed
         } else {
-            Scheduler {
-                backend: Some(first.context("missing scheduler inventory")?),
-                ..Scheduler::default()
-            }
+            first.context("missing scheduler inventory")?
         };
         scheduler.validate()?;
         let manifest = self.read(MARU);

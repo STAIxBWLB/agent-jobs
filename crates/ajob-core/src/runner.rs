@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub use steps::StepReceipt;
 
@@ -26,6 +26,10 @@ pub(crate) struct RunState {
     pub last_deferred_fire_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step_fire_at: Option<u64>,
+    /// A run here has said whether the job works since the last import, so a
+    /// success of the legacy owner is older whatever its time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decided_since_import: bool,
     pub last_exit_code: Option<i32>,
     pub last_run_at: Option<u64>,
 }
@@ -40,6 +44,7 @@ impl RunState {
                 .filter(|fire| s.last_success_at.is_some_and(|at| at >= *fire));
             (covered, s.last_success_at)
         };
+        self.decided_since_import = false;
         if success(&legacy) > success(self) {
             self.last_success_at = legacy.last_success_at;
             self.last_success_fire_at = legacy.last_success_fire_at;
@@ -171,6 +176,7 @@ impl Workspace {
         if !receipt.steps.is_empty() && receipt.source != Source::Manual {
             state.last_step_fire_at = receipt.scheduled_fire_at;
         }
+        state.decided_since_import |= receipt.decides();
         state.last_run_at = receipt.finished_at;
         // Maru records a signal exit as -1 in state. The receipt keeps the
         // native exit code absent, including when reconciling a lost write.
@@ -197,16 +203,14 @@ impl Ledger {
     fn evictions(&self, id: &str) -> Result<Vec<usize>> {
         let rows = self.rows(id);
         let needed = rows.len().saturating_sub(HISTORY_LIMIT - 1);
-        // Repeated skips must not displace the last execution evidence.
-        let mut indices: Vec<_> = [false, true]
-            .into_iter()
-            .flat_map(|executed| {
-                rows.iter().enumerate().filter_map(move |(i, row)| {
-                    (row.executed() == executed && row.settled()).then_some(i)
-                })
-            })
-            .take(needed)
-            .collect();
+        // Repeated skips must not displace the last execution evidence, nor
+        // attempts that launched nothing the run that still decides `jobs`.
+        // ponytail: that run still goes when every other row is unresolved.
+        // Copy it to the state if a job may keep that many interruptions.
+        let deciding = rows.iter().rposition(Receipt::decides);
+        let mut indices: Vec<_> = (0..rows.len()).filter(|&i| rows[i].settled()).collect();
+        indices.sort_by_key(|&i| (Some(i) == deciding, rows[i].executed()));
+        indices.truncate(needed);
         // The caller removes by descending index, independent of priority.
         indices.sort_unstable();
         ensure!(
@@ -313,7 +317,7 @@ fn run_admitted(
             r.process_outcome = Outcome::Running;
             if let Some(seconds) = job.timeout_seconds {
                 let (write, exit) = wait_while_publishing(&mut r, &mut publish, || {
-                    crate::child::wait(child, Some(seconds))
+                    crate::child::wait(child, Some(Duration::from_secs(seconds)))
                 });
                 running = write;
                 exit
@@ -474,7 +478,8 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
-    fn suppressed(&self) -> bool {
+    /// A request that started nothing.
+    pub(crate) fn suppressed(&self) -> bool {
         match self.process_outcome {
             Outcome::Deduplicated | Outcome::SkippedActive | Outcome::Disabled => true,
             Outcome::Interrupted => self.coalesced_into.is_some(),
@@ -499,6 +504,21 @@ impl Receipt {
             && self.started_at.is_some()
             && self.child.is_none()
             && self.no_step_started()
+    }
+
+    /// A request that ended before any program was launched. An interruption
+    /// that cannot prove this is not one.
+    fn started_nothing(&self) -> bool {
+        self.suppressed()
+            || self.interrupted_before_spawn()
+            || self.executed() && (self.started_at.is_none() || self.no_step_started())
+    }
+
+    /// Whether this run says if the job works. One that skipped every
+    /// unchanged step succeeded without a start.
+    pub(crate) fn decides(&self) -> bool {
+        let ended = self.executed() || self.process_outcome == Outcome::Interrupted;
+        self.ok() || ended && !self.started_nothing()
     }
 
     fn settled(&self) -> bool {
@@ -549,7 +569,7 @@ impl Receipt {
         !self.settled()
     }
 
-    fn reconcile_owner(&mut self) {
+    pub(crate) fn reconcile_owner(&mut self) {
         if matches!(self.process_outcome, Outcome::Running | Outcome::Admitted)
             && self.owner.as_ref().is_some_and(|p| !p.possibly_live())
         {
@@ -821,6 +841,7 @@ mod tests {
             last_run_at: Some(100),
             last_deferred_fire_at: None,
             last_step_fire_at: None,
+            decided_since_import: false,
             last_exit_code: Some(1),
         };
         state.merge_legacy(RunState {
@@ -830,6 +851,7 @@ mod tests {
             last_run_at: Some(90),
             last_deferred_fire_at: None,
             last_step_fire_at: None,
+            decided_since_import: false,
             last_exit_code: Some(0),
         });
         assert_eq!(state.last_success_fire_at, Some(40));
