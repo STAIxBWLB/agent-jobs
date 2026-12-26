@@ -15,6 +15,16 @@ reject() {
   fi
 }
 
+# Missing release notes must fail before a tag exists.
+mkdir -p "$work/bare/scripts"
+cp Cargo.toml "$work/bare/"
+cp scripts/check-versions.sh "$work/bare/scripts/"
+reject "$work/bare/scripts/check-versions.sh"
+grep -q "release-notes/$tag.md" "$work/log"
+mkdir -p "$work/bare/release-notes/$tag.md/not-a-file"
+reject "$work/bare/scripts/check-versions.sh"
+grep -q "release-notes/$tag.md" "$work/log"
+
 # The recorded head SHA must be the ref checked out by CI.
 grep -Fxq "          ref: \${{ github.event.pull_request.head.sha || github.sha }}" .github/workflows/ci.yml ||
   { echo "ci.yml must check out the recorded head SHA" >&2; exit 1; }
@@ -134,6 +144,7 @@ STUB
 mkdir -p "$work/job/tested"
 ln -s "$dist" "$work/job/tested/dist"
 ln -s "$PWD/scripts" "$work/job/scripts"
+ln -s "$PWD/release-notes" "$work/job/release-notes"
 for tool in bash cp dirname git python3 sed touch; do
   ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
@@ -149,7 +160,10 @@ release() (
 )
 release fresh
 grep -qx create "$work/job/writes"
+cmp <(cat "release-notes/$tag.md"; echo "Linux requires glibc 2.17 or later.") "$work/job/notes.md"
+echo stale > "$work/job/notes.md"
 release retry
+cmp <(cat "release-notes/$tag.md"; echo "Linux requires glibc 2.17 or later.") "$work/job/notes.md"
 test "$(cat "$work/job/writes")" = $'refresh\nupload\npublish'
 reject release published
 test ! -s "$work/job/writes"
