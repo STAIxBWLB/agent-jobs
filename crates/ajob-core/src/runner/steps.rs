@@ -205,13 +205,14 @@ impl Run<'_> {
             }
         };
         let row = &mut r.steps[i];
-        (row.outcome, row.exit_code) = child::recorded(&self.job.id, result);
+        let (exit, stopped) = child::recorded(result);
+        (row.outcome, row.exit_code) = exit;
         row.finished_at = Some((self.clock)());
         let saved = state.map_or(Ok(()), |(file, declared, input)| {
             Guard::record(self.root, &file, step, declared, row, input)
                 .context("cannot save step state")
         });
-        both(write, saved)?;
+        both(both(write, saved), stopped)?;
         Ok(None)
     }
 }
@@ -234,7 +235,7 @@ pub(super) fn run_steps(
     r.started_at = Some(clock());
     r.process_outcome = Outcome::Running;
     let mut first_failure = None;
-    let mut writes = Ok(());
+    let mut during = Ok(());
     for (i, step) in steps.iter().enumerate() {
         match run.step(step, i, &mut r, &mut publish) {
             Ok(Some(stop)) => {
@@ -244,11 +245,11 @@ pub(super) fn run_steps(
                 break;
             }
             Ok(None) => {}
-            Err(error) => writes = Err(error),
+            Err(error) => during = Err(error),
         }
         let row = &mut r.steps[i];
         row.finished_at.get_or_insert_with(&clock);
-        if writes.is_err() && matches!(row.outcome, Outcome::Running | Outcome::NotStarted) {
+        if during.is_err() && matches!(row.outcome, Outcome::Running | Outcome::NotStarted) {
             row.outcome = Outcome::Failed;
         }
         if row.outcome == Outcome::Interrupted {
@@ -263,7 +264,7 @@ pub(super) fn run_steps(
                 break;
             }
         }
-        if writes.is_err() {
+        if during.is_err() {
             first_failure.get_or_insert((Outcome::Failed, None));
             break;
         }
@@ -275,7 +276,7 @@ pub(super) fn run_steps(
     if r.process_outcome == Outcome::Interrupted && r.no_step_started() {
         r.finished_at = Some(at);
     }
-    finish(r, publish, writes, at)
+    finish(r, publish, during, at)
 }
 
 // Every test here needs a workspace.

@@ -479,6 +479,24 @@ fn a_failed_write_during_the_run_keeps_the_stored_result() {
     }
 }
 
+#[test]
+fn a_fault_of_a_run_that_stays_on_hold_reaches_the_caller() {
+    // The supervisor stores the hold and reports why, as it does when it
+    // cannot stop the payload.
+    let f = fixture(true, r#"kill -TERM "$PPID"; exec sleep 5"#);
+    let out = invoke_output(&f, RUN, "faulted", false);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("ajob: explicit: synthetic fault\n"),
+        "{error}"
+    );
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["finishedAt"].is_null());
+    let run = row["runId"].as_str().unwrap();
+    assert!(error.contains(&format!("see receipt {run}")), "{error}");
+}
+
 #[path = "termination.rs"]
 mod termination;
 

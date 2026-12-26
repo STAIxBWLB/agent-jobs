@@ -432,37 +432,36 @@ impl std::error::Error for Unstopped {}
 
 /// The outcome to record for a spawned child. A payload that could not be
 /// stopped counts as interrupted: that holds the scheduled fire, and any other
-/// run until the child is gone.
+/// run until the child is gone. The caller has to report the error with it.
 pub(crate) fn recorded(
-    id: &str,
     result: io::Result<(Outcome, Option<i32>)>,
-) -> (Outcome, Option<i32>) {
-    result.unwrap_or_else(|error| {
-        if error.get_ref().is_some_and(|inner| inner.is::<Unstopped>()) {
-            note(id, &format!("{error}. The run counts as interrupted"));
-            return (Outcome::Interrupted, None);
-        }
-        (Outcome::Failed, None)
-    })
+) -> ((Outcome, Option<i32>), anyhow::Result<()>) {
+    match result {
+        Ok(exit) => (exit, Ok(())),
+        Err(error) if error.get_ref().is_some_and(|inner| inner.is::<Unstopped>()) => (
+            (Outcome::Interrupted, None),
+            Err(anyhow::anyhow!("{error}. The run counts as interrupted")),
+        ),
+        Err(_) => ((Outcome::Failed, None), Ok(())),
+    }
 }
 
 /// How long to wait for a state that normally follows at once.
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_millis(500);
 
-/// How long a process that accepted SIGKILL may take to exit. Releasing a large
-/// memory image takes time, but a process stuck in the kernel never exits.
+/// How long a stop may take when the processes accepted SIGKILL. Releasing a
+/// large memory image takes time, but a process stuck in the kernel never exits.
 #[cfg(unix)]
 const KILL_LIMIT: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
-fn within(limit: Duration, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
-    let start = Instant::now();
+fn by(end: Instant, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
     loop {
         if done()? {
             return Ok(true);
         }
-        if start.elapsed() >= limit {
+        if Instant::now() >= end {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -497,8 +496,13 @@ fn stop(
             io::Error::other("a process is still running after SIGKILL")
         })))
     };
-    let time = |answer: &io::Result<()>| if answer.is_ok() { limit } else { GRACE };
-    if !within(time(&direct), || Ok(child.try_wait()?.is_some()))? {
+    // Both waits share one limit, because both signals are already sent.
+    let limit = Instant::now() + limit;
+    let end = |answer: &io::Result<()>| match answer {
+        Ok(()) => limit,
+        Err(_) => limit.min(Instant::now() + GRACE),
+    };
+    if !by(end(&direct), || Ok(child.try_wait()?.is_some()))? {
         return Err(unstopped(direct));
     }
     // macOS also returns EPERM when only an exiting leader remains, even before
@@ -508,7 +512,7 @@ fn stop(
     {
         return group;
     }
-    if !within(time(&group), || Ok(!has_live_member(leader)))? {
+    if !by(end(&group), || Ok(!has_live_member(leader)))? {
         return Err(unstopped(group));
     }
     Ok(())
@@ -538,23 +542,47 @@ fn has_live_member(group: i32) -> bool {
     }
     // Members that accepted the signal can stay unreaped for good, for example
     // in a container without an init process.
-    let Ok(processes) = std::fs::read_dir("/proc") else {
+    lists_live_member(Path::new("/proc"), group)
+}
+
+/// Search a procfs for a member that is not a zombie. Only a process that has
+/// ended since the listing may be missing.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn lists_live_member(proc: &Path, group: i32) -> bool {
+    // This mount option hides the processes of other users.
+    let hidden = |mounts: String| mounts.contains("hidepid=");
+    if fs::read_to_string(proc.join("self/mountinfo")).map_or(true, hidden) {
+        return true;
+    }
+    let Ok(processes) = fs::read_dir(proc) else {
         return true;
     };
-    processes.flatten().any(|process| {
-        std::fs::read_to_string(process.path().join("stat")).is_ok_and(|stat| {
-            // The name in parentheses can contain anything. The state, the
-            // parent and the group follow it.
-            let mut fields = stat
-                .rsplit(')')
-                .next()
-                .unwrap_or_default()
-                .split_whitespace();
-            let state = fields.next();
-            fields.nth(1).and_then(|value| value.parse().ok()) == Some(group)
-                && !matches!(state, Some("Z" | "X"))
-        })
-    })
+    for process in processes {
+        let Ok(process) = process else {
+            return true;
+        };
+        if !process.file_name().as_encoded_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let stat = match fs::read_to_string(process.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                continue;
+            }
+            Err(_) => return true,
+        };
+        // The name in parentheses can contain anything. The state, the parent
+        // and the group follow it.
+        let fields = stat.rsplit(')').next().unwrap_or_default();
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        if fields.nth(1).and_then(|value| value.parse().ok()) == Some(group)
+            && !matches!(state, Some("Z" | "X"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(unix))]
@@ -626,11 +654,13 @@ mod tests {
             child.wait().unwrap();
             assert!(running && elapsed < Duration::from_secs(5), "{elapsed:?}");
             assert!(error.to_string().starts_with("cannot stop the payload: "));
-            let recorded = recorded("test", Err(error));
-            assert!(matches!(recorded, (Outcome::Interrupted, None)));
+            let (exit, reason) = recorded(Err(error));
+            assert!(matches!(exit, (Outcome::Interrupted, None)));
+            let reason = reason.unwrap_err().to_string();
+            assert!(reason.starts_with("cannot stop the payload: "), "{reason}");
         }
-        let other = recorded("test", Err(io::Error::from_raw_os_error(libc::ESRCH)));
-        assert!(matches!(other, (Outcome::Failed, None)));
+        let (exit, reason) = recorded(Err(io::Error::from_raw_os_error(libc::ESRCH)));
+        assert!(matches!(exit, (Outcome::Failed, None)) && reason.is_ok());
     }
 
     #[test]
@@ -649,9 +679,55 @@ mod tests {
             };
             let result = stop(&mut child, kill, GRACE);
             send_kill(group).unwrap();
-            let outcome = recorded("job", result.map(|()| (Outcome::Exited, None)));
-            assert!(matches!(outcome, (Outcome::Interrupted, None)));
+            let (exit, _) = recorded(result.map(|()| (Outcome::Exited, None)));
+            assert!(matches!(exit, (Outcome::Interrupted, None)));
         }
+    }
+
+    #[test]
+    fn the_payload_and_its_group_share_one_limit() {
+        // The leader ends by itself shortly before the limit.
+        let mut child = sh("/bin/sleep 30 & exec /bin/sleep 1.5");
+        let group = -i32::try_from(child.id()).unwrap();
+        let start = Instant::now();
+        let result = stop(&mut child, |_| Ok(()), Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        send_kill(group).unwrap();
+        assert!(
+            result.is_err() && elapsed < Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_procfs_that_hides_a_process_leaves_the_answer_unclear() {
+        let zombie = "7 (a) b) Z 1 7 7 0";
+        let check = |mounts: Option<&str>, stat: Option<&str>| {
+            let temp = tempfile::tempdir().unwrap();
+            let proc = temp.path();
+            fs::create_dir_all(proc.join("self")).unwrap();
+            fs::create_dir_all(proc.join("7")).unwrap();
+            fs::create_dir_all(proc.join("8")).unwrap();
+            fs::write(proc.join("7/stat"), zombie).unwrap();
+            if let Some(mounts) = mounts {
+                fs::write(proc.join("self/mountinfo"), mounts).unwrap();
+            }
+            match stat {
+                Some("unreadable") => fs::create_dir(proc.join("8/stat")).unwrap(),
+                Some(stat) => fs::write(proc.join("8/stat"), stat).unwrap(),
+                None => {}
+            }
+            lists_live_member(proc, 7)
+        };
+        let plain = Some("22 28 0:21 / /proc rw - proc proc rw");
+        let hidden = Some("22 28 0:21 / /proc rw - proc proc rw,hidepid=invisible");
+        assert!(!check(plain, None));
+        assert!(!check(plain, Some("8 (c) S 1 8 8 0")));
+        assert!(check(plain, Some("8 (c) S 1 7 7 0")));
+        assert!(check(plain, Some("unreadable")));
+        assert!(check(hidden, None));
+        assert!(check(None, None));
     }
 
     #[test]

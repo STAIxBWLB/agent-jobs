@@ -323,8 +323,9 @@ fn run_admitted(
             }
         }
     };
-    (r.process_outcome, r.exit_code) = crate::child::recorded(&job.id, result);
-    finish(r, publish, running, now())
+    let (exit, stopped) = crate::child::recorded(result);
+    (r.process_outcome, r.exit_code) = exit;
+    finish(r, publish, both(running, stopped), now())
 }
 
 // A concurrent workspace operation can delay receipt publication. The
@@ -352,7 +353,7 @@ fn wait_while_publishing<T: Send>(
 fn finish(
     mut r: Receipt,
     mut publish: impl FnMut(&mut Receipt) -> Result<()>,
-    running: Result<()>,
+    during: Result<()>,
     at: u64,
 ) -> Result<Receipt> {
     // A spawned child still requires reconciliation after both owners are gone.
@@ -362,13 +363,13 @@ fn finish(
     // A transient running-write failure must not discard a known exit.
     let terminal = publish(&mut r).context("cannot publish terminal receipt");
     let id = &r.run_id;
-    match (running, terminal) {
+    match (during, terminal) {
         (Ok(()), Ok(())) => Ok(r),
-        (Err(error), Ok(())) => {
-            Err(error.context(format!("a write failed during the run, see receipt {id}")))
-        }
+        (Err(error), Ok(())) => Err(error.context(format!(
+            "an error occurred during the run, see receipt {id}"
+        ))),
         // The admitted receipt is stored in any case.
-        (running, terminal) => both(running, terminal).context(unstored(id)).map(|()| r),
+        (during, terminal) => both(during, terminal).context(unstored(id)).map(|()| r),
     }
 }
 
@@ -376,7 +377,7 @@ fn unstored(id: &str) -> String {
     format!("the result may not be fully stored, see receipt {id}")
 }
 
-/// Keep both causes when two writes fail.
+/// Keep both causes when two actions fail.
 fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
         (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}. {second:#}")),
