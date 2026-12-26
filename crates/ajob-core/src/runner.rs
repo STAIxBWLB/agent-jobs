@@ -283,7 +283,7 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
     }
 
     let timed = job.needs_supervision();
-    crate::child::with_termination(timed, || {
+    crate::child::with_termination(id, timed, || {
         if let Some(ticket) = ticket {
             return admission::launch(&root, id, r, ticket, timed);
         }
@@ -364,7 +364,9 @@ fn finish(
     let id = &r.run_id;
     match (running, terminal) {
         (Ok(()), Ok(())) => Ok(r),
-        (Err(error), Ok(())) => Err(error.context(format!("run stopped, see receipt {id}"))),
+        (Err(error), Ok(())) => {
+            Err(error.context(format!("a write failed during the run, see receipt {id}")))
+        }
         // The admitted receipt is stored in any case.
         (running, terminal) => both(running, terminal).context(unstored(id)).map(|()| r),
     }
@@ -781,7 +783,7 @@ mod tests {
                 .unwrap()
                 .save(LEDGER, &ledger)
                 .unwrap();
-            let result = run_admitted(root, job, admitted, |row| {
+            let (result, stored) = admission::track(root, job, admitted, |row| {
                 if row.process_outcome == Outcome::Running {
                     anyhow::ensure!(!fail_running, "running fault");
                 } else {
@@ -793,6 +795,7 @@ mod tests {
             assert_eq!(message.contains("running fault"), fail_running);
             assert_eq!(message.contains("terminal fault"), fail_terminal);
             assert_eq!(message.contains("may not be fully stored"), fail_terminal);
+            assert_eq!(stored, !fail_terminal);
             assert!(message.contains(&format!("see receipt {run_id}: ")));
             let lock = Workspace::lock(root).unwrap();
             let stored = lock.ledger().unwrap();

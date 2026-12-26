@@ -42,6 +42,11 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     if signal.getsignal(sig) != signal.SIG_IGN:
         signal.signal(sig, lambda sig, frame: os.killpg(child.pid, sig))
 rc = child.wait()
+if mode == "faulted":
+    # What the supervisor prints when only an earlier write failed.
+    with open(".ajob/receipts.json") as f:
+        run = json.load(f)["explicit"][0]["runId"]
+    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":True}))
 print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
 sys.exit(rc)
 "#;
@@ -454,6 +459,23 @@ fn a_run_names_the_write_that_failed_also_through_admission() {
             1,
             "heavy {heavy} {mode}: {error}"
         );
+    }
+}
+
+#[test]
+fn a_failed_write_during_the_run_keeps_the_stored_result() {
+    for (body, code) in [("exit 0", 0), ("exit 7", 1)] {
+        let f = fixture(true, body);
+        let out = invoke_output(&f, RUN, "faulted", code == 0);
+        assert_eq!(out.status.code(), Some(code));
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            error.contains("ajob: explicit: synthetic fault\n"),
+            "{error}"
+        );
+        let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(printed, f.json(RECEIPTS)["explicit"][0]);
+        assert_eq!(f.read("calls").matches("payload").count(), 1);
     }
 }
 

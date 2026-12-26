@@ -331,7 +331,7 @@ program = { command = "/usr/bin/true" }
                 }
                 100
             };
-            child::with_termination(true, || {
+            child::with_termination("test", true, || {
                 run_steps(
                     &root,
                     &job,

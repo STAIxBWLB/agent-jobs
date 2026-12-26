@@ -30,11 +30,13 @@ fn binding(r: &Receipt, ticket: &Ticket, scheduler: &Scheduler, id: &str) -> Res
 struct Fault {
     run_id: String,
     error: String,
+    // The final receipt is stored, only an earlier write failed.
+    stored: bool,
 }
 
 enum Admission {
     Deferred,
-    Faulted(String),
+    Faulted(Fault),
     Ended,
 }
 
@@ -88,7 +90,7 @@ fn admit(root: &Path, id: &str, run_id: &str, ticket: Ticket, timed: bool) -> Re
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<Fault>(line).ok())
         .find(|fault| fault.run_id == run_id);
-    Ok(fault.map_or(Admission::Ended, |fault| Admission::Faulted(fault.error)))
+    Ok(fault.map_or(Admission::Ended, Admission::Faulted))
 }
 
 pub(super) fn launch(
@@ -99,8 +101,10 @@ pub(super) fn launch(
     timed: bool,
 ) -> Result<Receipt> {
     let admission = admit(root, id, &r.run_id, ticket, timed);
-    if let Ok(Admission::Faulted(error)) = admission {
-        anyhow::bail!(error);
+    if let Ok(Admission::Faulted(fault)) = &admission {
+        ensure!(fault.stored, "{}", fault.error);
+        // The stored receipt still gives the result of the run.
+        crate::child::note(id, &fault.error);
     }
     // Without a supervisor this process stores the result. The ID has to be in
     // the error, because no receipt is printed.
@@ -145,6 +149,22 @@ pub(super) fn launch(
     Ok(r)
 }
 
+/// Run an admitted job and tell whether its last receipt was stored.
+pub(super) fn track(
+    root: &Path,
+    job: &Job,
+    r: Receipt,
+    mut publish: impl FnMut(&mut Receipt) -> Result<()>,
+) -> (Result<Receipt>, bool) {
+    let mut stored = false;
+    let result = run_admitted(root, job, r, |receipt| {
+        let write = publish(receipt);
+        stored = write.is_ok();
+        write
+    });
+    (result, stored)
+}
+
 #[doc(hidden)]
 pub fn supervise(root: &Path, id: &str) -> Result<u8> {
     let mut ticket = [0u8; 32];
@@ -174,14 +194,18 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
     lock.publish(id, &mut r)?;
     let root = lock.root().to_path_buf();
     drop(lock);
-    let result = crate::child::with_termination(job.needs_supervision(), || {
+    let result = crate::child::with_termination(id, job.needs_supervision(), || {
         let run_id = r.run_id.clone();
-        run_admitted(&root, job, r, |receipt| {
+        let (result, stored) = track(&root, job, r, |receipt| {
             Workspace::lock(&root)?.publish(id, receipt)
-        })
-        .inspect_err(|error| {
-            let error = format!("{error:#}");
-            if let Ok(fault) = serde_json::to_string(&Fault { run_id, error }) {
+        });
+        result.inspect_err(|error| {
+            let fault = Fault {
+                run_id,
+                error: format!("{error:#}"),
+                stored,
+            };
+            if let Ok(fault) = serde_json::to_string(&fault) {
                 // The launcher reads this. It has nobody else to tell.
                 let _ = writeln!(std::io::stdout(), "{fault}");
             }

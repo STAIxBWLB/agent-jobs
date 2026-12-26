@@ -275,7 +275,7 @@ kill -TERM "$PPID""#,
     assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{error}");
     let id = f.json("stored")["explicit"][0]["runId"].clone();
     let expected = format!("see receipt {}: ", id.as_str().unwrap());
-    assert!(error.starts_with("ajob: ") && error.lines().count() == 1);
+    assert!(error.starts_with("ajob: explicit: ") && error.lines().count() == 1);
     assert!(error.contains(&expected), "{error}");
     assert!(error.contains("receipts.json"), "{error}");
 }

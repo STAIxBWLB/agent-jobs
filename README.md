@@ -152,7 +152,7 @@ Live mode excludes Maru imports, external registrations and simulation-only heal
 
 - Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. ajob 0.3.0 and earlier print this JSON without the flag.
 - `--color=always` or `--color=never` overrides `NO_COLOR`, `FORCE_COLOR` and `CLICOLOR`. By default only a terminal gets color. JSON is never colored. Without a UTF-8 locale, or with `--ascii`, markers are ASCII.
-- `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2. A standard output that cannot be written, such as a file opened only for reading, is an error for every command.
+- `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2. A standard output that cannot be written, such as a file opened only for reading, is an error for every command. When a heavy run could not store an earlier write but its final receipt is stored, the reason goes to stderr as `ajob: <job>: <reason>` and the exit code is that of the run.
 
 ## Query from an agent
 

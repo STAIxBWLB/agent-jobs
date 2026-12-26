@@ -197,13 +197,20 @@ extern "C" fn handle_signal(signal: libc::c_int) {
     let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Report an error of a run that this process cannot return to its caller.
+pub(crate) fn note(id: &str, error: &str) {
+    use std::io::Write;
+    let error = error.replace(char::is_control, " ");
+    let _ = writeln!(io::stderr(), "ajob: {id}: {error}");
+}
+
 pub(crate) fn with_termination(
+    id: &str,
     timed: bool,
     run: impl FnOnce() -> anyhow::Result<Receipt>,
 ) -> anyhow::Result<Receipt> {
     #[cfg(unix)]
     {
-        use std::io::Write;
         let mut saved = Vec::new();
         let result = (|| {
             for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -248,8 +255,7 @@ pub(crate) fn with_termination(
                 if let Err(error) = &result {
                     // The signal ends this process before the caller can
                     // report the error, for example a result not stored.
-                    let error = format!("{error:#}").replace(char::is_control, " ");
-                    let _ = writeln!(io::stderr(), "ajob: {error}");
+                    note(id, &format!("{error:#}"));
                 }
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
@@ -259,7 +265,7 @@ pub(crate) fn with_termination(
     }
     #[cfg(not(unix))]
     {
-        let _ = timed;
+        let _ = (id, timed);
         run()
     }
 }
