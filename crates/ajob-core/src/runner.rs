@@ -197,16 +197,12 @@ impl Ledger {
     fn evictions(&self, id: &str) -> Result<Vec<usize>> {
         let rows = self.rows(id);
         let needed = rows.len().saturating_sub(HISTORY_LIMIT - 1);
-        // Repeated skips must not displace the last execution evidence.
-        let mut indices: Vec<_> = [false, true]
-            .into_iter()
-            .flat_map(|executed| {
-                rows.iter().enumerate().filter_map(move |(i, row)| {
-                    (row.executed() == executed && row.settled()).then_some(i)
-                })
-            })
-            .take(needed)
-            .collect();
+        // Repeated skips must not displace the last execution evidence, nor
+        // attempts that launched nothing the run that still decides `jobs`.
+        let deciding = rows.iter().rposition(Receipt::decides);
+        let mut indices: Vec<_> = (0..rows.len()).filter(|&i| rows[i].settled()).collect();
+        indices.sort_by_key(|&i| (Some(i) == deciding, rows[i].executed()));
+        indices.truncate(needed);
         // The caller removes by descending index, independent of priority.
         indices.sort_unstable();
         ensure!(
@@ -504,10 +500,17 @@ impl Receipt {
 
     /// A request that ended before any program was launched. An interruption
     /// that cannot prove this is not one.
-    pub(crate) fn started_nothing(&self) -> bool {
+    fn started_nothing(&self) -> bool {
         self.suppressed()
             || self.interrupted_before_spawn()
             || self.executed() && (self.started_at.is_none() || self.no_step_started())
+    }
+
+    /// Whether this run says if the job works. One that skipped every
+    /// unchanged step succeeded without a start.
+    pub(crate) fn decides(&self) -> bool {
+        let ended = self.executed() || self.process_outcome == Outcome::Interrupted;
+        self.ok() || ended && !self.started_nothing()
     }
 
     fn settled(&self) -> bool {

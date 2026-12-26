@@ -122,9 +122,7 @@ fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure
     let (last, finished_at) = rows.iter().rev().find_map(|row| {
         let mut copy = row.clone();
         copy.reconcile_owner();
-        let ended = copy.executed() || copy.process_outcome == Outcome::Interrupted;
-        // A run that skips every unchanged step succeeds without a start.
-        (copy.ok() || ended && !copy.started_nothing()).then_some((copy, row.finished_at))
+        copy.decides().then_some((copy, row.finished_at))
     })?;
     let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
     let succeeded = state.is_some_and(|s| s.last_success_at > Some(ended));

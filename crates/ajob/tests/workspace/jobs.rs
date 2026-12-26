@@ -133,6 +133,23 @@ fn an_attempt_that_launched_nothing_is_no_failure() {
         assert_eq!(only(&f)["failure"], exited);
         f.put(RECEIPTS, json!({"explicit":[row]}));
         assert_eq!(only(&f)["failure"], Value::Null);
+
+        // A full history of them does not evict the failure.
+        let mut rows = prior["explicit"].as_array().unwrap().clone();
+        let id = rows.last().unwrap()["runId"].clone();
+        rows.extend((0..100).map(|i| {
+            let mut row = row.clone();
+            row["runId"] = json!(format!("run-{i}"));
+            row["requestId"] = json!(format!("request-{i}"));
+            row
+        }));
+        f.put(RECEIPTS, json!({"explicit":rows}));
+        assert_eq!(only(&f)["failure"], exited);
+        fail(&f, "run");
+        let kept = rows_of(&f);
+        assert_eq!(kept.len(), 100);
+        assert_eq!(kept[0]["runId"], id);
+        assert_ne!(kept[1]["runId"], "run-0");
     }
 }
 
