@@ -227,15 +227,26 @@ impl Workspace {
 
     /// When each imported job last succeeded under its legacy owner. The state
     /// here does not say so: its success pair is ordered by the covered fire.
-    pub(crate) fn imported_successes(&self) -> Result<BTreeMap<String, u64>> {
+    /// An import also takes a success that only a legacy receipt proves. The
+    /// journal has no copy of that, but the receipt stays while ajob owns the job.
+    pub(crate) fn imported_successes(
+        &self,
+        evidence: &BTreeMap<String, crate::legacy::Evidence>,
+    ) -> Result<BTreeMap<String, u64>> {
         let history = self.history()?;
         let mut successes = BTreeMap::new();
         for migration in history.iter().filter_map(|c| c.migration.as_ref()) {
             for id in migration.ids() {
                 // Rollback reports an original state that cannot be read.
-                match migration.original_pair(id) {
-                    Ok((_, Some(at))) => successes.insert(id.clone(), at),
-                    _ => successes.remove(id),
+                let at = migration.original_pair(id).ok().and_then(|(_, at)| {
+                    at.or_else(|| {
+                        let state = evidence.get(id)?.checked_state().ok()?;
+                        state.run.last_success_at
+                    })
+                });
+                match at {
+                    Some(at) => successes.insert(id.clone(), at),
+                    None => successes.remove(id),
                 };
             }
         }

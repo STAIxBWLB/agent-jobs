@@ -254,7 +254,7 @@ impl Workspace {
         let diagnosis = self.report(renderer, Some(at))?.diagnosis;
         let state = self.snapshot()?;
         let states = self.states()?;
-        let imported = self.imported_successes()?;
+        let imported = self.imported_successes(&state.evidence)?;
         let mut entries = Vec::new();
         for (id, found) in diagnosis.unwrap_or_default() {
             let job = state.jobs.get(&id);

@@ -10,7 +10,12 @@ use ajob_core::{
 use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use launchd::LaunchAgent;
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 /// The calendar ends with the year 262142. A day less keeps every local date in it.
 const LAST_INSTANT: u64 = 8_210_266_790_399;
@@ -486,6 +491,9 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             !doctor || report.healthy()
         }
         Command::Jobs => {
+            // The console panel stops this process after 4 seconds.
+            let end = Instant::now() + Duration::from_secs(3);
+            let _ = host::DEADLINE.set(end);
             let read = || {
                 let root = root
                     .canonicalize()
@@ -497,7 +505,10 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 }
                 let adapter = Adapter::of(&workspace, cli.scheduler)?;
                 adapter.supported()?;
-                Ok((Some(adapter.mode()), workspace.entries(&adapter)?))
+                let jobs = workspace.entries(&adapter)?;
+                // A query that ran out of time says nothing about its job.
+                anyhow::ensure!(Instant::now() < end, "the scheduler queries timed out");
+                Ok((Some(adapter.mode()), jobs))
             };
             // The caller can show what this prints, and an error can quote the
             // workspace. A reader that stops reading must not keep it locked.

@@ -251,6 +251,28 @@ fn a_newer_maru_success_from_an_import_clears_a_failure() {
     assert_eq!(only(&f)["failure"]["finishedAt"], run["finishedAt"]);
 }
 
+/// Maru can have its receipt of a success without a state that names it.
+#[test]
+fn a_maru_success_that_only_a_receipt_proves_clears_a_failure() {
+    for (later, code) in [(false, json!(23)), (true, Value::Null)] {
+        let f = imported();
+        let run = output(f.command(&["run", "sample"]).output().unwrap());
+        let ended = run["finishedAt"].as_u64().unwrap();
+        let success = if later { ended + 600 } else { ended - 1 };
+        f.apply(&["rollback"]);
+        assert!(!f.root().join(STATE).exists());
+        f.put(
+            ".maru/jobs-state/sample.receipts.json",
+            json!([{"requestId":"req","runId":"maru","source":"calendar","jobRevision":"old",
+                "scheduledFireAt":run["scheduledFireAt"],"admittedAt":success,
+                "finishedAt":success,"verificationOutcome":"opaque",
+                "processOutcome":"exited","exitCode":0,"ledgerRecorded":true}]),
+        );
+        f.apply(IMPORT);
+        assert_eq!(only(&f)["failure"]["exitCode"], code);
+    }
+}
+
 /// A rollback hands our own success over, so it is no news when it returns.
 #[test]
 fn an_own_success_from_an_import_clears_no_later_failure() {

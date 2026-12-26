@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub use steps::StepReceipt;
 
@@ -317,7 +317,7 @@ fn run_admitted(
             r.process_outcome = Outcome::Running;
             if let Some(seconds) = job.timeout_seconds {
                 let (write, exit) = wait_while_publishing(&mut r, &mut publish, || {
-                    crate::child::wait(child, Some(seconds))
+                    crate::child::wait(child, Some(Duration::from_secs(seconds)))
                 });
                 running = write;
                 exit

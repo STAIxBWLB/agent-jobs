@@ -167,7 +167,10 @@ logs = { dir = "logs" }
       )),
       // Words, but none of the contract.
       ...[{ inventory: "broken" }, { outcome: "permission_denied" }, { verification: "err" },
-        { failure: { ...job.failure, outcome: "running" } }].map((change) => (
+        { failure: { ...job.failure, outcome: "running" } },
+        // Values that no run has.
+        { failure: { ...job.failure, exitCode: 0 } }, { failure: { ...job.failure, exitCode: 2 ** 31 } },
+        { failure: { ...job.failure, finishedAt: -1 } }, { dueAt: -1 }, { nextAt: 1.5 }].map((change) => (
         { api: 1, mode: "live", jobs: [{ ...job, ...change }] }
       )),
       { api: 1, mode: "live", jobs: [{ ...job, failure: { ...job.failure, outcome: "synthetic error" } }] },

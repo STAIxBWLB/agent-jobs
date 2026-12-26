@@ -345,11 +345,11 @@ impl Drop for SignalsToWaiter {
     }
 }
 
-pub fn wait(mut child: Child, seconds: Option<u64>) -> io::Result<(Outcome, Option<i32>)> {
-    let Some(seconds) = seconds else {
+pub fn wait(mut child: Child, limit: Option<Duration>) -> io::Result<(Outcome, Option<i32>)> {
+    let Some(limit) = limit else {
         return Ok((Outcome::Exited, child.wait()?.code()));
     };
-    wait_group(child, Instant::now(), Duration::from_secs(seconds))
+    wait_group(child, Instant::now(), limit)
 }
 
 // Leaves an exited child unreaped, so its process group can still be killed.
@@ -650,7 +650,7 @@ mod tests {
         while child.try_wait().unwrap().is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let result = wait(child, Some(5)).unwrap();
+        let result = wait(child, Some(Duration::from_secs(5))).unwrap();
         assert!(matches!(result, (Outcome::Exited, Some(7))));
     }
 

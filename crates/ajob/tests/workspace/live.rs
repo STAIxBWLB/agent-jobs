@@ -667,6 +667,29 @@ fn the_mcp_server_reads_its_own_workspace_when_the_path_is_swapped_and_restored(
     server.close();
 }
 
+/// The console panel stops `ajob jobs` after 4 seconds, but not its query.
+#[test]
+fn jobs_ends_a_slow_query_before_its_caller_gives_up() {
+    let f = fixture();
+    apply(&f, "install");
+    assert_eq!(
+        ok(&mut cmd(&f, &["jobs"]))["jobs"][0]["inventory"],
+        "aligned"
+    );
+    for name in ["launchctl", "systemctl"] {
+        let script = "#!/bin/sh\necho $$ > \"$ROOT/query\"\nexec /bin/sleep 30\n";
+        fs::write(f.root().join("bin").join(name), script).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let out = cmd(&f, &["jobs"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(start.elapsed().as_millis() < 3900, "{:?}", start.elapsed());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Cannot read"));
+    let query = f.read("query").trim().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_eq!(unsafe { libc::kill(query, 0) }, -1);
+}
+
 #[test]
 fn a_relative_path_entry_never_runs_a_program_of_the_workspace() {
     let f = fixture();

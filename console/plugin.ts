@@ -28,17 +28,21 @@ const outcomes = [
   ...failures, "admitted", "running", "deferred", "skipped_active", "deduplicated", "disabled",
   "not_started", "skipped_unchanged", "unknown",
 ];
-const whole = (value: unknown): value is number | null => value === null || Number.isInteger(value);
+const within = (value: unknown, low: number, high: number) =>
+  value === null || (Number.isInteger(value) && (value as number) >= low && (value as number) <= high);
+const instant = (value: unknown) => within(value, 0, Number.MAX_SAFE_INTEGER);
+const status = (value: unknown) => within(value, -(2 ** 31), 2 ** 31 - 1);
 
 /** The fields the panel shows and nothing else. Throws on a row it cannot show. */
 function row(job: Job): Job {
   const { id, inventory, dueAt, outcome, verification, nextAt } = job;
   const words = inventories.includes(inventory) && outcomes.includes(outcome)
     && verifications.includes(verification);
-  if (!name(id) || !words || !whole(dueAt) || !whole(nextAt)) throw new Error("unexpected job");
+  if (!name(id) || !words || !instant(dueAt) || !instant(nextAt)) throw new Error("unexpected job");
   if (job.failure === null) return { id, inventory, dueAt, outcome, verification, nextAt, failure: null };
   const { outcome: ended, exitCode, finishedAt } = job.failure;
-  if (!failures.includes(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
+  const success = ended === "exited" && exitCode === 0;
+  if (!failures.includes(ended) || success || !status(exitCode) || !instant(finishedAt)) throw new Error("unexpected failure");
   const failure = { outcome: ended, exitCode, finishedAt };
   return { id, inventory, dueAt, outcome, verification, nextAt, failure };
 }
@@ -153,8 +157,8 @@ export default {
           if (await realpath(workspace) !== workspace) return { error: "workspace" };
           if (!(await lstat(binary)).isFile()) return { error: "status" };
           // The console expects a snapshot in 5 seconds. The binary waits up to 2 of them for the
-          // workspace lock, and a scheduler that answers later than that shows the hint until
-          // the next poll. One job takes about 250 bytes, so 1 MiB holds about 4000 jobs.
+          // workspace lock and ends its scheduler queries after 3, so none is left behind. Until
+          // the next poll the panel then shows the hint. One job takes about 250 bytes, so 1 MiB holds about 4000 jobs.
           const { stdout } = await run(binary, ["--workspace", workspace, "jobs"], {
             timeout: 4000, maxBuffer: 1024 * 1024, encoding: "utf8",
           });
