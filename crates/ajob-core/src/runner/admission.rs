@@ -24,11 +24,13 @@ fn binding(r: &Receipt, ticket: &Ticket, scheduler: &Scheduler, id: &str) -> Res
     ))
 }
 
-// What the admitted supervisor could not store. The run ID ties the record to
-// this admission, so other wrapper output is never taken for a cause.
+// What the admitted supervisor could not store. The wrapper shares its stdout
+// and can read the run ID, so the ticket proves who wrote the record. That is
+// no defense against a wrapper that reads the ticket it passes on.
 #[derive(Serialize, Deserialize)]
 struct Fault {
-    run_id: String,
+    proof: String,
+    // Names the receipt, because the launcher may have no other text to show.
     error: String,
     // The final receipt is stored, only an earlier write failed.
     stored: bool,
@@ -36,15 +38,33 @@ struct Fault {
 
 impl Fault {
     /// The launcher reads this line. The supervisor has nobody else to tell.
-    fn report(run_id: &str, error: &anyhow::Error, stored: bool) {
-        let fault = Fault {
-            run_id: run_id.into(),
-            error: format!("{error:#}"),
-            stored,
-        };
-        if let Ok(fault) = serde_json::to_string(&fault) {
-            let _ = writeln!(std::io::stdout(), "{fault}");
+    fn report(ticket: &Ticket, error: &anyhow::Error, stored: bool) {
+        let error = format!("{error:#}");
+        let line = Self::prove(ticket, &error, stored).and_then(|proof| {
+            Ok(serde_json::to_string(&Fault {
+                proof,
+                error,
+                stored,
+            })?)
+        });
+        if let Ok(line) = line {
+            let _ = writeln!(std::io::stdout(), "{line}");
         }
+    }
+
+    fn prove(ticket: &Ticket, error: &str, stored: bool) -> Result<String> {
+        digest(&("fault", ticket, error, stored))
+    }
+
+    /// Find the supervisor's record among the lines of the wrapper.
+    fn find(output: &[u8], ticket: &Ticket) -> Option<Self> {
+        output
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Self>(line).ok())
+            .find(|fault| {
+                Self::prove(ticket, &fault.error, fault.stored)
+                    .is_ok_and(|proof| proof == fault.proof)
+            })
     }
 }
 
@@ -54,7 +74,7 @@ enum Admission {
     Ended,
 }
 
-fn admit(root: &Path, id: &str, run_id: &str, ticket: Ticket, timed: bool) -> Result<Admission> {
+fn admit(root: &Path, id: &str, ticket: Ticket, timed: bool) -> Result<Admission> {
     let (read, mut write) = std::io::pipe()?;
     write.write_all(&ticket)?;
     drop(write);
@@ -100,16 +120,7 @@ fn admit(root: &Path, id: &str, run_id: &str, ticket: Ticket, timed: bool) -> Re
     {
         return Ok(Admission::Deferred);
     }
-    let fault = output
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Fault>(line).ok())
-        .find(|fault| fault.run_id == run_id);
-    Ok(fault.map_or(Admission::Ended, |mut fault| {
-        // A supervisor that cannot store the result exits with 1 or ends by a
-        // signal. After any other exit the ledger is right and the line is not.
-        fault.stored |= status.code().is_some_and(|code| code != 1 && code < 128);
-        Admission::Faulted(fault)
-    }))
+    Ok(Fault::find(&output, &ticket).map_or(Admission::Ended, Admission::Faulted))
 }
 
 pub(super) fn launch(
@@ -119,7 +130,7 @@ pub(super) fn launch(
     ticket: Ticket,
     timed: bool,
 ) -> Result<Receipt> {
-    let admission = admit(root, id, &r.run_id, ticket, timed);
+    let admission = admit(root, id, ticket, timed);
     let (deferred, fault) = match admission {
         Ok(Admission::Deferred) => (true, None),
         Ok(Admission::Faulted(fault)) => (false, Some(fault)),
@@ -159,8 +170,8 @@ fn settle(
         (Err(error), Some(fault)) => anyhow::bail!("{}. {error:#}", fault.error),
         (Err(error), None) => return Err(error.context(unstored)),
     };
-    // Only the ledger tells whether a supervisor took the run over. The wrapper
-    // can print a fault without having started one.
+    // Only the ledger tells whether a supervisor took the run over. It reports a
+    // fault also when it could not.
     let ours = row.process_outcome == Outcome::Admitted && row.owner == r.owner;
     if let Some(fault) = fault {
         ensure!(fault.stored || ours, "{}", fault.error);
@@ -246,18 +257,78 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
     // launcher then has no other way to learn the cause.
     lock.publish(id, &mut r)
         .with_context(|| format!("the supervisor cannot take over, see receipt {}", r.run_id))
-        .inspect_err(|error| Fault::report(&r.run_id, error, false))?;
+        .inspect_err(|error| Fault::report(&ticket, error, false))?;
     let root = lock.root().to_path_buf();
     drop(lock);
     let result = crate::child::with_termination(id, job.needs_supervision(), || {
-        let run_id = r.run_id.clone();
         let (result, stored) = track(&root, job, r, |receipt| {
             Workspace::lock(&root)?.publish(id, receipt)
         });
-        result.inspect_err(|error| Fault::report(&run_id, error, stored))
+        result.inspect_err(|error| Fault::report(&ticket, error, stored))
     })?;
     Ok(result
         .exit_code
         .and_then(|n| u8::try_from(n).ok())
         .unwrap_or(1))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_supervisor_fault_decides_whether_the_result_is_stored() {
+        let mut jobs: Jobs =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json")).unwrap();
+        let job = jobs.jobs.remove(0);
+        let temp = tempfile::tempdir().unwrap();
+        let admitted = Receipt::new(&job, Source::Manual).unwrap();
+        let mut row = admitted.clone();
+        // The supervisor owns the finished row. The last sync can fail although
+        // the ledger already shows it.
+        row.owner.as_mut().unwrap().start = "1:0".into();
+        row.process_outcome = Outcome::Exited;
+        row.exit_code = Some(1);
+        row.finished_at = Some(now());
+        row.ledger_recorded = true;
+        let ledger = Ledger(BTreeMap::from([(job.id.clone(), vec![row])]));
+        Workspace::lock(temp.path())
+            .unwrap()
+            .save(LEDGER, &ledger)
+            .unwrap();
+
+        let ticket = [7; 32];
+        let line = |ticket, error: &str, stored| {
+            let proof = Fault::prove(ticket, error, stored).unwrap();
+            let error = error.into();
+            serde_json::to_string(&Fault {
+                proof,
+                error,
+                stored,
+            })
+            .unwrap()
+        };
+        let forged = line(&[8; 32], "forged", false);
+        let altered = line(&ticket, "sync failed", true).replace("true", "false");
+        let settle = |output: String| {
+            let fault = Fault::find(output.as_bytes(), &ticket);
+            let mut note = false;
+            let row = admitted.clone();
+            let result = settle(temp.path(), &job.id, row, false, fault.as_ref(), &mut note);
+            (result.map(|r| r.exit_code).map_err(|e| e.to_string()), note)
+        };
+        let unstored = line(&ticket, "sync failed", false);
+        for output in [
+            format!("{forged}\n{altered}\n{unstored}\n"),
+            format!("{unstored}\n{altered}\n{forged}\n"),
+        ] {
+            assert_eq!(settle(output), (Err("sync failed".into()), false));
+        }
+        assert_eq!(
+            settle(format!("{forged}\n{altered}\n")),
+            (Ok(Some(1)), false)
+        );
+        let stored = line(&ticket, "earlier write failed", true);
+        assert_eq!(settle(format!("{forged}\n{stored}\n")), (Ok(Some(1)), true));
+    }
 }
