@@ -98,8 +98,9 @@ fn the_report_follows_color_locale_and_width() {
     ));
 
     let glyphs = |view: &str| {
-        // The path is the caller's and can hold any character.
-        ["▸", "✗", "→"].map(|glyph| view.lines().any(|l| l.trim_start().starts_with(glyph)))
+        // The path is the caller's and can hold any character. Its wrapped
+        // lines have more indentation than any marker.
+        ["▸ ", "  ✗ ", "    → "].map(|glyph| view.lines().any(|l| l.starts_with(glyph)))
     };
     assert_eq!(glyphs(&view), [true; 3], "{view}");
     let (_, narrow) = run(&["doctor"], &[("LANG", "C"), ("COLUMNS", "80")]);
@@ -256,6 +257,17 @@ fn a_stdout_open_only_for_reading_is_an_error() {
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
         assert!(err.contains(": cannot write to stdout: "), "{err}");
     }
+    // The run is over and must not be repeated because of this error.
+    f.apply(&["install"]);
+    let out = human(&f, &["run", "explicit"])
+        .stdout(fs::File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    let id = f.json(RECEIPTS)["explicit"][0]["runId"].clone();
+    let id = id.as_str().unwrap();
+    let expected = format!("run succeeded, see receipt {id}: cannot write to stdout: ");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains(&expected));
     // Nobody would see that the replies are lost.
     f.write(
         "ping",

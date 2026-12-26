@@ -358,12 +358,12 @@ fn finish(
         (Ok(()), Ok(())) => Ok(r),
         (Err(error), Ok(())) => Err(error.context(format!("run stopped, see receipt {id}"))),
         // The admitted receipt is stored in any case.
-        (running, terminal) => both(running, terminal)
-            .context(format!(
-                "the result may not be fully stored, see receipt {id}"
-            ))
-            .map(|()| r),
+        (running, terminal) => both(running, terminal).context(unstored(id)).map(|()| r),
     }
+}
+
+fn unstored(id: &str) -> String {
+    format!("the result may not be fully stored, see receipt {id}")
 }
 
 /// Keep both causes when two writes fail.

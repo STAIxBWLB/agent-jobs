@@ -102,8 +102,11 @@ pub(super) fn launch(
     if let Ok(Admission::Faulted(error)) = admission {
         anyhow::bail!(error);
     }
-    let lock = Workspace::lock(root)?;
-    let ledger = lock.ledger()?;
+    // Without a supervisor this process stores the result. The ID has to be in
+    // the error, because no receipt is printed.
+    let unstored = unstored(&r.run_id);
+    let lock = Workspace::lock(root).with_context(|| unstored.clone())?;
+    let ledger = lock.ledger().with_context(|| unstored.clone())?;
     let row = ledger
         .rows(id)
         .iter()
@@ -136,7 +139,9 @@ pub(super) fn launch(
             "Check for changes to the job declaration or registration."
         ));
     }
-    lock.publish(id, &mut r)?;
+    lock.publish(id, &mut r)
+        .context("cannot publish terminal receipt")
+        .context(unstored)?;
     Ok(r)
 }
 

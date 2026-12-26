@@ -15,6 +15,10 @@ assert "TOKEN" not in os.environ
 with open("calls","a") as f:
     f.write("admit\n")
 mode = os.environ.get("STUB_MODE")
+if mode in ("defer-unstored", "broken-unstored"):
+    os.remove(".ajob/state.json")
+    os.mkdir(".ajob/state.json")
+    mode = mode.split("-")[0]
 if mode == "defer":
     print(json.dumps({"outcome":"deferred","reason":"fixture-secret-do-not-log"}))
     sys.exit(75)
@@ -414,28 +418,42 @@ fn minimal_path_uses_home_tools_and_warns_only_for_missing_scheduler_tools() {
 
 #[test]
 fn a_run_names_the_write_that_failed_also_through_admission() {
-    for heavy in [false, true] {
-        let f = fixture(heavy, "rm .ajob/state.json; mkdir .ajob/state.json");
+    // In the last two the launcher stores the result, not a supervisor.
+    for (heavy, mode) in [
+        (false, "pass"),
+        (true, "pass"),
+        (true, "defer-unstored"),
+        (true, "broken-unstored"),
+    ] {
+        let body = match mode {
+            "pass" => "rm .ajob/state.json; mkdir .ajob/state.json",
+            _ => "exit 0",
+        };
+        let f = fixture(heavy, body);
         let out = f
             .command(RUN)
             .env_clear()
             .env("HOME", f.root().join("home"))
             .env("PATH", format!("{}:/bin", f.root().join("bin").display()))
-            .env("STUB_MODE", "pass")
+            .env("STUB_MODE", mode)
             .output()
             .unwrap();
         check_redaction(&out);
         let error = String::from_utf8_lossy(&out.stderr);
         let id = f.json(RECEIPTS)["explicit"][0]["runId"].clone();
         let id = id.as_str().unwrap();
-        assert!(!out.status.success(), "heavy {heavy}: {error}");
+        assert!(!out.status.success(), "heavy {heavy} {mode}: {error}");
         for part in [
             &format!("may not be fully stored, see receipt {id}: ")[..],
             "state.json",
         ] {
-            assert!(error.contains(part), "heavy {heavy}: {error}");
+            assert!(error.contains(part), "heavy {heavy} {mode}: {error}");
         }
-        assert_eq!(error.matches(id).count(), 1, "heavy {heavy}: {error}");
+        assert_eq!(
+            error.matches(id).count(),
+            1,
+            "heavy {heavy} {mode}: {error}"
+        );
     }
 }
 

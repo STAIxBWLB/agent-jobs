@@ -380,10 +380,18 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             };
             let receipt = execute(&root, &adapter, id, source)?;
             // First, so that a failed write of the receipt cannot hide it.
-            if receipt.guidance.is_some() || !receipt.ok() {
+            let explained = receipt.guidance.is_some() || !receipt.ok();
+            if explained {
                 explain(id, "run", &receipt, style);
             }
-            print(&receipt)?;
+            match print(&receipt) {
+                // A caller must not repeat a run only because of this error.
+                Err(error) if !explained => {
+                    let run = &receipt.run_id;
+                    return Err(error.context(format!("run succeeded, see receipt {run}")));
+                }
+                printed => printed?,
+            }
             receipt.ok()
         }
         Command::Next { id, after, count } => {
