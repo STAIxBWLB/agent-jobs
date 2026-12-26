@@ -353,10 +353,12 @@ fn a_drifted_guard_blocks_the_suggested_install() {
 fn an_ownership_conflict_replaces_the_suggested_install() {
     let f = standalone("/usr/bin/true");
     let shown = |f: &Fixture| {
-        let out = human(f, &["status"]).env("COLUMNS", "200").output();
-        text(&out.unwrap().stdout).to_owned()
+        // Join the lines that a long workspace path continues.
+        let out = human(f, &["status"]).output().unwrap();
+        let words: Vec<_> = text(&out.stdout).split_whitespace().collect();
+        words.join(" ")
     };
-    assert!(shown(&f).contains("install --id explicit"));
+    assert!(shown(&f).contains("install --id explicit"), "{}", shown(&f));
     let jobs = f.read(JOBS);
     // The first job names an external schedule that is not there. The second
     // one has a schedule whose external owner it does not name.
@@ -374,7 +376,7 @@ fn an_ownership_conflict_replaces_the_suggested_install() {
         f.put(SCHEDULER, json!({ "units": units }));
         let view = shown(&f);
         assert!(!view.contains("install --id"), "{view}");
-        let detail = format!("explicit: cannot be installed: {reason}\n");
+        let detail = format!("explicit: cannot be installed: {reason} ");
         assert!(view.contains(&detail), "{view}");
         let plan = f.call(&["install", "--id", "explicit"]);
         assert_eq!(plan["selected"], json!([]));

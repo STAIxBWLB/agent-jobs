@@ -408,21 +408,19 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         Command::Tick => {
             let mut receipts = Vec::new();
             let mut ok = true;
-            for job in tick(&root, &adapter)? {
-                match job.result {
-                    Ok(receipt) => {
-                        if !receipt.ok() {
-                            explain(&job.id, "recovery", &receipt, style);
-                            ok = false;
-                        }
-                        receipts.push(receipt);
-                    }
-                    Err(error) => {
-                        report::error(&job.id, &format!("{error:#}"), style);
+            tick(&root, &adapter, |id, result| match result {
+                Ok(receipt) => {
+                    if !receipt.ok() {
+                        explain(id, "recovery", &receipt, style);
                         ok = false;
                     }
+                    receipts.push(receipt);
                 }
-            }
+                Err(error) => {
+                    report::error(id, &format!("{error:#}"), style);
+                    ok = false;
+                }
+            })?;
             print(&receipts)?;
             ok
         }

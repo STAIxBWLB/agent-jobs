@@ -97,6 +97,52 @@ fn interrupted_tick_never_admits_the_second_due_job() {
 }
 
 #[test]
+fn a_stopped_tick_keeps_the_storage_error_of_an_earlier_job() {
+    // The first job drops its own receipt once its start is stored.
+    let f = declared(
+        false,
+        r#"if [ ! -f first ]; then
+: > first
+until /usr/bin/grep -q '"running"' .ajob/receipts.json; do /bin/sleep 0.01; done
+echo '{}' > .ajob/receipts.json
+exit 0
+fi
+: > ready
+exec /bin/sleep 15"#,
+        r#", recoveryMode = "missedFire", recoveryIntervalSeconds = 30"#,
+    );
+    let jobs = f
+        .read(JOBS)
+        .replace("timeoutSeconds = 1\n", "timeoutSeconds = 12\n");
+    let second = jobs[jobs.find("[[jobs]]").unwrap()..].replace("explicit", "second");
+    f.write(JOBS, &(jobs + &second));
+    f.put(".ajob/state.json", json!({"explicit":{}, "second":{}}));
+    f.apply(INSTALL);
+    let runner = f
+        .command(TICK)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(|| f.root().join("ready").exists());
+    // SAFETY: the runner is an unreaped child of this process.
+    unsafe { libc::kill(runner.id() as i32, libc::SIGTERM) };
+    let out = runner.wait_with_output().unwrap();
+    assert_eq!(out.status.signal(), Some(15));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("ajob: explicit: the result may not be fully stored, see receipt "),
+        "{error}"
+    );
+    let ledger = f.json(RECEIPTS);
+    assert!(ledger.get("explicit").is_none());
+    assert_eq!(ledger["second"][0]["processOutcome"], "interrupted");
+}
+
+#[test]
 fn inherited_ignored_hup_stays_ignored_in_runner_and_child() {
     let f = fixture(
         false,

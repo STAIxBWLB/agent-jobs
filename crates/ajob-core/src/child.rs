@@ -549,8 +549,13 @@ fn has_live_member(group: i32) -> bool {
 /// ended since the listing may be missing.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn lists_live_member(proc: &Path, group: i32) -> bool {
-    // This mount option hides the processes of other users.
-    let hidden = |mounts: String| mounts.contains("hidepid=");
+    // This mount option hides the processes of other users, unless it is off.
+    let hidden = |mounts: String| {
+        mounts
+            .split([' ', ',', '\n'])
+            .filter_map(|option| option.strip_prefix("hidepid="))
+            .any(|value| !matches!(value, "0" | "off"))
+    };
     if fs::read_to_string(proc.join("self/mountinfo")).map_or(true, hidden) {
         return true;
     }
@@ -727,6 +732,16 @@ mod tests {
         assert!(check(plain, Some("8 (c) S 1 7 7 0")));
         assert!(check(plain, Some("unreadable")));
         assert!(check(hidden, None));
+        assert!(!check(
+            Some("22 28 0:21 / /proc rw - proc proc rw,hidepid=0"),
+            None
+        ));
+        let off = "22 28 0:21 / /proc rw - proc proc rw,hidepid=off,gid=4\n";
+        assert!(!check(Some(off), None));
+        assert!(check(
+            Some("22 28 0:21 / /proc rw - proc proc rw,gid=4,hidepid=2\n"),
+            None
+        ));
         assert!(check(None, None));
     }
 

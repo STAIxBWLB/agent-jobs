@@ -34,6 +34,20 @@ struct Fault {
     stored: bool,
 }
 
+impl Fault {
+    /// The launcher reads this line. The supervisor has nobody else to tell.
+    fn report(run_id: &str, error: &anyhow::Error, stored: bool) {
+        let fault = Fault {
+            run_id: run_id.into(),
+            error: format!("{error:#}"),
+            stored,
+        };
+        if let Ok(fault) = serde_json::to_string(&fault) {
+            let _ = writeln!(std::io::stdout(), "{fault}");
+        }
+    }
+}
+
 enum Admission {
     Deferred,
     Faulted(Fault),
@@ -101,32 +115,44 @@ pub(super) fn launch(
     timed: bool,
 ) -> Result<Receipt> {
     let admission = admit(root, id, &r.run_id, ticket, timed);
-    if let Ok(Admission::Faulted(fault)) = &admission {
-        ensure!(fault.stored, "{}", fault.error);
+    let (deferred, fault) = match admission {
+        Ok(Admission::Deferred) => (true, None),
+        Ok(Admission::Faulted(fault)) => (false, Some(fault)),
+        Ok(Admission::Ended) | Err(_) => (false, None),
+    };
+    // Without a supervisor this process stores the result. The ID has to be in
+    // the error, because no receipt is printed. A fault names it already.
+    let unstored = unstored(&r.run_id);
+    let read = Workspace::lock(root).and_then(|lock| {
+        let ledger = lock.ledger()?;
+        let row = ledger.rows(id).iter().find(|row| row.run_id == r.run_id);
+        let row = row.context("admission receipt missing")?.clone();
+        Ok((lock, row))
+    });
+    let (lock, row) = match (read, &fault) {
+        (Ok(read), _) => read,
+        (Err(error), Some(fault)) => anyhow::bail!("{}. {error:#}", fault.error),
+        (Err(error), None) => return Err(error.context(unstored)),
+    };
+    // Only the ledger tells whether a supervisor took the run over. The wrapper
+    // can print a fault without having started one.
+    let ours = row.process_outcome == Outcome::Admitted && row.owner == r.owner;
+    if let Some(fault) = &fault {
+        ensure!(fault.stored || ours, "{}", fault.error);
         // The stored receipt still gives the result of the run.
         crate::child::note(id, &fault.error);
     }
-    // Without a supervisor this process stores the result. The ID has to be in
-    // the error, because no receipt is printed.
-    let unstored = unstored(&r.run_id);
-    let lock = Workspace::lock(root).with_context(|| unstored.clone())?;
-    let ledger = lock.ledger().with_context(|| unstored.clone())?;
-    let row = ledger
-        .rows(id)
-        .iter()
-        .find(|row| row.run_id == r.run_id)
-        .context("admission receipt missing")?;
     if row.finished_at.is_some() && row.ledger_recorded {
-        return Ok(row.clone());
+        return Ok(row);
     }
     // A lost wrapper cannot publish over a supervisor or its live payload.
     ensure!(
-        row.process_outcome == Outcome::Admitted && row.owner == r.owner,
+        ours,
         "admitted supervisor interrupted, check status and job logs, see receipt {}",
         r.run_id
     );
     r.finished_at = Some(now());
-    if matches!(admission, Ok(Admission::Deferred)) {
+    if deferred {
         r.process_outcome = Outcome::Deferred;
         r.exit_code = Some(75);
         r.guidance = Some(match r.source {
@@ -191,7 +217,11 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
         "admission changed"
     );
     r.owner = Some(Identity::read(std::process::id()).context("missing supervisor identity")?);
-    lock.publish(id, &mut r)?;
+    // The ledger can name this process although the write reports an error. The
+    // launcher then has no other way to learn the cause.
+    lock.publish(id, &mut r)
+        .with_context(|| format!("the supervisor cannot take over, see receipt {}", r.run_id))
+        .inspect_err(|error| Fault::report(&r.run_id, error, false))?;
     let root = lock.root().to_path_buf();
     drop(lock);
     let result = crate::child::with_termination(id, job.needs_supervision(), || {
@@ -199,17 +229,7 @@ pub fn supervise(root: &Path, id: &str) -> Result<u8> {
         let (result, stored) = track(&root, job, r, |receipt| {
             Workspace::lock(&root)?.publish(id, receipt)
         });
-        result.inspect_err(|error| {
-            let fault = Fault {
-                run_id,
-                error: format!("{error:#}"),
-                stored,
-            };
-            if let Ok(fault) = serde_json::to_string(&fault) {
-                // The launcher reads this. It has nobody else to tell.
-                let _ = writeln!(std::io::stdout(), "{fault}");
-            }
-        })
+        result.inspect_err(|error| Fault::report(&run_id, error, stored))
     })?;
     Ok(result
         .exit_code

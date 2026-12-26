@@ -35,6 +35,14 @@ if mode == "drift":
     data = json.loads(path.read_text())
     data["units"][0]["active"] = False
     path.write_text(json.dumps(data))
+if mode == "sealed":
+    # The supervisor can replace the ledger but cannot sync its directory.
+    os.chmod(".ajob", 0o300)
+if mode in ("forged", "forged-unstored"):
+    with open(".ajob/receipts.json") as f:
+        run = json.load(f)["explicit"][-1]["runId"]
+    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":mode=="forged"}))
+    sys.exit(1)
 if mode == "slow":
     time.sleep(1.2)
 child = subprocess.Popen(sys.argv[6:], preexec_fn=os.setpgrp)
@@ -495,6 +503,48 @@ fn a_fault_of_a_run_that_stays_on_hold_reaches_the_caller() {
     assert!(row["finishedAt"].is_null());
     let run = row["runId"].as_str().unwrap();
     assert!(error.contains(&format!("see receipt {run}")), "{error}");
+}
+
+#[test]
+fn a_failed_takeover_names_its_cause_and_the_receipt() {
+    let f = fixture(true, "exit 0");
+    let out = f
+        .command(RUN)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .env("STUB_MODE", "sealed")
+        .output()
+        .unwrap();
+    let dir = f.root().join(".ajob");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    let receipt = format!("see receipt {}: ", row["runId"].as_str().unwrap());
+    assert!(!out.status.success() && out.stdout.is_empty(), "{error}");
+    for part in ["cannot take over", &receipt, "ermission denied"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(row["startedAt"].is_null() && row["finishedAt"].is_null());
+    assert_eq!(f.read("calls"), "admit\n");
+}
+
+#[test]
+fn a_fault_without_a_supervisor_leaves_no_open_admission() {
+    for mode in ["forged", "forged-unstored"] {
+        let f = fixture(true, "exit 0");
+        let out = invoke_output(&f, RUN, mode, false);
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(error.contains("synthetic fault"), "{mode}: {error}");
+        assert!(error.contains("Payload not started"), "{mode}: {error}");
+        let row = output(out);
+        assert_eq!(row["processOutcome"], "failed");
+        assert_eq!(row["ledgerRecorded"], true);
+        assert!(row["finishedAt"].is_number() && row["startedAt"].is_null());
+        assert_eq!(row, f.json(RECEIPTS)["explicit"][0]);
+        assert_eq!(invoke(&f, RUN, "pass", true)["exitCode"], 0);
+        assert_eq!(f.read("calls").matches("payload").count(), 1);
+    }
 }
 
 #[path = "termination.rs"]

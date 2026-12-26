@@ -235,8 +235,13 @@ fn interrupted_rollback_still_carries_a_completed_fire() {
                 )
                 .unwrap();
         }
-        let ran = crate::tick(&root, &Simulated).unwrap();
-        assert_eq!(ran.len(), 1);
+        let mut ran = 0;
+        crate::tick(&root, &Simulated, |_, result| {
+            result.unwrap();
+            ran += 1;
+        })
+        .unwrap();
+        assert_eq!(ran, 1);
         let workspace = Workspace::lock(&root).unwrap();
         let fire = workspace.states().unwrap()["sample"]
             .last_success_fire_at
