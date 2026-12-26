@@ -136,6 +136,62 @@ fn payload_signalling_the_runner_then_exiting_keeps_the_interruption() {
 }
 
 #[test]
+fn signal_and_exit_while_the_runner_is_stopped_are_an_interruption() {
+    let f = fixture(
+        false,
+        r#"echo $$ > pid
+kill -STOP "$PPID"
+kill -TERM "$PPID"
+exit 0"#,
+    );
+    let mut runner = f
+        .command(EXEC)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .spawn()
+        .unwrap();
+    // The stopped runner cannot reap the payload. It meets the signal and the
+    // exit together when it continues.
+    until(|| f.root().join("pid").exists() && !f.read("pid").is_empty());
+    let pid = f.read("pid").trim().parse().unwrap();
+    until(|| stopped(pid));
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-CONT", &runner.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(runner.wait().unwrap().signal(), Some(15));
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+}
+
+#[test]
+fn a_parent_that_ignores_sigchld_does_not_change_the_outcome() {
+    let f = fixture(false, "exit 19");
+    let out = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os,signal,sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])",
+            AJOB,
+            "--workspace",
+        ])
+        .arg(f.root())
+        .args(EXEC)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .output()
+        .unwrap();
+    let row = output(out);
+    assert_eq!(row["processOutcome"], "exited");
+    assert_eq!(row["exitCode"], 19);
+}
+
+#[test]
 fn signal_while_publishing_does_not_replace_an_observed_exit() {
     let f = declared(
         false,
