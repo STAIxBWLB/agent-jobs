@@ -19,12 +19,27 @@ pub fn home() -> Result<PathBuf> {
         .context("missing absolute home directory")
 }
 
+/// Find a tool of the host. A relative `PATH` entry would run a program of the
+/// workspace whenever that is the current directory, so it is skipped.
+fn tool(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
 // Capture diagnostics without a blocking read on an inherited pipe. Host
 // command stdout is never parsed to decide whether launchd loaded a unit.
 pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
     let command = format!("{program} {}", args.join(" "));
     ensure!(env::var_os("PATH").is_some(), "{command}: missing PATH");
     let (mut errors, writer) = UnixStream::pair()?;
+    let program = tool(program).with_context(|| {
+        format!("cannot start {command}: {program} is in no absolute PATH directory")
+    })?;
     let child = Command::new(program)
         .args(args)
         .process_group(0)

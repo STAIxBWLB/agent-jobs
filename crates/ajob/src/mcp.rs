@@ -98,6 +98,15 @@ impl RpcError {
     }
 }
 
+fn parse(frame: &[u8]) -> serde_json::Result<Value> {
+    // An object with the private key of `RawValue` would become its content in
+    // a `Value`. Only reading it as `RawValue` refuses that key.
+    let _: &RawValue = serde_json::from_slice(frame)?;
+    let mut request = serde_json::from_slice(frame)?;
+    restore_integers(&mut request, frame);
+    Ok(request)
+}
+
 /// JSON Schema and JSON-RPC count `5.0` and `5e0` as integers. A parsed float
 /// can already be rounded, so decide from the digits in the frame. A number that
 /// is no integer stays a float, which no check accepts.
@@ -146,20 +155,26 @@ enum Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    fn parse(params: &'a Value) -> Option<Self> {
+    /// An error for a malformed request or an unknown tool, `None` for arguments
+    /// that do not fit the schema.
+    fn parse(params: &'a Value) -> Result<Option<Self>, RpcError> {
         let known = |value: &Value, allowed: &[&str]| {
             value
                 .as_object()
                 .is_some_and(|map| map.keys().all(|key| allowed.contains(&key.as_str())))
         };
-        if !known(params, &["name", "arguments", "_meta"]) {
-            return None;
-        }
+        let name = params["name"].as_str().ok_or(INVALID_PARAMS)?;
         let args = params.get("arguments");
+        if !known(params, &["name", "arguments", "_meta"])
+            || !args.is_none_or(Value::is_object)
+            || !TOOLS.iter().any(|(tool, _)| *tool == name)
+        {
+            return Err(INVALID_PARAMS);
+        }
         let get = |key| args.and_then(|args| args.get(key));
         let fits = |allowed: &[&str]| args.is_none_or(|args| known(args, allowed));
         let id = || get("id")?.as_str().filter(|id| !id.is_empty());
-        match params["name"].as_str()? {
+        let query = || match name {
             STATUS if fits(&[]) => Some(Query::Status),
             NEXT if fits(&["id", "after", "count"]) => {
                 let after = match get("after") {
@@ -174,7 +189,8 @@ impl<'a> Query<'a> {
             }
             RECEIPTS if fits(&["id"]) => Some(Query::Receipts(id()?)),
             _ => None,
-        }
+        };
+        Ok(query())
     }
 
     /// Hold the workspace only while reading it.
@@ -312,8 +328,13 @@ fn identity(_: &Metadata) {}
 fn call(home: &Home, simulated: Scheduler, params: &Value) -> Result<Value, RpcError> {
     const MOVED: &str =
         "Workspace moved or unavailable. Check the directory and restart the server.";
-    let query = Query::parse(params).ok_or(INVALID_PARAMS)?;
-    let result = if home.in_place() {
+    // The model that wrote the arguments can correct them, so this is a tool
+    // result and no protocol error.
+    const ARGUMENTS: &str = "Invalid arguments. Check them against the input schema of this tool.";
+    let query = Query::parse(params)?;
+    let result = if !home.in_place() {
+        Err(MOVED)
+    } else if let Some(query) = query {
         let answer = query.answer(&home.root, simulated);
         // The host knows a registration by its path. If that path leads
         // elsewhere by now, the answer can mix two workspaces.
@@ -323,7 +344,7 @@ fn call(home: &Home, simulated: Scheduler, params: &Value) -> Result<Value, RpcE
             Err(MOVED)
         }
     } else {
-        Err(MOVED)
+        Err(ARGUMENTS)
     };
     Ok(match result {
         Ok(data) => json!({
@@ -454,6 +475,8 @@ impl Server {
             "tools/list" | "tools/call" if !stateless && self.phase != Phase::Ready => {
                 Err(INVALID_REQUEST)
             }
+            // There is one page, so no cursor was ever handed out.
+            "tools/list" if params.get("cursor").is_some() => Err(INVALID_PARAMS),
             "tools/list" => Ok(list()),
             "tools/call" => call(&self.home, self.simulated, params),
             _ => Err(UNKNOWN_METHOD),
@@ -494,14 +517,11 @@ pub fn run(root: &Path, simulated: Scheduler) -> Result<()> {
             }
             PARSE_ERROR.response(&Value::Null)
         } else {
-            match serde_json::from_slice(payload) {
-                Ok(mut request) => {
-                    restore_integers(&mut request, payload);
-                    match server.dispatch(&request) {
-                        Some(response) => response,
-                        None => continue,
-                    }
-                }
+            match parse(payload) {
+                Ok(request) => match server.dispatch(&request) {
+                    Some(response) => response,
+                    None => continue,
+                },
                 Err(_) => PARSE_ERROR.response(&Value::Null),
             }
         };

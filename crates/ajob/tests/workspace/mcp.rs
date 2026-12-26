@@ -353,6 +353,7 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
     drop(server);
 
     let mut server = Session::open(&f, &mut f.command(&["mcp"]));
+    let deep = "[".repeat(200) + &"]".repeat(200);
     let long = format!("{{\"pad\":\"{}\"}}", "x".repeat(1024 * 1024));
     for (line, code) in [
         ("not json", -32700),
@@ -372,17 +373,32 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
             r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
             -32602,
         ),
-        // As floats these are 1800000000, 2 and 1.
-        (&next_frame("1", "1800000000.0000000001", "2"), -32602),
-        (
-            &next_frame("1", "1800000000", "2.0000000000000000001"),
-            -32602,
-        ),
+        // As a float this is 1.
         (
             &next_frame("1.0000000000000000001", "1800000000", "2"),
             -32600,
         ),
-        (&next_frame("1", "1e-400", "2"), -32602),
+        // serde_json would read these objects as 1, 1, 2 and valid parameters.
+        (
+            &next_frame(&hidden("$serde", "1"), "1800000000", "2"),
+            -32700,
+        ),
+        (
+            &next_frame(&hidden(r"\u0024serde", "1"), "1800000000", "2"),
+            -32700,
+        ),
+        (
+            &next_frame("1", "1800000000", &hidden("$serde", "2")),
+            -32700,
+        ),
+        (
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}}"#,
+                hidden("$serde", r#"{\"name\":\"ajob_status\"}"#)
+            ),
+            -32700,
+        ),
+        (deep.as_str(), -32700),
         (&next_frame("1", "1", "1e99999999999999999999"), -32700),
     ] {
         server.send(line);
@@ -392,28 +408,67 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
     for params in [
         json!({}),
         json!({"name":"ajob_run","arguments":{"id":"explicit"}}),
-        json!({"name":"ajob_status","arguments":{"workspace":"/"}}),
         json!({"name":"ajob_status","arguments":[]}),
         json!({"name":"ajob_status","extra":1}),
-        json!({"name":"ajob_next"}),
-        json!({"name":"ajob_next","arguments":{"id":""}}),
-        json!({"name":"ajob_next","arguments":{"id":1}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","count":0}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","count":101}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","after":-1}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","after":8_210_266_790_400_u64}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","count":1.5}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","count":101.0}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","after":-1.0}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","after":8_210_266_790_400.0}}),
-        json!({"name":"ajob_next","arguments":{"id":"explicit","after":1e300}}),
-        json!({"name":"ajob_receipts","arguments":{"id":"explicit","limit":1}}),
     ] {
         let reply = server.ask("tools/call", params);
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
     }
+    let reply = server.ask("tools/list", json!({"cursor":"next"}));
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
     // A notification never runs a tool or gets a reply.
     server.send(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"ajob_status"}}"#);
+    server.call("ajob_status", json!({}));
+    server.close();
+}
+
+/// An object that serde_json parses to its content when it builds a `Value`.
+fn hidden(start: &str, content: &str) -> String {
+    format!(r#"{{ "{start}_json::private::RawValue":"{content}"}}"#)
+}
+
+#[test]
+fn invalid_arguments_get_a_tool_result() {
+    const INVALID: &str = "Invalid arguments.";
+    let f = private();
+    let mut server = Session::open(&f, &mut f.command(&["mcp"]));
+    for (tool, arguments) in [
+        ("ajob_status", json!({"workspace":"/"})),
+        ("ajob_next", json!({})),
+        ("ajob_next", json!({"id":""})),
+        ("ajob_next", json!({"id":1})),
+        ("ajob_next", json!({"id":"explicit","count":0})),
+        ("ajob_next", json!({"id":"explicit","count":101})),
+        ("ajob_next", json!({"id":"explicit","after":-1})),
+        (
+            "ajob_next",
+            json!({"id":"explicit","after":8_210_266_790_400_u64}),
+        ),
+        ("ajob_next", json!({"id":"explicit","count":1.5})),
+        ("ajob_next", json!({"id":"explicit","count":101.0})),
+        ("ajob_next", json!({"id":"explicit","after":-1.0})),
+        (
+            "ajob_next",
+            json!({"id":"explicit","after":8_210_266_790_400.0}),
+        ),
+        ("ajob_next", json!({"id":"explicit","after":1e300})),
+        ("ajob_receipts", json!({"id":"explicit","limit":1})),
+    ] {
+        let message = server.fail(tool, arguments);
+        assert!(message.starts_with(INVALID), "{message}");
+    }
+    for (after, count) in [
+        // As floats these are 1800000000, 2 and 0.
+        ("1800000000.0000000001", "2"),
+        ("1800000000", "2.0000000000000000001"),
+        ("1e-400", "2"),
+    ] {
+        server.send(&next_frame("7", after, count));
+        let reply = server.reply();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let message = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.starts_with(INVALID), "{message}");
+    }
     server.call("ajob_status", json!({}));
     server.close();
 }

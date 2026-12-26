@@ -132,7 +132,7 @@ Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler invento
 
 If a registered unit loses its file, rollback cannot verify ownership. Check that the label belongs to this workspace before running the exact command printed by the refusal. On macOS it boots out that label. On Linux it disables the timer or, if the timer file is gone, removes its matching wants link, stops the timer if active and reloads the user manager. Wait for removal, then preview `rollback` again and confirm the new fingerprint. A foreign file or link still blocks removal.
 
-The manager must be available on `PATH`. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
+The manager must be in an absolute directory on `PATH`. ajob skips relative and empty entries, which would lead into the current directory. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
 
 Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
 
@@ -174,7 +174,8 @@ ajob --workspace /absolute/workspace mcp
 - The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later.
 - Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
 - Name the workspace directory itself. A link to it is refused at the start, but a parent directory may be a link.
-- If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory.
+- If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory. This does not cover another process of the same user that swaps `.ajob` or `.maru` inside the workspace during a call.
+- Arguments that do not fit the input schema come back as a tool result with `isError`. Malformed requests and unknown tools are JSON-RPC errors.
 - The server speaks MCP 2026-07-28 without a handshake and 2025-11-25, 2025-06-18 and 2024-11-05 with one. It does not offer 2025-03-26, which requires JSON-RPC batches.
 
 ## Migrate synthetic schedules

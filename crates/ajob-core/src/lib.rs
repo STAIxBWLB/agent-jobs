@@ -98,7 +98,11 @@ impl Workspace {
     }
 
     fn open(root: &Path, dir: &Path, acquire: impl FnOnce(&File) -> Result<()>) -> Result<Self> {
-        let lock = File::open(dir)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECTORY);
+        let lock = options.open(dir).context("open the workspace directory")?;
         acquire(&lock)?;
         for name in [".ajob", ".maru", ".maru/jobs-state"] {
             ensure!(
@@ -196,6 +200,15 @@ mod tests {
         }
         drop(held);
         Workspace::lock_within(temp.path(), temp.path(), Duration::ZERO).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_lock_takes_only_a_directory() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = Workspace::lock_within(file.path(), file.path(), Duration::ZERO).err();
+        let error = error.unwrap().downcast::<io::Error>().unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
     }
 
     #[cfg(unix)]

@@ -665,6 +665,39 @@ fn the_mcp_server_reads_its_own_workspace_when_the_path_is_swapped_and_restored(
 }
 
 #[test]
+fn a_relative_path_entry_never_runs_a_program_of_the_workspace() {
+    let f = fixture();
+    apply(&f, "install");
+    fs::create_dir(f.root().join("decoy")).unwrap();
+    // An empty entry means the current directory.
+    for dir in ["", "decoy"] {
+        for name in ["launchctl", "systemctl"] {
+            let script = f.root().join(dir).join(name);
+            fs::write(&script, "#!/bin/sh\n: > \"$ROOT/decoy-ran\"\n").unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let bin = f.root().canonicalize().unwrap().join("bin");
+    let path = format!(":decoy:./decoy:{}", bin.display());
+    let inside = |mut c: Command, path: &str| {
+        c.current_dir(f.root()).env("PATH", path);
+        c
+    };
+    let status = ok(&mut inside(live(&f, &["status"]), &path));
+    assert_eq!(status["drift"], json!({}));
+    let reason = ok(&mut inside(live(&f, &["status"]), "decoy"))["drift"]["explicit"].clone();
+    let reason = reason.as_str().unwrap();
+    assert!(reason.contains("in no absolute PATH directory"), "{reason}");
+
+    // The server changes to the workspace by itself.
+    let mut server = mcp::Session::open(&f, cmd(&f, &["mcp"]).env("PATH", &path));
+    let found = server.call("ajob_status", json!({}));
+    assert_eq!(found["drift"], json!({}));
+    server.close();
+    assert!(!f.root().join("decoy-ran").exists());
+}
+
+#[test]
 fn the_mcp_server_follows_the_inventory_and_only_queries_the_manager() {
     let f = fixture();
     // No mode or scheduler is given. The inventory decides for each call.
