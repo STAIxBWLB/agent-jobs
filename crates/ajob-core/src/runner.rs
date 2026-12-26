@@ -283,7 +283,7 @@ pub fn execute(root: &Path, renderer: &impl Renderer, id: &str, source: Source) 
     }
 
     let timed = job.needs_supervision();
-    crate::child::with_termination(timed, || {
+    crate::child::with_termination(id, timed, || {
         if let Some(ticket) = ticket {
             return admission::launch(&root, id, r, ticket, timed);
         }
@@ -361,14 +361,27 @@ fn finish(
     }
     // A transient running-write failure must not discard a known exit.
     let terminal = publish(&mut r).context("cannot publish terminal receipt");
-    if let Err(error) = running {
-        if let Err(final_error) = terminal {
-            anyhow::bail!("{error:#}. {final_error:#}");
+    let id = &r.run_id;
+    match (running, terminal) {
+        (Ok(()), Ok(())) => Ok(r),
+        (Err(error), Ok(())) => {
+            Err(error.context(format!("a write failed during the run, see receipt {id}")))
         }
-        return Err(error.context(format!("run stopped, see receipt {}", r.run_id)));
+        // The admitted receipt is stored in any case.
+        (running, terminal) => both(running, terminal).context(unstored(id)).map(|()| r),
     }
-    terminal?;
-    Ok(r)
+}
+
+fn unstored(id: &str) -> String {
+    format!("the result may not be fully stored, see receipt {id}")
+}
+
+/// Keep both causes when two writes fail.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}. {second:#}")),
+        (first, second) => first.and(second),
+    }
 }
 
 pub struct TickResult {
@@ -760,31 +773,35 @@ mod tests {
         let job = &mut jobs.jobs[0];
         job.program.as_mut().unwrap().command = "/usr/bin/true".into();
         job.program.as_mut().unwrap().args.clear();
-        for fail_terminal in [false, true] {
+        for (fail_running, fail_terminal) in [(true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let admitted = Receipt::new(job, Source::Manual).unwrap();
+            let run_id = admitted.run_id.clone();
             let ledger = Ledger(BTreeMap::from([(job.id.clone(), vec![admitted.clone()])]));
             Workspace::lock(root)
                 .unwrap()
                 .save(LEDGER, &ledger)
                 .unwrap();
-            let result = run_admitted(root, job, admitted, |row| {
+            let (result, stored) = admission::track(root, job, admitted, |row| {
                 if row.process_outcome == Outcome::Running {
-                    anyhow::bail!("running fault");
-                }
-                if fail_terminal {
-                    anyhow::bail!("terminal fault");
+                    anyhow::ensure!(!fail_running, "running fault");
+                } else {
+                    anyhow::ensure!(!fail_terminal, "terminal fault");
                 }
                 Workspace::lock(root)?.publish(&job.id, row)
             });
             let message = format!("{:#}", result.err().unwrap());
-            assert!(message.contains("running fault"));
+            assert_eq!(message.contains("running fault"), fail_running);
             assert_eq!(message.contains("terminal fault"), fail_terminal);
+            assert_eq!(message.contains("may not be fully stored"), fail_terminal);
+            assert_eq!(stored, !fail_terminal);
+            assert!(message.contains(&format!("see receipt {run_id}: ")));
+            let lock = Workspace::lock(root).unwrap();
+            let stored = lock.ledger().unwrap();
+            let row = &stored.rows(&job.id)[0];
+            assert_eq!(row.run_id, run_id);
             if !fail_terminal {
-                let lock = Workspace::lock(root).unwrap();
-                let stored = lock.ledger().unwrap();
-                let row = &stored.rows(&job.id)[0];
                 assert!(row.ok() && row.ledger_recorded && row.finished_at.is_some());
                 assert_eq!(
                     lock.states().unwrap()[&job.id].last_success_at,

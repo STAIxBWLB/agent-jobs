@@ -498,6 +498,8 @@ pub fn run(root: &Path, simulated: Scheduler) -> Result<()> {
         simulated,
         phase: Phase::New,
     };
+    // Otherwise every reply is lost and the server still exits 0.
+    crate::report::writable()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut frame = Vec::new();
@@ -530,7 +532,8 @@ pub fn run(root: &Path, simulated: Scheduler) -> Result<()> {
                 Err(_) => PARSE_ERROR.response(&Value::Null),
             }
         };
-        writeln!(output, "{response}")?;
-        output.flush()?;
+        writeln!(output, "{response}")
+            .and_then(|()| output.flush())
+            .map_err(crate::report::unwritable)?;
     }
 }

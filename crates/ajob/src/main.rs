@@ -20,15 +20,17 @@ const LAST_INSTANT: u64 = 8_210_266_790_399;
 #[command(version)]
 #[command(about = "Inspect and exercise jobs in a scheduler workspace")]
 struct Cli {
-    #[arg(long, global = true)]
+    /// The directory that holds the jobs.
+    #[arg(long, global = true, value_name = "DIR")]
     workspace: Option<PathBuf>,
+    /// The scheduler to use.
     #[arg(long, global = true, value_enum, default_value = "launchd")]
     #[arg(value_name = "launchd|systemd", hide_possible_values = true)]
     scheduler: Scheduler,
     /// Use the user scheduler, not the simulation.
     #[arg(long, global = true)]
     live: bool,
-    /// Print JSON, needed by status and doctor.
+    /// Print JSON, not a status or doctor report.
     #[arg(long, global = true)]
     json: bool,
     /// Color the report and errors.
@@ -111,27 +113,39 @@ enum Command {
     /// Preview undoing the latest change, or undo it with --confirm.
     #[command(after_help = "Example: ajob --workspace . rollback")]
     Rollback {
-        #[arg(long)]
+        /// Apply the preview with this fingerprint.
+        #[arg(long, value_name = "FINGERPRINT")]
         confirm: Option<String>,
     },
     /// Run a job now, as a manual request.
     #[command(after_help = "Example: ajob --workspace . run backup")]
-    Run { id: String },
+    Run {
+        /// The job ID.
+        id: String,
+    },
     /// Run a job for its due fire, as a registered timer does.
     #[command(after_help = "Example: ajob --workspace . exec backup")]
-    Exec { id: String },
+    Exec {
+        /// The job ID.
+        id: String,
+    },
     /// Calendar occurrences strictly after a Unix timestamp, in seconds.
     #[command(after_help = "Example: ajob --workspace . next backup --after 1800000000")]
     Next {
+        /// The job ID.
         id: String,
         /// Unix seconds, up to 8210266790399.
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=LAST_INSTANT))]
         after: u64,
+        /// How many to print, up to 100.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=100))]
         count: u8,
     },
     #[command(hide = true)]
-    Supervise { id: String },
+    Supervise {
+        /// The job ID.
+        id: String,
+    },
     /// Run the jobs whose scheduled fire was missed.
     #[command(after_help = "Example: ajob --workspace . tick")]
     Tick,
@@ -172,9 +186,10 @@ enum Import {
 #[derive(Args)]
 struct Selection {
     /// Repeat to restrict the plan to these jobs.
-    #[arg(long = "id")]
+    #[arg(long = "id", value_name = "ID")]
     ids: Vec<String>,
-    #[arg(long)]
+    /// Apply the preview with this fingerprint.
+    #[arg(long, value_name = "FINGERPRINT")]
     confirm: Option<String>,
 }
 
@@ -268,7 +283,7 @@ fn main() -> ExitCode {
         Err(error) if error.use_stderr() => return usage(&error, &args, style),
         // --help and --version
         Err(error) => {
-            return match report::written(error.print()) {
+            return match report::written(|| error.print()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     report::error("help", &format!("{error:#}"), style);
@@ -323,6 +338,8 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         .iter()
         .any(|name| std::env::var_os(name).is_some());
     let change = |action, selection: Selection| {
+        // An error after the change would look like a change that failed.
+        report::writable()?;
         let workspace = Workspace::lock(&root)?;
         print(&workspace.change(
             &adapter,
@@ -365,10 +382,18 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             };
             let receipt = execute(&root, &adapter, id, source)?;
             // First, so that a failed write of the receipt cannot hide it.
-            if receipt.guidance.is_some() || !receipt.ok() {
+            let explained = receipt.guidance.is_some() || !receipt.ok();
+            if explained {
                 explain(id, "run", &receipt, style);
             }
-            print(&receipt)?;
+            match print(&receipt) {
+                // A caller must not repeat a run only because of this error.
+                Err(error) if !explained => {
+                    let run = &receipt.run_id;
+                    return Err(error.context(format!("run succeeded, see receipt {run}")));
+                }
+                printed => printed?,
+            }
             receipt.ok()
         }
         Command::Next { id, after, count } => {
@@ -453,12 +478,21 @@ mod tests {
 
     #[test]
     fn every_command_has_a_summary_and_examples_that_parse() {
-        let mut open = vec![Cli::command()];
+        let mut root = Cli::command();
+        // Adds the options that clap generates and the global ones.
+        root.build();
+        let mut open = vec![root];
         while let Some(command) = open.pop() {
-            let nested = command.get_subcommands().filter(|c| !c.is_hide_set());
+            let nested = command.get_subcommands();
+            let nested = nested.filter(|c| !c.is_hide_set() && c.get_name() != "help");
             open.extend(nested.cloned());
             let name = command.get_name();
             assert!(command.get_about().is_some(), "{name}");
+            for argument in command.get_arguments() {
+                let help = argument.get_help().map(ToString::to_string);
+                let lines = help.map_or(0, |help| help.lines().count());
+                assert_eq!(lines, 1, "{name}: {}", argument.get_id());
+            }
             if name == "ajob" {
                 continue;
             }

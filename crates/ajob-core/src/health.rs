@@ -23,6 +23,10 @@ pub struct Report {
     /// can still create a guard that is missing. Not part of the JSON.
     #[serde(skip)]
     pub guard_blocks: bool,
+    /// Why an install plan excludes a job that has no registration from ajob,
+    /// such as another owner. Not part of the JSON.
+    #[serde(skip)]
+    pub install_blocks: BTreeMap<String, &'static str>,
     /// The IDs whose `drift` reason is the text of a runtime error, which can
     /// name a local path. Not part of the JSON.
     #[serde(skip)]
@@ -263,6 +267,11 @@ impl Workspace {
                 }
             };
             if units != [&expected] {
+                if !registered
+                    && let Err(reason) = state.candidate(self.root(), &id, crate::Action::Install)
+                {
+                    report.install_blocks.insert(id.clone(), reason);
+                }
                 report
                     .drift
                     .insert(id, "missing, duplicate or mismatched unit".into());

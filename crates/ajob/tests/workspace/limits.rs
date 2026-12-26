@@ -15,6 +15,10 @@ assert "TOKEN" not in os.environ
 with open("calls","a") as f:
     f.write("admit\n")
 mode = os.environ.get("STUB_MODE")
+if mode in ("defer-unstored", "broken-unstored"):
+    os.remove(".ajob/state.json")
+    os.mkdir(".ajob/state.json")
+    mode = mode.split("-")[0]
 if mode == "defer":
     print(json.dumps({"outcome":"deferred","reason":"fixture-secret-do-not-log"}))
     sys.exit(75)
@@ -38,6 +42,11 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     if signal.getsignal(sig) != signal.SIG_IGN:
         signal.signal(sig, lambda sig, frame: os.killpg(child.pid, sig))
 rc = child.wait()
+if mode == "faulted":
+    # What the supervisor prints when only an earlier write failed.
+    with open(".ajob/receipts.json") as f:
+        run = json.load(f)["explicit"][0]["runId"]
+    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":True}))
 print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
 sys.exit(rc)
 "#;
@@ -410,6 +419,64 @@ fn minimal_path_uses_home_tools_and_warns_only_for_missing_scheduler_tools() {
     );
     assert_eq!(minimal(EXEC)["exitCode"], 0);
     assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
+}
+
+#[test]
+fn a_run_names_the_write_that_failed_also_through_admission() {
+    // In the last two the launcher stores the result, not a supervisor.
+    for (heavy, mode) in [
+        (false, "pass"),
+        (true, "pass"),
+        (true, "defer-unstored"),
+        (true, "broken-unstored"),
+    ] {
+        let body = match mode {
+            "pass" => "rm .ajob/state.json; mkdir .ajob/state.json",
+            _ => "exit 0",
+        };
+        let f = fixture(heavy, body);
+        let out = f
+            .command(RUN)
+            .env_clear()
+            .env("HOME", f.root().join("home"))
+            .env("PATH", format!("{}:/bin", f.root().join("bin").display()))
+            .env("STUB_MODE", mode)
+            .output()
+            .unwrap();
+        check_redaction(&out);
+        let error = String::from_utf8_lossy(&out.stderr);
+        let id = f.json(RECEIPTS)["explicit"][0]["runId"].clone();
+        let id = id.as_str().unwrap();
+        assert!(!out.status.success(), "heavy {heavy} {mode}: {error}");
+        for part in [
+            &format!("may not be fully stored, see receipt {id}: ")[..],
+            "state.json",
+        ] {
+            assert!(error.contains(part), "heavy {heavy} {mode}: {error}");
+        }
+        assert_eq!(
+            error.matches(id).count(),
+            1,
+            "heavy {heavy} {mode}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_write_during_the_run_keeps_the_stored_result() {
+    for (body, code) in [("exit 0", 0), ("exit 7", 1)] {
+        let f = fixture(true, body);
+        let out = invoke_output(&f, RUN, "faulted", code == 0);
+        assert_eq!(out.status.code(), Some(code));
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            error.contains("ajob: explicit: synthetic fault\n"),
+            "{error}"
+        );
+        let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(printed, f.json(RECEIPTS)["explicit"][0]);
+        assert_eq!(f.read("calls").matches("payload").count(), 1);
+    }
 }
 
 #[path = "termination.rs"]

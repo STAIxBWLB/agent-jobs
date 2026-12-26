@@ -251,3 +251,31 @@ exit 19"#,
     assert_eq!(row["exitCode"], 19);
     assert_eq!(row["ledgerRecorded"], true);
 }
+
+#[test]
+fn a_stopped_run_names_the_receipt_it_could_not_store() {
+    // The signal ends the runner before it can return the error.
+    let f = fixture(
+        false,
+        r#"until case "$(cat .ajob/receipts.json)" in *running*) ;; *) false ;; esac
+do :; done
+mv .ajob/receipts.json stored
+mkdir .ajob/receipts.json
+kill -TERM "$PPID""#,
+    );
+    let out = f
+        .command(EXEC)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", format!("{}:/bin", f.root().join("bin").display()))
+        .output()
+        .unwrap();
+    check_redaction(&out);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{error}");
+    let id = f.json("stored")["explicit"][0]["runId"].clone();
+    let expected = format!("see receipt {}: ", id.as_str().unwrap());
+    assert!(error.starts_with("ajob: explicit: ") && error.lines().count() == 1);
+    assert!(error.contains(&expected), "{error}");
+    assert!(error.contains("receipts.json"), "{error}");
+}
