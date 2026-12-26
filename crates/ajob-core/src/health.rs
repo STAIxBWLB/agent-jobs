@@ -116,8 +116,8 @@ pub struct Failure {
 }
 
 /// A run in progress and a request that started nothing decide nothing, so an
-/// earlier failure stays until a run succeeds. An import can bring a newer
-/// success from Maru, which has no receipt here.
+/// earlier failure stays until a run succeeds. Receipts are in the order of
+/// their admission, so only a success from an import is compared by its time.
 fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure> {
     let (last, finished_at) = rows.iter().rev().find_map(|row| {
         let mut copy = row.clone();
@@ -125,7 +125,7 @@ fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure
         copy.decides().then_some((copy, row.finished_at))
     })?;
     let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
-    let succeeded = state.is_some_and(|s| s.last_success_at > Some(ended));
+    let succeeded = state.is_some_and(|s| s.imported_success_at > Some(ended));
     (!last.ok() && !succeeded).then_some(Failure {
         outcome: last.process_outcome,
         exit_code: last.exit_code,

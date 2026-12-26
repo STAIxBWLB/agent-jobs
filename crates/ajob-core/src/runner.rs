@@ -26,6 +26,10 @@ pub(crate) struct RunState {
     pub last_deferred_fire_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step_fire_at: Option<u64>,
+    /// When a success that has no receipt here finished. The success pair can
+    /// keep an earlier completion, because it is ordered by the covered fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_success_at: Option<u64>,
     pub last_exit_code: Option<i32>,
     pub last_run_at: Option<u64>,
 }
@@ -40,6 +44,10 @@ impl RunState {
                 .filter(|fire| s.last_success_at.is_some_and(|at| at >= *fire));
             (covered, s.last_success_at)
         };
+        // Rollback hands our own success to Maru, so the same one is no news.
+        if legacy.last_success_at != self.last_success_at {
+            self.imported_success_at = self.imported_success_at.max(legacy.last_success_at);
+        }
         if success(&legacy) > success(self) {
             self.last_success_at = legacy.last_success_at;
             self.last_success_fire_at = legacy.last_success_fire_at;
@@ -171,6 +179,10 @@ impl Workspace {
         if !receipt.steps.is_empty() && receipt.source != Source::Manual {
             state.last_step_fire_at = receipt.scheduled_fire_at;
         }
+        // From here on the receipts say whether the job works.
+        if receipt.decides() {
+            state.imported_success_at = None;
+        }
         state.last_run_at = receipt.finished_at;
         // Maru records a signal exit as -1 in state. The receipt keeps the
         // native exit code absent, including when reconciling a lost write.
@@ -199,6 +211,8 @@ impl Ledger {
         let needed = rows.len().saturating_sub(HISTORY_LIMIT - 1);
         // Repeated skips must not displace the last execution evidence, nor
         // attempts that launched nothing the run that still decides `jobs`.
+        // ponytail: that run still goes when every other row is unresolved.
+        // Copy it to the state if a job may keep that many interruptions.
         let deciding = rows.iter().rposition(Receipt::decides);
         let mut indices: Vec<_> = (0..rows.len()).filter(|&i| rows[i].settled()).collect();
         indices.sort_by_key(|&i| (Some(i) == deciding, rows[i].executed()));
@@ -833,6 +847,7 @@ mod tests {
             last_run_at: Some(100),
             last_deferred_fire_at: None,
             last_step_fire_at: None,
+            imported_success_at: None,
             last_exit_code: Some(1),
         };
         state.merge_legacy(RunState {
@@ -842,6 +857,7 @@ mod tests {
             last_run_at: Some(90),
             last_deferred_fire_at: None,
             last_step_fire_at: None,
+            imported_success_at: None,
             last_exit_code: Some(0),
         });
         assert_eq!(state.last_success_fire_at, Some(40));

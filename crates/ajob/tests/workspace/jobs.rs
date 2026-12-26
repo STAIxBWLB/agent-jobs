@@ -78,6 +78,23 @@ fn a_failure_stays_until_a_scheduled_or_manual_run_succeeds() {
 }
 
 #[test]
+fn the_order_of_the_receipts_decides_when_the_clock_steps_back() {
+    let f = switchable();
+    f.apply(&["install"]);
+    f.write("ok", "");
+    f.call(&["run", "explicit"]);
+    fs::remove_file(f.root().join("ok")).unwrap();
+    fail(&f, "run");
+    let mut rows = f.json(RECEIPTS);
+    let row = &mut rows["explicit"][1];
+    for key in ["admittedAt", "startedAt", "finishedAt"] {
+        row[key] = json!(row[key].as_u64().unwrap() - 600);
+    }
+    f.put(RECEIPTS, rows);
+    assert_eq!(only(&f)["failure"]["outcome"], "exited");
+}
+
+#[test]
 fn an_interrupted_run_is_a_failure_and_a_skipped_request_is_none() {
     let f = switchable();
     f.apply(&["install"]);
@@ -157,7 +174,7 @@ fn an_attempt_that_launched_nothing_is_no_failure() {
 fn a_newer_maru_success_from_an_import_clears_a_failure() {
     let f = Fixture::new();
     let mut manifest = f.json(MARU);
-    manifest["jobs"][0]["program"]["args"] = json!(["-c", "exit 23"]);
+    manifest["jobs"][0]["program"]["args"] = json!(["-c", "test -e ok || exit 23"]);
     f.put(MARU, manifest.clone());
     let mut scheduler = f.json(SCHEDULER);
     for unit in scheduler["units"].as_array_mut().unwrap() {
@@ -165,23 +182,35 @@ fn a_newer_maru_success_from_an_import_clears_a_failure() {
     }
     f.put(SCHEDULER, scheduler);
     f.apply(IMPORT);
+    f.write("ok", "");
+    f.call(&["run", "sample"]);
+    fs::remove_file(f.root().join("ok")).unwrap();
     let run = output(f.command(&["run", "sample"]).output().unwrap());
     let ended = run["finishedAt"].as_u64().unwrap();
     assert_eq!(only(&f)["failure"]["exitCode"], 23);
 
-    // A success from before the failure does not clear it. A later one does.
-    for (success, code) in [(ended - 1, json!(23)), (ended + 1, Value::Null)] {
+    // A success from before the failure does not clear it. A later one does,
+    // even when it covers an earlier fire than our own success: runners in
+    // different time zones give one schedule different fires.
+    let fire = run["scheduledFireAt"].as_u64().unwrap();
+    for (success, covered, code) in [
+        (ended - 1, fire, json!(23)),
+        (ended + 1, fire - 9 * 3600, Value::Null),
+    ] {
         f.apply(&["rollback"]);
-        let fire = run["scheduledFireAt"].as_u64().unwrap();
         f.put(
             STATE,
-            json!({"lastSuccessAt":success, "lastSuccessFireAt":fire}),
+            json!({"lastSuccessAt":success, "lastSuccessFireAt":covered}),
         );
         f.apply(IMPORT);
         assert_eq!(only(&f)["failure"]["exitCode"], code);
+        assert_eq!(
+            f.json(".ajob/state.json")["sample"]["lastSuccessFireAt"],
+            fire
+        );
     }
     // The next failure counts again.
-    let mut row = f.json(RECEIPTS)["sample"][0].clone();
+    let mut row = f.json(RECEIPTS)["sample"][1].clone();
     row["finishedAt"] = json!(ended + 2);
     let mut rows = f.json(RECEIPTS);
     rows["sample"].as_array_mut().unwrap().push(row);
@@ -291,6 +320,17 @@ fn the_list_has_fixed_words_only_and_reads_the_mode_itself() {
     for hidden in [root.to_str().unwrap(), "/bin/sh", "test -e"] {
         assert!(!text.contains(hidden), "{hidden}");
     }
+    // An invalid declaration is not quoted.
+    f.write(
+        JOBS,
+        &f.read(JOBS)
+            .replace("explicit", &format!("bad id {SECRET}")),
+    );
+    let invalid = f.command(&["jobs"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    let error = String::from_utf8(invalid.stderr).unwrap();
+    assert!(error.contains("Cannot read this workspace"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
     let refused = f.command(&["--live", "jobs"]).output().unwrap();
     assert_eq!(refused.status.code(), Some(2));
 }

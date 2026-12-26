@@ -65,7 +65,7 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
     if (!last) return;
     if (!Array.isArray(last.jobs)) {
       const hint = last.error === "workspace"
-        ? "Set the workspace of ajob in Agent Suite, run asuite sync --tools ajob and restart the console."
+        ? "Set the workspace of ajob in Agent Suite, preview with asuite sync --tools ajob, repeat it with --apply and restart the console."
         : "In the configured workspace run ajob --workspace . doctor, with the --live and --scheduler options of the installation.";
       mount.replaceChildren(ui.empty("Job status unavailable", hint));
       return;

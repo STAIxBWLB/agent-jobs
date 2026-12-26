@@ -486,21 +486,22 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             !doctor || report.healthy()
         }
         Command::Jobs => {
-            let root = root
-                .canonicalize()
-                .context("open the workspace directory")?;
-            // A reader that stops reading must not keep the workspace locked.
-            let (mode, jobs) = {
+            let read = || {
+                let root = root
+                    .canonicalize()
+                    .context("open the workspace directory")?;
                 let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
                 // Without an inventory nothing is registered, which is no error.
                 if let Some(jobs) = workspace.declared()? {
-                    (None, jobs)
-                } else {
-                    let adapter = Adapter::of(&workspace, cli.scheduler)?;
-                    adapter.supported()?;
-                    (Some(adapter.mode()), workspace.entries(&adapter)?)
+                    return Ok((None, jobs));
                 }
+                let adapter = Adapter::of(&workspace, cli.scheduler)?;
+                adapter.supported()?;
+                Ok((Some(adapter.mode()), workspace.entries(&adapter)?))
             };
+            // The caller can show what this prints, and an error can quote the
+            // workspace. A reader that stops reading must not keep it locked.
+            let (mode, jobs) = read().map_err(|error| anyhow::anyhow!(mcp::failure(&error)))?;
             print(&serde_json::json!({"api":1, "mode":mode, "jobs":jobs}))?;
             true
         }

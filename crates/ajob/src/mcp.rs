@@ -237,8 +237,8 @@ impl<'a> Query<'a> {
     }
 }
 
-/// What to tell the client. The error itself can name a local path.
-fn failure(error: &anyhow::Error) -> &'static str {
+/// What to tell another program. The error itself can name a local path.
+pub fn failure(error: &anyhow::Error) -> &'static str {
     if error.is::<Busy>() {
         return "Workspace busy. Another ajob process holds it, retry later.";
     }

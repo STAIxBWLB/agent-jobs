@@ -131,7 +131,7 @@ logs = { dir = "logs" }
     publish(failed);
     expect(view[0].hint).toContain("ajob --workspace . doctor");
     publish({ error: "workspace" });
-    expect(view[0].hint).toContain("asuite sync --tools ajob");
+    expect(view[0].hint).toContain("asuite sync --tools ajob, repeat it with --apply");
     panel.hide();
     panel.destroy();
     expect(view).toEqual([]);
