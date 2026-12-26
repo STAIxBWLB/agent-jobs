@@ -8,6 +8,7 @@ on:
       - ".github/workflows/release.yml"
       - "scripts/**"
       - "licenses/**"
+      - "release-notes/**"
       - "LICENSE"
       - "rust-toolchain.toml"
       - "Cargo.toml"
@@ -232,7 +233,8 @@ jobs:
             query($owner:String!, $name:String!, $tag:String!) {
               repository(owner:$owner, name:$name) { release(tagName:$tag) { databaseId isDraft } }
             }' --jq '.data.repository.release | if . == null then "absent" elif .isDraft then .databaseId else "published" end')
-          echo "Linux requires glibc 2.17 or later." > notes.md
+          cp "release-notes/${tag%%-*}.md" notes.md
+          echo "Linux requires glibc 2.17 or later." >> notes.md
           if [[ "$SIGNED" != true ]]; then
             echo "Draft only. One or both macOS builds lack verified Developer ID signing and notarization." >> notes.md
           fi
