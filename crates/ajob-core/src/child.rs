@@ -412,7 +412,7 @@ fn wait_until(
         std::thread::sleep(left.min(Duration::from_millis(10)));
     };
     #[cfg(unix)]
-    stop(&mut child, send_kill)?;
+    stop(&mut child, send_kill, KILL_LIMIT)?;
     #[cfg(not(unix))]
     stop(&mut child)?;
     Ok((outcome, None))
@@ -450,14 +450,19 @@ pub(crate) fn recorded(
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_millis(500);
 
+/// How long a process that accepted SIGKILL may take to exit. Releasing a large
+/// memory image takes time, but a process stuck in the kernel never exits.
 #[cfg(unix)]
-fn within_grace(mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+const KILL_LIMIT: Duration = Duration::from_secs(10);
+
+#[cfg(unix)]
+fn within(limit: Duration, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
     let start = Instant::now();
     loop {
         if done()? {
             return Ok(true);
         }
-        if start.elapsed() >= GRACE {
+        if start.elapsed() >= limit {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -475,31 +480,38 @@ fn send_kill(target: i32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn stop(child: &mut Child, kill: impl Fn(i32) -> io::Result<()>) -> io::Result<()> {
+fn stop(
+    child: &mut Child,
+    kill: impl Fn(i32) -> io::Result<()>,
+    limit: Duration,
+) -> io::Result<()> {
     // The group leader is our unreaped child, so its PID cannot be reused.
     // Kill the entire payload group, including descendants ignoring TERM.
     let leader = i32::try_from(child.id()).map_err(io::Error::other)?;
     let group = kill(-leader);
-    // The group accepts the signal when any member does. Only the answer of
-    // the leader shows that the wait for it will end.
-    if let Err(error) = kill(leader)
-        && !within_grace(|| Ok(child.try_wait()?.is_some()))?
+    // The group accepts the signal when any member does, so ask the leader too.
+    let direct = kill(leader);
+    let unstopped = |answer: io::Result<()>| {
+        let error = answer.err();
+        io::Error::other(Unstopped(error.unwrap_or_else(|| {
+            io::Error::other("a process is still running after SIGKILL")
+        })))
+    };
+    let time = |answer: &io::Result<()>| if answer.is_ok() { limit } else { GRACE };
+    if !within(time(&direct), || Ok(child.try_wait()?.is_some()))? {
+        return Err(unstopped(direct));
+    }
+    // macOS also returns EPERM when only an exiting leader remains, even before
+    // it can be reaped. Whether a member is left decides, not the answer.
+    if let Err(error) = &group
+        && error.raw_os_error() != Some(libc::EPERM)
     {
-        return Err(io::Error::other(Unstopped(error)));
+        return group;
     }
-    child.wait()?;
-    match group {
-        // macOS also returns EPERM when only an exiting leader remains, even
-        // before it can be reaped. Otherwise a member is still running.
-        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-            #[cfg(target_os = "macos")]
-            if within_grace(|| Ok(!has_live_member(leader)))? {
-                return Ok(());
-            }
-            Err(io::Error::other(Unstopped(error)))
-        }
-        result => result,
+    if !within(time(&group), || Ok(!has_live_member(leader)))? {
+        return Err(unstopped(group));
     }
+    Ok(())
 }
 
 /// Whether a process other than an unreaped one is left in the group. The
@@ -516,6 +528,33 @@ fn has_live_member(group: i32) -> bool {
         (count, *libc::__error())
     };
     count > 0 || (error != 0 && error != libc::ESRCH)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn has_live_member(group: i32) -> bool {
+    // SAFETY: signal 0 only checks the group.
+    if unsafe { libc::kill(-group, 0) } != 0 {
+        return io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    // Members that accepted the signal can stay unreaped for good, for example
+    // in a container without an init process.
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    processes.flatten().any(|process| {
+        std::fs::read_to_string(process.path().join("stat")).is_ok_and(|stat| {
+            // The name in parentheses can contain anything. The state, the
+            // parent and the group follow it.
+            let mut fields = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let state = fields.next();
+            fields.nth(1).and_then(|value| value.parse().ok()) == Some(group)
+                && !matches!(state, Some("Z" | "X"))
+        })
+    })
 }
 
 #[cfg(not(unix))]
@@ -569,17 +608,18 @@ mod tests {
 
     #[test]
     fn a_payload_that_cannot_be_killed_is_an_error_and_holds_the_job() {
-        // The group can accept a signal that its leader refuses.
-        for group_refuses in [true, false] {
+        // The group can accept a signal that its leader refuses, and a process
+        // that is stuck in the kernel accepts one without exiting.
+        for (group_refuses, leader_refuses) in [(true, true), (false, true), (false, false)] {
             let mut child = sh("exec /bin/sleep 30");
             let start = Instant::now();
             let kill = |target| {
-                if target < 0 && !group_refuses {
-                    return Ok(());
+                if (target < 0 && group_refuses) || (target > 0 && leader_refuses) {
+                    return refuse(target);
                 }
-                refuse(target)
+                Ok(())
             };
-            let error = stop(&mut child, kill).unwrap_err();
+            let error = stop(&mut child, kill, GRACE).unwrap_err();
             let elapsed = start.elapsed();
             let running = child.try_wait().unwrap().is_none();
             child.kill().unwrap();
@@ -596,21 +636,29 @@ mod tests {
     #[test]
     fn a_member_that_refuses_the_signal_counts_as_interrupted() {
         // An unprivileged test cannot start a helper of another user, so the
-        // group refuses the signal here while a helper is still running.
-        let mut child = sh("/bin/sleep 30 & exit 0");
-        await_exit(&mut child);
-        let group = -i32::try_from(child.id()).unwrap();
-        let kill = |target| {
-            if target < 0 {
-                refuse(target)
-            } else {
-                send_kill(target)
-            }
-        };
-        let result = stop(&mut child, kill);
-        send_kill(group).unwrap();
-        let outcome = recorded("job", result.map(|()| (Outcome::Exited, None)));
-        assert!(matches!(outcome, (Outcome::Interrupted, None)));
+        // group does not pass the signal on here while a helper still runs. The
+        // system reports success when any other member accepted it.
+        for group_refuses in [true, false] {
+            let mut child = sh("/bin/sleep 30 & exit 0");
+            await_exit(&mut child);
+            let group = -i32::try_from(child.id()).unwrap();
+            let kill = |target| match (target < 0, group_refuses) {
+                (true, true) => refuse(target),
+                (true, false) => Ok(()),
+                (false, _) => send_kill(target),
+            };
+            let result = stop(&mut child, kill, GRACE);
+            send_kill(group).unwrap();
+            let outcome = recorded("job", result.map(|()| (Outcome::Exited, None)));
+            assert!(matches!(outcome, (Outcome::Interrupted, None)));
+        }
+    }
+
+    #[test]
+    fn a_stopped_group_leaves_no_error() {
+        let mut child = sh("trap '' TERM; /bin/sleep 30 & wait");
+        stop(&mut child, send_kill, KILL_LIMIT).unwrap();
+        assert!(!has_live_member(i32::try_from(child.id()).unwrap()));
     }
 
     #[test]
@@ -626,7 +674,7 @@ mod tests {
         // SAFETY: signal 0 only checks the group of our unreaped child.
         let refused = unsafe { libc::kill(-group, 0) } != 0;
         assert_eq!(refused, cfg!(target_os = "macos"));
-        stop(&mut child, send_kill).unwrap();
+        stop(&mut child, send_kill, KILL_LIMIT).unwrap();
     }
 
     #[test]
