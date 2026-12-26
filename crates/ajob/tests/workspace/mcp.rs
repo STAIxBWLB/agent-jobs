@@ -69,6 +69,13 @@ impl Session {
         serde_json::from_str(&line).unwrap()
     }
 
+    /// Send a call without waiting, so that several can queue up.
+    fn queue(&mut self, id: u64, tool: &str, arguments: Value) {
+        let params = json!({"name":tool,"arguments":arguments});
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+        self.send(&call.to_string());
+    }
+
     fn ask(&mut self, method: &str, params: Value) -> Value {
         self.send(&json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}).to_string());
         let reply = self.reply();
@@ -77,10 +84,7 @@ impl Session {
     }
 
     pub(super) fn send_call(&mut self, tool: &str, arguments: Value) {
-        let params = json!({"name":tool,"arguments":arguments});
-        self.send(
-            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params}).to_string(),
-        );
+        self.queue(7, tool, arguments);
     }
 
     /// The data of a successful call.
@@ -241,6 +245,20 @@ fn every_tool_reads_the_launch_directory_and_changes_nothing() {
         assert_eq!(next["after"], 1_800_000_000_u64, "{reply}");
         assert_eq!(next["runs"], f.call(&args));
     }
+    // An ID gets the same reply however it is written.
+    for (plain, other) in [
+        ("10000000000000000000", "1e19"),
+        ("18446744073709551615", "1844674407370955161.5e1"),
+        ("9223372036854775808", "9223372036854775808.0"),
+        ("-9223372036854775808", "-9223372036854775808.0"),
+    ] {
+        let [plain, other] = [plain, other].map(|id| {
+            server.send(&next_frame(id, "1800000000", "2"));
+            server.reply()
+        });
+        assert_eq!(plain["result"]["isError"], false, "{plain}");
+        assert_eq!(plain, other);
+    }
     server.send(&next_frame("7", "1000000001.0000000000", "1"));
     let next = server.reply();
     assert_eq!(
@@ -326,15 +344,27 @@ fn a_held_workspace_is_busy_and_an_idle_server_holds_nothing() {
     let f = private();
     let mut server = Session::open(&f, &mut f.command(&["mcp"]));
     let holder = f.hold_workspace();
-    for (tool, arguments) in [
+    // The calls queue up, and each gets its own 2 seconds. A slow machine can
+    // only make a wait longer, but the first reply may be read late, which
+    // shortens the wait measured for the second.
+    let calls = [
         ("ajob_status", json!({})),
         ("ajob_next", json!({"id":"explicit"})),
         ("ajob_receipts", json!({"id":"explicit"})),
-    ] {
-        let start = Instant::now();
-        let message = server.fail(tool, arguments);
+    ];
+    let mut start = Instant::now();
+    for (id, (tool, arguments)) in (1..).zip(&calls) {
+        server.queue(id, tool, arguments.clone());
+    }
+    for id in 1..=calls.len() {
+        let reply = server.reply();
+        let waited = start.elapsed();
+        start = Instant::now();
+        assert_eq!(reply["id"], id);
+        let message = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(message.starts_with("Workspace busy."), "{message}");
-        assert!(start.elapsed() < Duration::from_secs(10));
+        let limit = Duration::from_secs(1)..Duration::from_secs(7);
+        assert!(limit.contains(&waited), "reply {id} after {waited:?}");
     }
     assert_eq!(server.ask("ping", json!({}))["result"], json!({}));
     drop(holder);
@@ -376,6 +406,19 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
         // As a float this is 1.
         (
             &next_frame("1.0000000000000000001", "1800000000", "2"),
+            -32600,
+        ),
+        // One more than the largest ID, in both forms, and a fraction near it.
+        (
+            &next_frame("18446744073709551616", "1800000000", "2"),
+            -32600,
+        ),
+        (
+            &next_frame("1844674407370955161.6e1", "1800000000", "2"),
+            -32600,
+        ),
+        (
+            &next_frame("1000000000000000000.05e1", "1800000000", "2"),
             -32600,
         ),
         // serde_json would read these objects as 1, 1, 2 and valid parameters.

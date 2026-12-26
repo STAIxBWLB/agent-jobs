@@ -10,6 +10,11 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ |
   exit 1
 fi
 # A pushed tag never moves, so missing notes must fail the pull request build.
+# A link could publish another file of the release runner.
+if [[ -L release-notes || -L "release-notes/v$version.md" ]]; then
+  echo "Expected release notes in release-notes/v$version.md, not a link" >&2
+  exit 1
+fi
 if [[ ! -f "release-notes/v$version.md" || ! -s "release-notes/v$version.md" ]]; then
   echo "Expected release notes in release-notes/v$version.md" >&2
   exit 1
