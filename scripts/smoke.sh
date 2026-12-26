@@ -42,7 +42,7 @@ grep -q 'ajob Status' "$work/status"
 run --json status > "$work/status"
 grep -q '"confirmed": {' "$work/status"
 printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ajob_receipts","arguments":{"id":"smoke"}}}' |
   run mcp > "$work/replies"

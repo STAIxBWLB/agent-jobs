@@ -62,16 +62,19 @@ impl Workspace {
     pub fn lock_within(root: &Path, wait: Duration) -> Result<Self> {
         let start = Instant::now();
         Self::open(root, |lock| {
+            let mut left = wait;
             loop {
                 match lock.try_lock() {
                     Ok(()) => return Ok(()),
-                    Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(TryLockError::WouldBlock) => return Err(Busy.into()),
+                    Err(TryLockError::WouldBlock) => {}
                     Err(TryLockError::Error(error)) => {
                         return Err(error).context("cannot lock the workspace");
                     }
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+                left = wait.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(Busy.into());
                 }
             }
         })
@@ -152,9 +155,23 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_lock_tries_once_and_gives_up_in_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let held = Workspace::lock(temp.path()).unwrap();
+        for wait in [0, 10, 120].map(Duration::from_millis) {
+            let start = Instant::now();
+            let error = Workspace::lock_within(temp.path(), wait).err().unwrap();
+            assert!(error.is::<Busy>() && start.elapsed() >= wait);
+        }
+        drop(held);
+        Workspace::lock_within(temp.path(), Duration::ZERO).unwrap();
+    }
 
     #[test]
     fn declarations_parse_without_a_workspace() {
@@ -165,6 +182,7 @@ mod tests {
         assert_eq!(digest(&again).unwrap(), digest(&jobs).unwrap());
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_workspace_is_refused_and_left_unchanged() {
         let temp = tempfile::tempdir().unwrap();

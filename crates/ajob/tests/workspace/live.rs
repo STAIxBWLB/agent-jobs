@@ -666,7 +666,10 @@ fn the_mcp_server_follows_the_inventory_and_only_queries_the_manager() {
         fs::write(f.root().join("bin").join(name), script).unwrap();
     }
     let status = server.call("ajob_status", json!({}));
-    let reason = "cannot check the registration, see ajob doctor";
+    let reason = format!(
+        "cannot check the registration, run ajob --workspace . --live --scheduler {BACKEND} \
+         doctor there"
+    );
     assert_eq!(status["drift"]["explicit"], reason);
     assert_eq!(status["drift"]["guard"], reason);
     server.close();

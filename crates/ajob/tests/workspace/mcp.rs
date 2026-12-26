@@ -8,6 +8,13 @@ use std::{
 
 const REFERENCE: &str = "sample/vars#KEY";
 
+fn hello(version: &str) -> Value {
+    json!({
+        "protocolVersion":version, "capabilities":{},
+        "clientInfo":{"name":"test", "version":"1"}
+    })
+}
+
 /// One client connection. Every reply is checked for private values.
 pub(super) struct Session {
     child: Child,
@@ -20,7 +27,7 @@ impl Session {
     /// Start the server and finish the handshake.
     pub(super) fn open(f: &Fixture, command: &mut Command) -> Self {
         let mut session = Self::start(f, command);
-        let hello = session.ask("initialize", json!({"protocolVersion":"2025-11-25"}));
+        let hello = session.ask("initialize", hello("2025-11-25"));
         assert_eq!(hello["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(hello["result"]["serverInfo"]["name"], "ajob");
         session.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
@@ -201,6 +208,11 @@ fn every_tool_reads_the_launch_directory_and_changes_nothing() {
     assert_eq!(next["mode"], "simulated");
     let next = server.call("ajob_next", json!({"id":"explicit"}));
     assert_eq!(next["runs"].as_array().unwrap().len(), 5);
+    // A client may write an integer as a decimal or with an exponent.
+    let floats = r#"{"id":"explicit","after":1.8e9,"count":2.0}"#;
+    let next = server.call("ajob_next", serde_json::from_str(floats).unwrap());
+    assert_eq!(next["after"], 1_800_000_000);
+    assert_eq!(next["runs"], f.call(&args));
 
     let receipts = server.call("ajob_receipts", json!({"id":"explicit"}));
     assert_eq!(receipts["mode"], "simulated");
@@ -246,7 +258,10 @@ fn an_unreadable_workspace_points_to_doctor() {
             ("ajob_receipts", json!({"id":"explicit"})),
         ] {
             let message = server.fail(tool, arguments);
-            assert!(message.contains("Run ajob doctor"), "{message}");
+            assert!(
+                message.contains("Run ajob --workspace . doctor"),
+                "{message}"
+            );
         }
         f.write(file, &saved);
         server.call("ajob_status", json!({}));
@@ -336,6 +351,11 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
         json!({"name":"ajob_next","arguments":{"id":"explicit","count":101}}),
         json!({"name":"ajob_next","arguments":{"id":"explicit","after":-1}}),
         json!({"name":"ajob_next","arguments":{"id":"explicit","after":8_210_266_790_400_u64}}),
+        json!({"name":"ajob_next","arguments":{"id":"explicit","count":1.5}}),
+        json!({"name":"ajob_next","arguments":{"id":"explicit","count":101.0}}),
+        json!({"name":"ajob_next","arguments":{"id":"explicit","after":-1.0}}),
+        json!({"name":"ajob_next","arguments":{"id":"explicit","after":8_210_266_790_400.0}}),
+        json!({"name":"ajob_next","arguments":{"id":"explicit","after":1e300}}),
         json!({"name":"ajob_receipts","arguments":{"id":"explicit","limit":1}}),
     ] {
         let reply = server.ask("tools/call", params);
@@ -348,11 +368,52 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
 }
 
 #[test]
-fn stateless_requests_need_no_handshake() {
-    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+fn a_refused_initialize_can_be_corrected() {
     let f = private();
     let mut server = Session::start(&f, &mut f.command(&["mcp"]));
-    let meta = json!({VERSION:"2026-07-28"});
+    for (field, value) in [
+        ("protocolVersion", json!(1)),
+        ("capabilities", json!([])),
+        ("clientInfo", json!("test")),
+        ("clientInfo", json!({"name":"test"})),
+        ("clientInfo", json!({"version":"1"})),
+    ] {
+        let mut missing = hello("2025-11-25");
+        let mut wrong = missing.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        wrong[field] = value;
+        for params in [missing, wrong] {
+            let reply = server.ask("initialize", params);
+            assert_eq!(reply["error"]["code"], -32602, "{field}: {reply}");
+        }
+    }
+    // This version requires batches, so the server offers another one.
+    let reply = server.ask("initialize", hello("2025-03-26"));
+    assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
+    server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    server.call("ajob_status", json!({}));
+    server.close();
+}
+
+#[test]
+fn stateless_requests_need_no_handshake() {
+    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+    let f = private();
+    let mut server = Session::start(&f, &mut f.command(&["mcp"]));
+    for meta in [
+        json!("2026-07-28"),
+        json!({VERSION:"2026-07-28"}),
+        json!({VERSION:"2026-07-28",CAPABILITIES:[]}),
+        json!({VERSION:"2026-07-28",CAPABILITIES:{},CLIENT:{"name":"test"}}),
+        json!({VERSION:20260728,CAPABILITIES:{}}),
+        json!({CAPABILITIES:{}}),
+    ] {
+        let reply = server.ask("tools/list", json!({"_meta":meta}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let meta = json!({VERSION:"2026-07-28",CAPABILITIES:{}});
     let found = server.ask("server/discover", json!({"_meta":meta}));
     assert_eq!(found["result"]["supportedVersions"], json!(["2026-07-28"]));
     let status = server.ask("tools/call", json!({"name":"ajob_status","_meta":meta}));
@@ -398,5 +459,53 @@ fn a_workspace_replaced_by_a_link_is_not_followed() {
     fs::remove_file(f.root()).unwrap();
     fs::rename(&target, f.root()).unwrap();
     server.call("ajob_status", json!({}));
+    server.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn another_workspace_at_the_same_path_is_not_read() {
+    let f = private();
+    let other = private();
+    let away = tempfile::tempdir().unwrap();
+    let saved = away.path().join("workspace");
+    let mut server = Session::open(&f, &mut f.command(&["mcp"]));
+    server.call("ajob_status", json!({}));
+
+    fs::rename(f.root(), &saved).unwrap();
+    fs::rename(other.root(), f.root()).unwrap();
+    let message = server.fail("ajob_status", json!({}));
+    assert!(message.starts_with("Workspace moved"), "{message}");
+    fs::rename(f.root(), other.root()).unwrap();
+    fs::rename(&saved, f.root()).unwrap();
+    server.call("ajob_status", json!({}));
+
+    // Swap it while a call waits for the lock of the first directory. The call
+    // then gets that lock, but the path leads to the other workspace.
+    for link in [false, true] {
+        let holder = f.hold_workspace();
+        let params = json!({"name":"ajob_status","arguments":{}});
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params});
+        server.send(&call.to_string());
+        std::thread::sleep(Duration::from_millis(500));
+        fs::rename(f.root(), &saved).unwrap();
+        if link {
+            std::os::unix::fs::symlink(other.root(), f.root()).unwrap();
+        } else {
+            fs::rename(other.root(), f.root()).unwrap();
+        }
+        drop(holder);
+        let reply = server.reply();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Workspace moved"), "{text}");
+        if link {
+            fs::remove_file(f.root()).unwrap();
+        } else {
+            fs::rename(f.root(), other.root()).unwrap();
+        }
+        fs::rename(&saved, f.root()).unwrap();
+        server.call("ajob_status", json!({}));
+    }
     server.close();
 }

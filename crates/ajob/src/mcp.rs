@@ -4,8 +4,9 @@ use ajob_core::{Backend, Busy, Receipt, Workspace};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    fs::{File, Metadata},
     io::{self, BufRead, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -96,6 +97,16 @@ impl RpcError {
     }
 }
 
+/// JSON Schema counts `5.0` and `5e0` as integers. No accepted value is large
+/// enough to lose precision as a float.
+fn integer(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let number = value.as_f64()?;
+        let exact = number.fract() == 0.0 && (0.0..=LAST_INSTANT as f64).contains(&number);
+        exact.then_some(number as u64)
+    })
+}
+
 /// A tool call whose arguments fit the schema.
 enum Query<'a> {
     Status,
@@ -121,11 +132,11 @@ impl<'a> Query<'a> {
             STATUS if fits(&[]) => Some(Query::Status),
             NEXT if fits(&["id", "after", "count"]) => {
                 let after = match get("after") {
-                    Some(after) => Some(after.as_u64().filter(|at| *at <= LAST_INSTANT)?),
+                    Some(after) => Some(integer(after).filter(|at| *at <= LAST_INSTANT)?),
                     None => None,
                 };
                 let count = match get("count") {
-                    Some(count) => count.as_u64().filter(|n| (1..=100).contains(n))?,
+                    Some(count) => integer(count).filter(|n| (1..=100).contains(n))?,
                     None => 5,
                 };
                 Some(Query::Next(id()?, after, count as usize))
@@ -156,8 +167,13 @@ impl<'a> Query<'a> {
                 );
                 let mut report = workspace.diagnose(&adapter)?;
                 for id in std::mem::take(&mut report.errors) {
-                    let reason = "cannot check the registration, see ajob doctor";
-                    report.drift.insert(id, reason.into());
+                    let reason = format!(
+                        "cannot check the registration, run ajob --workspace .{} --scheduler {} \
+                         doctor there",
+                        if adapter.live { " --live" } else { "" },
+                        adapter.scheduler.name()
+                    );
+                    report.drift.insert(id, reason);
                 }
                 json!(report)
             }
@@ -187,7 +203,10 @@ fn failure(error: &anyhow::Error) -> &'static str {
     match error.to_string().as_str() {
         "unknown job" => "Unknown job. Check the job ID with ajob_status.",
         "date out of range" => "Too few occurrences after that time. Use an earlier time.",
-        _ => "Cannot read this workspace. Run ajob doctor there for the reason.",
+        _ => {
+            "Cannot read this workspace. Run ajob --workspace . doctor there for the reason, with \
+             the --live and --scheduler flags of its installation."
+        }
     }
 }
 
@@ -203,15 +222,58 @@ fn public(row: &Receipt) -> Value {
     })
 }
 
-fn call(root: &Path, simulated: Scheduler, params: &Value) -> Result<Value, RpcError> {
+/// The directory the server was started on.
+struct Home {
+    root: PathBuf,
+    // Kept open, so that its identity cannot be reused.
+    dir: File,
+}
+
+impl Home {
+    fn open(root: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .context("open the workspace directory")?;
+        ensure!(root.is_dir(), "workspace must be a directory");
+        let dir = File::open(&root)?;
+        Ok(Self { root, dir })
+    }
+
+    /// Whether the path still names that directory and passes no link.
+    fn in_place(&self) -> bool {
+        let same = || -> io::Result<bool> {
+            Ok(self.root.canonicalize()? == self.root
+                && identity(&self.root.metadata()?) == identity(&self.dir.metadata()?))
+        };
+        same().unwrap_or(false)
+    }
+}
+
+#[cfg(unix)]
+fn identity(meta: &Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Locking a workspace already fails here.
+#[cfg(not(unix))]
+fn identity(_: &Metadata) {}
+
+fn call(home: &Home, simulated: Scheduler, params: &Value) -> Result<Value, RpcError> {
+    const MOVED: &str =
+        "Workspace moved or unavailable. Check the directory and restart the server.";
     let query = Query::parse(params).ok_or(INVALID_PARAMS)?;
-    // Do not follow the workspace if it has since become a link.
-    let result = if root.canonicalize().is_ok_and(|current| current == root) {
-        query
-            .answer(root, simulated)
-            .map_err(|error| failure(&error))
+    let result = if home.in_place() {
+        let answer = query.answer(&home.root, simulated);
+        // The directory can be replaced during the wait for the lock or the
+        // read, and then the answer is about another workspace.
+        if home.in_place() {
+            answer.map_err(|error| failure(&error))
+        } else {
+            Err(MOVED)
+        }
     } else {
-        Err("Workspace moved or unavailable. Check the directory and restart the server.")
+        Err(MOVED)
     };
     Ok(match result {
         Ok(data) => json!({
@@ -226,8 +288,15 @@ fn call(root: &Path, simulated: Scheduler, params: &Value) -> Result<Value, RpcE
 }
 
 const STATELESS: &str = "2026-07-28";
-const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Without 2025-03-26, the only version that requires JSON-RPC batches.
+const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
+
+fn is_client(info: &Value) -> bool {
+    info["name"].is_string() && info["version"].is_string()
+}
 
 #[derive(PartialEq)]
 enum Phase {
@@ -236,13 +305,13 @@ enum Phase {
     Ready,
 }
 
-struct Server<'a> {
-    root: &'a Path,
+struct Server {
+    home: Home,
     simulated: Scheduler,
     phase: Phase,
 }
 
-impl Server<'_> {
+impl Server {
     fn dispatch(&mut self, request: &Value) -> Option<Value> {
         let Some(method) = request["method"].as_str() else {
             return Some(INVALID_REQUEST.response(&Value::Null));
@@ -265,16 +334,19 @@ impl Server<'_> {
             }
             return None;
         };
-        if !(id.is_string() || id.is_i64() || id.is_u64()) {
+        if !(id.is_string() || id.as_f64().is_some_and(|id| id.fract() == 0.0)) {
             return Some(INVALID_REQUEST.response(&Value::Null));
         }
         if !params.is_object() {
             return Some(INVALID_PARAMS.response(id));
         }
-        let stateless = match params["_meta"].get(VERSION_KEY) {
-            None => false,
-            Some(version) if version == STATELESS => true,
-            Some(version) => {
+        let meta = params.get("_meta").unwrap_or(&empty);
+        let complete =
+            meta[CAPABILITIES_KEY].is_object() && meta.get(CLIENT_KEY).is_none_or(is_client);
+        let stateless = match meta.get(VERSION_KEY) {
+            None if meta.is_object() && meta.get(CAPABILITIES_KEY).is_none() => false,
+            Some(version) if version == STATELESS && complete => true,
+            Some(version) if version.is_string() && version != STATELESS => {
                 return Some(json!({"jsonrpc":"2.0","id":id,"error":{
                     "code":-32022,
                     "message":concat!(
@@ -284,6 +356,7 @@ impl Server<'_> {
                     "data":{"supported":[STATELESS],"requested":version}
                 }}));
             }
+            _ => return Some(INVALID_PARAMS.response(id)),
         };
         Some(match self.result(method, params, stateless) {
             Ok(mut value) => {
@@ -308,6 +381,9 @@ impl Server<'_> {
             "initialize" if stateless || self.phase != Phase::New => Err(INVALID_REQUEST),
             "initialize" => {
                 let requested = params["protocolVersion"].as_str().ok_or(INVALID_PARAMS)?;
+                if !params["capabilities"].is_object() || !is_client(&params["clientInfo"]) {
+                    return Err(INVALID_PARAMS);
+                }
                 let version = if LEGACY.contains(&requested) {
                     requested
                 } else {
@@ -322,7 +398,7 @@ impl Server<'_> {
                 Err(INVALID_REQUEST)
             }
             "tools/list" => Ok(list()),
-            "tools/call" => call(self.root, self.simulated, params),
+            "tools/call" => call(&self.home, self.simulated, params),
             _ => Err(UNKNOWN_METHOD),
         }
     }
@@ -332,12 +408,8 @@ impl Server<'_> {
 /// assume while the workspace has a simulated inventory.
 pub fn run(root: &Path, simulated: Scheduler) -> Result<()> {
     const MAX_FRAME: u64 = 1024 * 1024;
-    let root = root
-        .canonicalize()
-        .context("open the workspace directory")?;
-    ensure!(root.is_dir(), "workspace must be a directory");
     let mut server = Server {
-        root: &root,
+        home: Home::open(root)?,
         simulated,
         phase: Phase::New,
     };
