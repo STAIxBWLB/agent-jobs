@@ -10,7 +10,7 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ |
   exit 1
 fi
 # A pushed tag never moves, so missing notes must fail the pull request build.
-if [[ ! -s "release-notes/v$version.md" ]]; then
+if [[ ! -f "release-notes/v$version.md" || ! -s "release-notes/v$version.md" ]]; then
   echo "Expected release notes in release-notes/v$version.md" >&2
   exit 1
 fi

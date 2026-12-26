@@ -21,6 +21,9 @@ cp Cargo.toml "$work/bare/"
 cp scripts/check-versions.sh "$work/bare/scripts/"
 reject "$work/bare/scripts/check-versions.sh"
 grep -q "release-notes/$tag.md" "$work/log"
+mkdir -p "$work/bare/release-notes/$tag.md/not-a-file"
+reject "$work/bare/scripts/check-versions.sh"
+grep -q "release-notes/$tag.md" "$work/log"
 
 # The recorded head SHA must be the ref checked out by CI.
 grep -Fxq "          ref: \${{ github.event.pull_request.head.sha || github.sha }}" .github/workflows/ci.yml ||
