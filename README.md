@@ -261,7 +261,7 @@ ajob --workspace /absolute/workspace jobs
 - The mode and the scheduler come from the workspace, so `--live` is refused and `--scheduler` changes nothing once a job is registered. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. An error is a fixed sentence too; `ajob doctor` gives the reason. Releases up to 0.4.0 do not have the command and exit 2.
 - Run it from the same `ajob` path that installed the timers. A registration names that path, so another path reports it as drift.
 
-The console panel in `console/plugin.ts` shows this list for the workspace that Agent Console passes to it, and changes nothing. The route `/#/local/ajob/jobs?id=<job>` opens it at one job. Without a workspace, or when the command fails, it shows a fixed hint.
+The console panel in `console/plugin.ts` shows this list for the workspace that Agent Console passes to it, and changes nothing. The route `/#/local/ajob/jobs?id=<job>` opens it at one job. A link can add `workspaceId=<SHA-256 of the workspace path in hex>`: a console that runs with another workspace then shows the hint and no job. Without a workspace, or when the command fails, it shows a fixed hint.
 
 ## Scope
 

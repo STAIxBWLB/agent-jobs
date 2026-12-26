@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -46,6 +47,7 @@ function row(job: Job): Job {
 // renders table cells as text. The panel only reads.
 function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   let selected: string | undefined;
+  let expected: string | undefined;
   let page = 0;
   const size = 500; // The host cuts a longer table.
   let last: { mode?: unknown; jobs?: unknown; error?: unknown } | undefined;
@@ -113,6 +115,12 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   return {
     show(_panel: string, params?: Record<string, string>) {
       selected = params?.id;
+      if (params?.workspaceId !== expected) {
+        // The last snapshot answered a link for another workspace.
+        expected = params?.workspaceId;
+        last = undefined;
+        mount.replaceChildren();
+      }
       const wanted = Number(params?.page);
       page = Number.isSafeInteger(wanted) && wanted > 0 ? wanted - 1 : 0;
       render();
@@ -134,9 +142,12 @@ export default {
   async open({ workspace }): Promise<ConsoleProvider> {
     return {
       assets: { js: `export default ${panel.toString()};` },
-      async snapshot({ panel }) {
+      async snapshot({ panel, workspaceId }) {
         if (panel !== "jobs") return {};
         if (!workspace) return { error: "workspace" };
+        // A link can name the workspace it means. This console may have started with another one.
+        const own = createHash("sha256").update(workspace).digest("hex");
+        if (workspaceId !== undefined && workspaceId !== own) return { error: "workspace" };
         try {
           // Neither may have become a link to something else since the console opened this.
           if (await realpath(workspace) !== workspace) return { error: "workspace" };

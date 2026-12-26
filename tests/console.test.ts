@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -63,6 +64,13 @@ logs = { dir = "logs" }
     expect(data.jobs[1].failure).toBeNull();
     expect(JSON.stringify(data)).not.toMatch(/SYNTHETIC|synthetic|bin\/sh/);
 
+    // A link names its workspace by digest, and only that workspace answers it.
+    const digest = (path: string) => createHash("sha256").update(path).digest("hex");
+    expect(await provider.snapshot({ ...request, workspaceId: digest(root) })).toEqual(data);
+    for (const workspaceId of [digest(dir), root, "", 1]) {
+      expect(await provider.snapshot({ ...request, workspaceId })).toEqual({ error: "workspace" });
+    }
+
     // Evaluate the actual browser module with the four host methods it uses.
     const code = Buffer.from(provider.assets.js).toString("base64");
     const render = (await import("data:text/javascript;base64," + code)).default;
@@ -93,7 +101,12 @@ logs = { dir = "logs" }
     panel.show("jobs", { id: "../gone" });
     expect(view[1].title).toBe("Job not found");
     expect(JSON.stringify(view)).not.toContain("gone");
+    // A link for another workspace does not show the jobs of the last snapshot.
+    panel.show("jobs", { id: "second", workspaceId: digest(dir) });
+    expect(view).toEqual([]);
     panel.show("jobs", {});
+    publish(data);
+    expect(view[0].rows).toHaveLength(2);
 
     // The host cuts a table after 500 rows.
     const many = Array.from({ length: 1001 }, (_, n) => ({ ...data.jobs[1], id: `job-${n}` }));
