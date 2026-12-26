@@ -200,6 +200,10 @@ fn row(
         if found.inventory == Inventory::Unregistered
             && reason == "missing, duplicate or mismatched unit"
         {
+            if let Some(reason) = health.install_blocks.get(id) {
+                let detail = format!("cannot be installed: {reason}");
+                return row(MarkerName::Fail, "failed", &detail, None);
+            }
             let install = next(format!("install {}", option("--id", id)));
             return row(MarkerName::Fail, "failed", "not registered", install);
         }
@@ -296,7 +300,15 @@ fn build(
     let mut out = Report::new(columns, ascii, ReportOptions::default());
     let mode = if call.live { "live" } else { "simulation" };
     let name = if call.doctor { "Doctor" } else { "Status" };
-    out.header("ajob", name, Some(&format!("{} {mode}", call.scheduler)));
+    let mode = format!("{} {mode}", call.scheduler);
+    // The header itself never wraps.
+    let width = cell_width(&format!(" ajob {name}  {mode}"));
+    if columns.is_some_and(|columns| width > columns) {
+        out.header("ajob", name, None);
+        out.append(&[vec![Span::role(format!("  {mode}"), Role::Hint)]]);
+    } else {
+        out.header("ajob", name, Some(&mode));
+    }
     let path = call.workspace.to_string_lossy();
     out.kv(&[("Workspace", path)], 2, &KvOptions::default());
 
@@ -393,14 +405,27 @@ fn build(
 
 /// A full disk or a closed pipe is an error to report, not a panic.
 pub fn write(text: &str) -> anyhow::Result<()> {
-    written(writeln!(stdout(), "{text}"))
+    written(|| writeln!(stdout(), "{text}"))
 }
 
-/// Finish the output that `result` stands for.
-pub fn written(result: io::Result<()>) -> anyhow::Result<()> {
-    result
+/// Do the only output of this process, and finish it.
+pub fn written(output: impl FnOnce() -> io::Result<()>) -> anyhow::Result<()> {
+    writable()
+        .and_then(|()| output())
         .and_then(|()| stdout().flush())
         .map_err(|why| anyhow::anyhow!("cannot write to stdout: {why}"))
+}
+
+/// Rust drops what is written to a stdout that is open only for reading.
+fn writable() -> io::Result<()> {
+    // SAFETY: the call takes no pointer and only reads the flags.
+    match unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) } {
+        -1 => Err(io::Error::last_os_error()),
+        flags if flags & libc::O_ACCMODE == libc::O_RDONLY => {
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Nothing is left to tell when stderr fails, so the exit code has to do.

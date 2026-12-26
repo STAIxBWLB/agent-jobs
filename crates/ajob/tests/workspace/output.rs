@@ -1,10 +1,15 @@
 //! What a person sees. Every other module reads `--json`.
 use super::*;
+use staix_cli_output::cell_width;
 
 /// `ajob` without `--json` and without the caller's color and locale settings.
 fn human(f: &Fixture, args: &[&str]) -> Command {
+    human_at(f, f.root(), args)
+}
+
+fn human_at(f: &Fixture, workspace: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(AJOB);
-    command.arg("--workspace").arg(f.root()).args(args);
+    command.arg("--workspace").arg(workspace).args(args);
     for name in [
         "NO_COLOR",
         "FORCE_COLOR",
@@ -52,8 +57,12 @@ fn json_bytes_of_status_and_doctor_are_stable() {
 #[test]
 fn the_report_follows_color_locale_and_width() {
     let f = standalone("/usr/bin/true");
+    // Neither the markers nor the width depend on how the path is spelled.
+    let root = f.root().join("작업");
+    std::os::unix::fs::symlink(".", &root).unwrap();
     let run = |args: &[&str], env: &[(&str, &str)]| {
-        let out = human(&f, args).envs(env.iter().copied()).output().unwrap();
+        let mut command = human_at(&f, &root, args);
+        let out = command.envs(env.iter().copied()).output().unwrap();
         assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
         (out.status.code(), text(&out.stdout).to_owned())
     };
@@ -88,16 +97,27 @@ fn the_report_follows_color_locale_and_width() {
         &[("FORCE_COLOR", "1")]
     ));
 
-    assert!(!view.is_ascii());
+    let glyphs = |view: &str| ["▸", "✗", "→"].map(|glyph| view.contains(glyph));
+    assert_eq!(glyphs(&view), [true; 3], "{view}");
     let (_, narrow) = run(&["doctor"], &[("LANG", "C"), ("COLUMNS", "80")]);
-    assert!(narrow.is_ascii(), "{narrow}");
-    assert!(run(&["doctor", "--ascii"], &[]).1.is_ascii());
+    let ascii = run(&["doctor", "--ascii"], &[]).1;
+    for view in [&narrow, &ascii] {
+        assert_eq!(glyphs(view), [false; 3], "{view}");
+        assert!(view.contains("\n  x  explicit: "), "{view}");
+        assert!(view.contains("\n    -> ajob ") || view.contains("\n    ->  ajob "));
+    }
     let json = run(&["doctor", "--json"], &[]);
     assert_eq!(run(&["doctor", "--json", "--ascii"], &[]), json);
-    let root = f.root().to_str().unwrap();
+    let root = root.to_str().unwrap();
     for line in narrow.lines() {
-        assert!(line.len() <= 80 || line.contains(root), "{line}");
+        assert!(cell_width(line) <= 80 || line.contains(root), "{line}");
     }
+    let (_, tiny) = run(&["doctor"], &[("COLUMNS", "30")]);
+    let head: Vec<_> = tiny.lines().take(2).collect();
+    assert_eq!(head, [" ajob Doctor", "  launchd simulation"]);
+    let wide = run(&["doctor"], &[("COLUMNS", "32")]).1;
+    let head = wide.lines().next();
+    assert_eq!(head, Some(" ajob Doctor  launchd simulation"));
 }
 
 #[test]
@@ -209,6 +229,35 @@ fn output_that_cannot_be_written_is_an_error() {
 }
 
 #[test]
+fn a_stdout_open_only_for_reading_is_an_error() {
+    let f = standalone("/usr/bin/true");
+    f.write("old", "old content");
+    let path = f.root().join("old");
+    for args in [
+        &["status"][..],
+        &["doctor"],
+        &["status", "--json"],
+        &["doctor", "--json"],
+        &["next", "explicit", "--after", "1800000000"],
+        &["--help"],
+        &["status", "--help"],
+        &["--version"],
+    ] {
+        let file = fs::File::open(&path).unwrap();
+        let out = human(&f, args).stdout(file).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains(": cannot write to stdout: "), "{err}");
+    }
+    assert_eq!(f.read("old"), "old content");
+
+    let mut open = fs::File::options();
+    let file = open.read(true).write(true).open(&path).unwrap();
+    let status = human(&f, &["status"]).stdout(file).status().unwrap();
+    assert!(status.success() && f.read("old").contains("ajob Status"));
+}
+
+#[test]
 fn an_error_that_cannot_be_written_keeps_its_exit_code() {
     let f = standalone("/usr/bin/false");
     f.apply(&["install"]);
@@ -255,6 +304,39 @@ fn a_drifted_guard_blocks_the_suggested_install() {
     assert!(!shown(&f).contains("install --id"), "{}", shown(&f));
     let plan = f.call(&["install", "--id", "second"]);
     assert_eq!(plan["selected"], json!([]));
+}
+
+#[test]
+fn an_ownership_conflict_replaces_the_suggested_install() {
+    let f = standalone("/usr/bin/true");
+    let shown = |f: &Fixture| {
+        let out = human(f, &["status"]).env("COLUMNS", "200").output();
+        text(&out.unwrap().stdout).to_owned()
+    };
+    assert!(shown(&f).contains("install --id explicit"));
+    let jobs = f.read(JOBS);
+    // The first job names an external schedule that is not there. The second
+    // one has a schedule whose external owner it does not name.
+    let unit = json!({"id": "explicit", "label": "org.example.other", "owner": "external",
+        "active": true, "contents": "x"});
+    for (label, units, reason) in [
+        (
+            "externalLabel = \"org.example.gone\"\n",
+            json!([]),
+            "unresolved registration",
+        ),
+        ("", json!([unit]), "unresolved legacy runner"),
+    ] {
+        f.write(JOBS, &format!("{jobs}{label}"));
+        f.put(SCHEDULER, json!({ "units": units }));
+        let view = shown(&f);
+        assert!(!view.contains("install --id"), "{view}");
+        let detail = format!("explicit: cannot be installed: {reason}\n");
+        assert!(view.contains(&detail), "{view}");
+        let plan = f.call(&["install", "--id", "explicit"]);
+        assert_eq!(plan["selected"], json!([]));
+        assert_eq!(plan["excluded"]["explicit"], reason);
+    }
 }
 
 #[test]
