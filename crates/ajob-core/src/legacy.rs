@@ -112,7 +112,7 @@ impl Workspace {
                 let state = self.read(&legacy_path(id));
                 let receipts = self.read(&format!(".maru/jobs-state/{id}.receipts.json"));
                 let queue = self
-                    .root()
+                    .dir
                     .join(format!(".maru/jobs-state/{id}.manual-requests"));
                 let queued = queue.is_symlink()
                     || match fs::read_dir(queue) {

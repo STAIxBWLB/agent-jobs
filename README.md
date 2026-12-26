@@ -173,7 +173,8 @@ ajob --workspace /absolute/workspace mcp
 - Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by the `ajob doctor` command that shows it.
 - The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later.
 - Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
-- If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted.
+- Name the workspace directory itself. A link to it is refused at the start, but a parent directory may be a link.
+- If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory.
 - The server speaks MCP 2026-07-28 without a handshake and 2025-11-25, 2025-06-18 and 2024-11-05 with one. It does not offer 2025-03-26, which requires JSON-RPC batches.
 
 ## Migrate synthetic schedules

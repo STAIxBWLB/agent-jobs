@@ -619,6 +619,52 @@ fn repeated_diagnosis_only_queries_the_host() {
 }
 
 #[test]
+fn the_mcp_server_reads_its_own_workspace_when_the_path_is_swapped_and_restored() {
+    let f = fixture();
+    apply(&f, "install");
+    let mut server = mcp::Session::open(&f, &mut cmd(&f, &["mcp"]));
+    let own = server.call("ajob_status", json!({}));
+
+    // Another workspace, with the same registrations but a changed declaration.
+    let away = tempfile::tempdir().unwrap();
+    let away = away.path().canonicalize().unwrap();
+    let (other, saved) = (away.join("other"), away.join("saved"));
+    let root = f.root().canonicalize().unwrap();
+    for name in walk(&root, &root) {
+        let to = other.join(&name);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(root.join(&name), to).unwrap();
+    }
+    let jobs = f.read(JOBS).replace("echo ran", "echo changed");
+    fs::write(other.join(JOBS), jobs).unwrap();
+    // Its manager puts the first workspace back before it answers, so the path
+    // is right again when the call ends.
+    for name in ["launchctl", "systemctl"] {
+        let script = format!(
+            "#!/bin/sh\n/bin/mv '{root}' '{other}'\n/bin/mv '{saved}' '{root}'\n\
+             exec '{root}/bin/{name}' \"$@\"\n",
+            root = root.display(),
+            other = other.display(),
+            saved = saved.display(),
+        );
+        fs::write(other.join("bin").join(name), script).unwrap();
+    }
+
+    let holder = f.hold_workspace();
+    server.send_call("ajob_status", json!({}));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    fs::rename(&root, &saved).unwrap();
+    fs::rename(&other, &root).unwrap();
+    drop(holder);
+    let found = server.data();
+    assert!(!saved.exists() && other.exists());
+    for field in ["mode", "drift", "confirmed"] {
+        assert_eq!(found[field], own[field]);
+    }
+    server.close();
+}
+
+#[test]
 fn the_mcp_server_follows_the_inventory_and_only_queries_the_manager() {
     let f = fixture();
     // No mode or scheduler is given. The inventory decides for each call.

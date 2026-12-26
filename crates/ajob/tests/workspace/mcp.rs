@@ -76,9 +76,22 @@ impl Session {
         reply
     }
 
+    pub(super) fn send_call(&mut self, tool: &str, arguments: Value) {
+        let params = json!({"name":tool,"arguments":arguments});
+        self.send(
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params}).to_string(),
+        );
+    }
+
     /// The data of a successful call.
     pub(super) fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let reply = self.ask("tools/call", json!({"name":tool,"arguments":arguments}));
+        self.send_call(tool, arguments);
+        self.data()
+    }
+
+    pub(super) fn data(&mut self) -> Value {
+        let reply = self.reply();
+        assert_eq!(reply["id"], 7);
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -100,6 +113,12 @@ impl Session {
         drop(self.input.take());
         assert!(self.child.wait().unwrap().success());
     }
+}
+
+fn next_frame(id: &str, after: &str, count: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"ajob_next","arguments":{{"id":"explicit","after":{after},"count":{count}}}}}}}"#
+    )
 }
 
 /// Two installed jobs. One has a private value, the other a secret reference.
@@ -208,11 +227,26 @@ fn every_tool_reads_the_launch_directory_and_changes_nothing() {
     assert_eq!(next["mode"], "simulated");
     let next = server.call("ajob_next", json!({"id":"explicit"}));
     assert_eq!(next["runs"].as_array().unwrap().len(), 5);
-    // A client may write an integer as a decimal or with an exponent.
-    let floats = r#"{"id":"explicit","after":1.8e9,"count":2.0}"#;
-    let next = server.call("ajob_next", serde_json::from_str(floats).unwrap());
-    assert_eq!(next["after"], 1_800_000_000);
-    assert_eq!(next["runs"], f.call(&args));
+    // A client may write an integer as a decimal or with an exponent. These go
+    // out as text, because `json!` would already round them.
+    for (after, count) in [
+        ("1.8e9", "2.0"),
+        ("1800000000.0000000000", "2.0000000000000000000"),
+        ("18000000000000000000E-10", "0.2e+1"),
+    ] {
+        server.send(&next_frame("7.0", after, count));
+        let reply = server.reply();
+        assert_eq!(reply["id"], 7, "{reply}");
+        let next = &reply["result"]["structuredContent"];
+        assert_eq!(next["after"], 1_800_000_000_u64, "{reply}");
+        assert_eq!(next["runs"], f.call(&args));
+    }
+    server.send(&next_frame("7", "1000000001.0000000000", "1"));
+    let next = server.reply();
+    assert_eq!(
+        next["result"]["structuredContent"]["after"], 1_000_000_001,
+        "{next}"
+    );
 
     let receipts = server.call("ajob_receipts", json!({"id":"explicit"}));
     assert_eq!(receipts["mode"], "simulated");
@@ -333,6 +367,23 @@ fn bad_input_gets_an_error_and_the_session_goes_on() {
         ),
         (r#"{"jsonrpc":"2.0","id":1,"method":"jobs/run"}"#, -32601),
         (r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, -32600),
+        // The fields that make it a stateless request are missing.
+        (
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
+            -32602,
+        ),
+        // As floats these are 1800000000, 2 and 1.
+        (&next_frame("1", "1800000000.0000000001", "2"), -32602),
+        (
+            &next_frame("1", "1800000000", "2.0000000000000000001"),
+            -32602,
+        ),
+        (
+            &next_frame("1.0000000000000000001", "1800000000", "2"),
+            -32600,
+        ),
+        (&next_frame("1", "1e-400", "2"), -32602),
+        (&next_frame("1", "1", "1e99999999999999999999"), -32700),
     ] {
         server.send(line);
         let reply = server.reply();
@@ -415,7 +466,28 @@ fn stateless_requests_need_no_handshake() {
     }
     let meta = json!({VERSION:"2026-07-28",CAPABILITIES:{}});
     let found = server.ask("server/discover", json!({"_meta":meta}));
-    assert_eq!(found["result"]["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(
+        found["result"],
+        json!({
+            "resultType":"complete", "ttlMs":3_600_000, "cacheScope":"public",
+            "supportedVersions":["2026-07-28"],
+            "capabilities":{"tools":{"listChanged":false}},
+            "_meta":{"io.modelcontextprotocol/serverInfo":{
+                "name":"ajob", "version":env!("CARGO_PKG_VERSION")
+            }}
+        })
+    );
+    let list = server.ask("tools/list", json!({"_meta":meta}));
+    let mut list = list["result"].clone();
+    for tool in list["tools"].as_array().unwrap() {
+        assert!(tool["name"].is_string());
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+    list["tools"] = json!([]);
+    assert_eq!(
+        list,
+        json!({"resultType":"complete","ttlMs":3_600_000,"cacheScope":"public","tools":[]})
+    );
     let status = server.ask("tools/call", json!({"name":"ajob_status","_meta":meta}));
     assert_eq!(status["result"]["resultType"], "complete");
     assert_eq!(status["result"]["isError"], false);
@@ -442,6 +514,77 @@ fn a_bad_start_is_refused_before_the_first_reply() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_workspace_is_refused_but_a_linked_parent_is_not() {
+    use std::os::unix::fs::symlink;
+    let f = private();
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("link");
+    symlink(f.root(), &link).unwrap();
+    for slash in ["", "/", "/."] {
+        let out = Command::new(AJOB)
+            .arg("--workspace")
+            .arg(format!("{}{slash}", link.display()))
+            .arg("mcp")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("refusing a linked workspace"), "{message}");
+    }
+
+    // Below a linked parent it starts, until that link leads elsewhere.
+    let other = private();
+    let away = tempfile::tempdir().unwrap();
+    let real = away.path().join("real");
+    let name = f.root().file_name().unwrap();
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(away.path().join("fake")).unwrap();
+    let parent = away.path().join("parent");
+    symlink(&real, &parent).unwrap();
+    fs::rename(f.root(), real.join(name)).unwrap();
+    fs::rename(other.root(), away.path().join("fake").join(name)).unwrap();
+    let mut command = Command::new(AJOB);
+    command.arg("--workspace").arg(parent.join(name)).arg("mcp");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Session {
+        input: child.stdin.take(),
+        output: BufReader::new(child.stdout.take().unwrap()),
+        child,
+        private: vec![SECRET.into()],
+    };
+    server.ask("initialize", hello("2025-11-25"));
+    server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    server.call("ajob_receipts", json!({"id":"explicit"}));
+    fs::remove_file(&parent).unwrap();
+    symlink(away.path().join("fake"), &parent).unwrap();
+    let message = server.fail("ajob_receipts", json!({"id":"explicit"}));
+    assert!(message.starts_with("Workspace moved"), "{message}");
+    server.close();
+    fs::rename(real.join(name), f.root()).unwrap();
+    fs::rename(away.path().join("fake").join(name), other.root()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_file_that_would_block_fails_the_call() {
+    let f = private();
+    fs::remove_file(f.root().join(SCHEDULER)).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(f.root().join(SCHEDULER))
+        .status();
+    assert!(made.unwrap().success());
+    let mut server = Session::open(&f, &mut f.command(&["mcp"]));
+    server.fail("ajob_status", json!({}));
+    server.close();
 }
 
 #[cfg(unix)]
@@ -484,9 +627,7 @@ fn another_workspace_at_the_same_path_is_not_read() {
     // then gets that lock, but the path leads to the other workspace.
     for link in [false, true] {
         let holder = f.hold_workspace();
-        let params = json!({"name":"ajob_status","arguments":{}});
-        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params});
-        server.send(&call.to_string());
+        server.send_call("ajob_status", json!({}));
         std::thread::sleep(Duration::from_millis(500));
         fs::rename(f.root(), &saved).unwrap();
         if link {

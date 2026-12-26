@@ -2,8 +2,9 @@
 use super::{Adapter, LAST_INSTANT, Scheduler};
 use ajob_core::{Backend, Busy, Receipt, Workspace};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
+    collections::HashMap,
     fs::{File, Metadata},
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
@@ -97,14 +98,44 @@ impl RpcError {
     }
 }
 
-/// JSON Schema counts `5.0` and `5e0` as integers. No accepted value is large
-/// enough to lose precision as a float.
-fn integer(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        let number = value.as_f64()?;
-        let exact = number.fract() == 0.0 && (0.0..=LAST_INSTANT as f64).contains(&number);
-        exact.then_some(number as u64)
-    })
+/// JSON Schema and JSON-RPC count `5.0` and `5e0` as integers. A parsed float
+/// can already be rounded, so decide from the digits in the frame. A number that
+/// is no integer stays a float, which no check accepts.
+fn restore_integers(request: &mut Value, frame: &[u8]) {
+    for path in ["/id", "/params/arguments/after", "/params/arguments/count"] {
+        if let Some(value) = request.pointer_mut(path).filter(|value| value.is_f64())
+            && let Some(number) = raw(frame, path).and_then(whole)
+        {
+            *value = json!(number);
+        }
+    }
+}
+
+fn raw<'a>(frame: &'a [u8], path: &str) -> Option<&'a str> {
+    let mut value: &RawValue = serde_json::from_slice(frame).ok()?;
+    for key in path.split('/').skip(1) {
+        let mut object: HashMap<String, &RawValue> = serde_json::from_str(value.get()).ok()?;
+        value = object.remove(key)?;
+    }
+    Some(value.get())
+}
+
+/// The exact value of a JSON number, if it is an integer in range.
+fn whole(number: &str) -> Option<i64> {
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let kept = digits.trim_end_matches('0');
+    if matches!(kept, "" | "-") {
+        return Some(0);
+    }
+    let dropped = (digits.len() - kept.len()) as i64;
+    let scale = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_add(dropped - fraction.len() as i64)?;
+    let power = 10_i64.checked_pow(scale.try_into().ok()?)?;
+    kept.parse::<i64>().ok()?.checked_mul(power)
 }
 
 /// A tool call whose arguments fit the schema.
@@ -132,11 +163,11 @@ impl<'a> Query<'a> {
             STATUS if fits(&[]) => Some(Query::Status),
             NEXT if fits(&["id", "after", "count"]) => {
                 let after = match get("after") {
-                    Some(after) => Some(integer(after).filter(|at| *at <= LAST_INSTANT)?),
+                    Some(after) => Some(after.as_u64().filter(|at| *at <= LAST_INSTANT)?),
                     None => None,
                 };
                 let count = match get("count") {
-                    Some(count) => integer(count).filter(|n| (1..=100).contains(n))?,
+                    Some(count) => count.as_u64().filter(|n| (1..=100).contains(n))?,
                     None => 5,
                 };
                 Some(Query::Next(id()?, after, count as usize))
@@ -148,7 +179,7 @@ impl<'a> Query<'a> {
 
     /// Hold the workspace only while reading it.
     fn answer(&self, root: &Path, simulated: Scheduler) -> Result<Value> {
-        let workspace = Workspace::lock_within(root, LOCK_WAIT)?;
+        let workspace = Workspace::lock_within(root, Path::new("."), LOCK_WAIT)?;
         // Read for each call, because a first live installation changes it.
         let backend = workspace.backend()?;
         let adapter = Adapter {
@@ -222,28 +253,47 @@ fn public(row: &Receipt) -> Value {
     })
 }
 
-/// The directory the server was started on.
+/// The directory the server was started on, which is also its current directory.
+/// All state is read through `.`, so replacing the path cannot redirect a read.
 struct Home {
+    /// The path as given, made absolute.
+    given: PathBuf,
+    /// The canonical path, which the registrations name.
     root: PathBuf,
-    // Kept open, so that its identity cannot be reused.
     dir: File,
 }
 
 impl Home {
-    fn open(root: &Path) -> Result<Self> {
-        let root = root
-            .canonicalize()
-            .context("open the workspace directory")?;
-        ensure!(root.is_dir(), "workspace must be a directory");
-        let dir = File::open(&root)?;
-        Ok(Self { root, dir })
+    fn open(path: &Path) -> Result<Self> {
+        let context = "open the workspace directory";
+        // Without a trailing slash, which would hide a link.
+        let given: PathBuf = std::path::absolute(path)
+            .context(context)?
+            .components()
+            .collect();
+        ensure!(
+            !given.is_symlink(),
+            "refusing a linked workspace, name the directory it leads to"
+        );
+        std::env::set_current_dir(&given).context(context)?;
+        let home = Self {
+            root: given.canonicalize().context(context)?,
+            dir: File::open(".").context(context)?,
+            given,
+        };
+        ensure!(
+            home.in_place(),
+            "the workspace directory changed, try again"
+        );
+        Ok(home)
     }
 
-    /// Whether the path still names that directory and passes no link.
+    /// Whether the given path still names that directory and is no link. A
+    /// parent directory may be one, as `/tmp` is on macOS.
     fn in_place(&self) -> bool {
         let same = || -> io::Result<bool> {
-            Ok(self.root.canonicalize()? == self.root
-                && identity(&self.root.metadata()?) == identity(&self.dir.metadata()?))
+            Ok(self.given.canonicalize()? == self.root
+                && identity(&self.given.symlink_metadata()?) == identity(&self.dir.metadata()?))
         };
         same().unwrap_or(false)
     }
@@ -265,8 +315,8 @@ fn call(home: &Home, simulated: Scheduler, params: &Value) -> Result<Value, RpcE
     let query = Query::parse(params).ok_or(INVALID_PARAMS)?;
     let result = if home.in_place() {
         let answer = query.answer(&home.root, simulated);
-        // The directory can be replaced during the wait for the lock or the
-        // read, and then the answer is about another workspace.
+        // The host knows a registration by its path. If that path leads
+        // elsewhere by now, the answer can mix two workspaces.
         if home.in_place() {
             answer.map_err(|error| failure(&error))
         } else {
@@ -334,7 +384,7 @@ impl Server {
             }
             return None;
         };
-        if !(id.is_string() || id.as_f64().is_some_and(|id| id.fract() == 0.0)) {
+        if !(id.is_string() || id.is_i64() || id.is_u64()) {
             return Some(INVALID_REQUEST.response(&Value::Null));
         }
         if !params.is_object() {
@@ -362,6 +412,11 @@ impl Server {
             Ok(mut value) => {
                 if stateless {
                     value["resultType"] = json!("complete");
+                    if matches!(method, "server/discover" | "tools/list") {
+                        // Fixed for as long as this process runs.
+                        value["ttlMs"] = json!(3_600_000);
+                        value["cacheScope"] = json!("public");
+                    }
                 }
                 json!({"jsonrpc":"2.0","id":id,"result":value})
             }
@@ -373,8 +428,10 @@ impl Server {
         let info = json!({"name":"ajob","version":env!("CARGO_PKG_VERSION")});
         let capabilities = json!({"tools":{"listChanged":false}});
         match method {
-            "ping" => Ok(json!({})),
-            "server/discover" if stateless => Ok(json!({
+            "ping" if !stateless => Ok(json!({})),
+            // Only stateless clients know this method, so the fields are missing.
+            "server/discover" if !stateless => Err(INVALID_PARAMS),
+            "server/discover" => Ok(json!({
                 "supportedVersions":[STATELESS],"capabilities":capabilities,
                 "_meta":{"io.modelcontextprotocol/serverInfo":info}
             })),
@@ -438,10 +495,13 @@ pub fn run(root: &Path, simulated: Scheduler) -> Result<()> {
             PARSE_ERROR.response(&Value::Null)
         } else {
             match serde_json::from_slice(payload) {
-                Ok(request) => match server.dispatch(&request) {
-                    Some(response) => response,
-                    None => continue,
-                },
+                Ok(mut request) => {
+                    restore_integers(&mut request, payload);
+                    match server.dispatch(&request) {
+                        Some(response) => response,
+                        None => continue,
+                    }
+                }
                 Err(_) => PARSE_ERROR.response(&Value::Null),
             }
         };
