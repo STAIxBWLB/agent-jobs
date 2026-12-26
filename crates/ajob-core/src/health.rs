@@ -125,7 +125,20 @@ fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure
         copy.decides().then_some((copy, row.finished_at))
     })?;
     let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
-    let succeeded = state.is_some_and(|s| s.imported_success_at > Some(ended));
+    let succeeded = state.is_some_and(|s| {
+        // An import into an empty state, and one by 0.4.0, leaves only the
+        // success pair. It is news when no receipt here has that success and
+        // `last` was not recorded after it.
+        // ponytail: 0.4.0 dropped a success that covers an earlier fire than
+        // the known one. Read the import journal if that has to count.
+        let unmarked = s.last_success_at.filter(|_| {
+            s.last_run_at != finished_at
+                && !rows
+                    .iter()
+                    .any(|r| r.ok() && r.finished_at == s.last_success_at)
+        });
+        s.imported_success_at.max(unmarked) > Some(ended)
+    });
     (!last.ok() && !succeeded).then_some(Failure {
         outcome: last.process_outcome,
         exit_code: last.exit_code,
