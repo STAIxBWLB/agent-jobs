@@ -109,7 +109,12 @@ fn reimport_does_not_repeat_a_fire_completed_before_rollback() {
     f.apply(IMPORT);
     let first = f.call(&["tick"]);
     assert_eq!(first[0]["exitCode"], 0);
-    let success = f.json(".ajob/state.json")["sample"].clone();
+    let mut success = f.json(".ajob/state.json")["sample"].clone();
+    // Only a run after the import sets this.
+    success
+        .as_object_mut()
+        .unwrap()
+        .remove("decidedSinceImport");
     f.apply(&["rollback"]);
     // The missing legacy state now records only the completed fire.
     assert_eq!(

@@ -117,28 +117,18 @@ pub struct Failure {
 
 /// A run in progress and a request that started nothing decide nothing, so an
 /// earlier failure stays until a run succeeds. Receipts are in the order of
-/// their admission, so only a success from an import is compared by its time.
-fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure> {
+/// their admission. `imported` is when the legacy owner had its last success,
+/// which counts until a run here decides again.
+fn failure(rows: &[Receipt], decided: bool, imported: Option<u64>) -> Option<Failure> {
     let (last, finished_at) = rows.iter().rev().find_map(|row| {
         let mut copy = row.clone();
         copy.reconcile_owner();
         copy.decides().then_some((copy, row.finished_at))
     })?;
     let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
-    let succeeded = state.is_some_and(|s| {
-        // An import into an empty state, and one by 0.4.0, leaves only the
-        // success pair. It is news when no receipt here has that success and
-        // `last` was not recorded after it.
-        // ponytail: 0.4.0 dropped a success that covers an earlier fire than
-        // the known one. Read the import journal if that has to count.
-        let unmarked = s.last_success_at.filter(|_| {
-            s.last_run_at != finished_at
-                && !rows
-                    .iter()
-                    .any(|r| r.ok() && r.finished_at == s.last_success_at)
-        });
-        s.imported_success_at.max(unmarked) > Some(ended)
-    });
+    // Rollback hands our own success over, and an import brings it back.
+    let own = |at| rows.iter().any(|r| r.ok() && r.finished_at == Some(at));
+    let succeeded = !decided && imported.is_some_and(|at| at >= ended && !own(at));
     (!last.ok() && !succeeded).then_some(Failure {
         outcome: last.process_outcome,
         exit_code: last.exit_code,
@@ -152,8 +142,10 @@ fn entry(
     found: Diagnosis,
     ledger: &runner::Ledger,
     state: Option<&runner::RunState>,
+    imported: Option<u64>,
     at: u64,
 ) -> Entry {
+    let decided = state.is_some_and(|s| s.decided_since_import);
     let active = job.filter(|job| job.enabled && !job.retired);
     Entry {
         due_at: found.fire.due_at,
@@ -163,7 +155,7 @@ fn entry(
         // Without a registration the job is another owner's, or nobody's.
         failure: active
             .filter(|_| found.inventory != Inventory::Unregistered)
-            .and_then(|_| failure(ledger.rows(&id), state)),
+            .and_then(|_| failure(ledger.rows(&id), decided, imported)),
         inventory: found.inventory,
         id,
     }
@@ -262,12 +254,13 @@ impl Workspace {
         let diagnosis = self.report(renderer, Some(at))?.diagnosis;
         let state = self.snapshot()?;
         let states = self.states()?;
+        let imported = self.imported_successes()?;
         let mut entries = Vec::new();
         for (id, found) in diagnosis.unwrap_or_default() {
             let job = state.jobs.get(&id);
             if job.is_some() || found.inventory != Inventory::Unregistered {
-                let last = states.get(&id);
-                entries.push(entry(id, job, found, &state.ledger, last, at));
+                let (last, success) = (states.get(&id), imported.get(&id).copied());
+                entries.push(entry(id, job, found, &state.ledger, last, success, at));
             }
         }
         Ok(entries)
@@ -289,7 +282,7 @@ impl Workspace {
             let (id, last) = (job.id.clone(), states.get(&job.id));
             let found = Inventory::Unregistered;
             let found = diagnose(Some(job), &state.ledger, &id, last, found, at)?;
-            entries.push(entry(id, Some(job), found, &state.ledger, last, at));
+            entries.push(entry(id, Some(job), found, &state.ledger, last, None, at));
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Some(entries))

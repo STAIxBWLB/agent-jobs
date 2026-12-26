@@ -198,7 +198,7 @@ fn a_maru_success_clears_a_failure_that_has_no_state() {
     rows["sample"][0]["ledgerRecorded"] = json!(false);
     f.put(RECEIPTS, rows);
     f.write(".ajob/state.json", &state);
-    for (success, outcome) in [(ended - 1, json!("interrupted")), (ended + 1, Value::Null)] {
+    for (success, outcome) in [(ended - 1, json!("interrupted")), (ended, Value::Null)] {
         f.apply(&["rollback"]);
         assert!(!f.root().join(".ajob/state.json").exists());
         f.put(
@@ -213,38 +213,6 @@ fn a_maru_success_clears_a_failure_that_has_no_state() {
         f.apply(IMPORT);
         assert_eq!(only(&f)["failure"]["outcome"], outcome);
     }
-}
-
-/// 0.4.0 merged a success of Maru without marking it as one.
-#[test]
-fn a_maru_success_that_an_earlier_version_imported_clears_a_failure() {
-    let f = imported();
-    f.write("ok", "");
-    let known = f.call(&["run", "sample"]);
-    fs::remove_file(f.root().join("ok")).unwrap();
-    let run = output(f.command(&["run", "sample"]).output().unwrap());
-    let ended = run["finishedAt"].as_u64().unwrap();
-    let mut states = f.json(".ajob/state.json");
-    let own = states["sample"].clone();
-    assert_eq!(own["lastSuccessAt"], known["finishedAt"]);
-    states["sample"]["lastRunAt"] = json!(ended + 1);
-    states["sample"]["lastSuccessAt"] = json!(ended + 2);
-    states["sample"]["lastExitCode"] = json!(0);
-    f.put(".ajob/state.json", states.clone());
-    assert_eq!(only(&f)["failure"], Value::Null);
-
-    // The receipts keep their order when the clock stepped back between them:
-    // neither our own earlier success nor one from before an import counts.
-    let mut rows = f.json(RECEIPTS);
-    rows["sample"][0]["finishedAt"] = json!(ended + 2);
-    f.put(RECEIPTS, rows.clone());
-    assert_eq!(only(&f)["failure"]["exitCode"], 23);
-    rows["sample"][0]["finishedAt"] = known["finishedAt"].clone();
-    f.put(RECEIPTS, rows);
-    states["sample"]["lastRunAt"] = json!(ended);
-    states["sample"]["lastExitCode"] = json!(23);
-    f.put(".ajob/state.json", states);
-    assert_eq!(only(&f)["failure"]["exitCode"], 23);
 }
 
 #[test]
@@ -263,7 +231,7 @@ fn a_newer_maru_success_from_an_import_clears_a_failure() {
     let fire = run["scheduledFireAt"].as_u64().unwrap();
     for (success, covered, code) in [
         (ended - 1, fire, json!(23)),
-        (ended + 1, fire - 9 * 3600, Value::Null),
+        (ended + 600, fire - 9 * 3600, Value::Null),
     ] {
         f.apply(&["rollback"]);
         f.put(
@@ -277,13 +245,31 @@ fn a_newer_maru_success_from_an_import_clears_a_failure() {
             fire
         );
     }
-    // The next failure counts again.
-    let mut row = f.json(RECEIPTS)["sample"][1].clone();
-    row["finishedAt"] = json!(ended + 2);
+    // The next failure counts again, although the success has a later time.
+    let run = output(f.command(&["run", "sample"]).output().unwrap());
+    assert!(run["finishedAt"].as_u64().unwrap() < ended + 600);
+    assert_eq!(only(&f)["failure"]["finishedAt"], run["finishedAt"]);
+}
+
+/// A rollback hands our own success over, so it is no news when it returns.
+#[test]
+fn an_own_success_from_an_import_clears_no_later_failure() {
+    let f = imported();
+    f.write("ok", "");
+    f.call(&["run", "sample"]);
+    fs::remove_file(f.root().join("ok")).unwrap();
+    let run = output(f.command(&["run", "sample"]).output().unwrap());
+    f.apply(&["rollback"]);
+    // The clock stepped back between the two runs.
+    let later = run["finishedAt"].as_u64().unwrap() + 600;
     let mut rows = f.json(RECEIPTS);
-    rows["sample"].as_array_mut().unwrap().push(row);
+    rows["sample"][0]["finishedAt"] = json!(later);
     f.put(RECEIPTS, rows);
-    assert_eq!(only(&f)["failure"]["finishedAt"], ended + 2);
+    let mut state = f.json(STATE);
+    state["lastSuccessAt"] = json!(later);
+    f.put(STATE, state);
+    f.apply(IMPORT);
+    assert_eq!(only(&f)["failure"]["exitCode"], 23);
 }
 
 fn rows_of(f: &Fixture) -> Vec<Value> {

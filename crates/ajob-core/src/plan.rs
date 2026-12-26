@@ -225,6 +225,23 @@ impl Workspace {
             .collect())
     }
 
+    /// When each imported job last succeeded under its legacy owner. The state
+    /// here does not say so: its success pair is ordered by the covered fire.
+    pub(crate) fn imported_successes(&self) -> Result<BTreeMap<String, u64>> {
+        let history = self.history()?;
+        let mut successes = BTreeMap::new();
+        for migration in history.iter().filter_map(|c| c.migration.as_ref()) {
+            for id in migration.ids() {
+                // Rollback reports an original state that cannot be read.
+                match migration.original_pair(id) {
+                    Ok((_, Some(at))) => successes.insert(id.clone(), at),
+                    _ => successes.remove(id),
+                };
+            }
+        }
+        Ok(successes)
+    }
+
     /// The journal holds a change, finished or not.
     pub(crate) fn changed(&self) -> Result<bool> {
         Ok(!self.history()?.is_empty())
