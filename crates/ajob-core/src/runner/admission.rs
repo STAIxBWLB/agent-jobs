@@ -104,13 +104,18 @@ fn admit(root: &Path, id: &str, run_id: &str, ticket: Ticket, timed: bool) -> Re
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<Fault>(line).ok())
         .find(|fault| fault.run_id == run_id);
-    Ok(fault.map_or(Admission::Ended, Admission::Faulted))
+    Ok(fault.map_or(Admission::Ended, |mut fault| {
+        // A supervisor that cannot store the result fails. After a success the
+        // ledger is right and the line is not.
+        fault.stored |= status.success();
+        Admission::Faulted(fault)
+    }))
 }
 
 pub(super) fn launch(
     root: &Path,
     id: &str,
-    mut r: Receipt,
+    r: Receipt,
     ticket: Ticket,
     timed: bool,
 ) -> Result<Receipt> {
@@ -120,6 +125,26 @@ pub(super) fn launch(
         Ok(Admission::Faulted(fault)) => (false, Some(fault)),
         Ok(Admission::Ended) | Err(_) => (false, None),
     };
+    // Settle under the lock and report afterwards. A caller that does not read
+    // stderr must not hold up the workspace or leave the admission open.
+    let mut note = false;
+    let result = settle(root, id, r, deferred, fault.as_ref(), &mut note);
+    if let Some(fault) = fault.filter(|_| note) {
+        crate::child::note(id, &fault.error);
+    }
+    result
+}
+
+/// Return the stored result, or store one when no supervisor took over. `note`
+/// tells whether the caller has to report the fault, because no error names it.
+fn settle(
+    root: &Path,
+    id: &str,
+    mut r: Receipt,
+    deferred: bool,
+    fault: Option<&Fault>,
+    note: &mut bool,
+) -> Result<Receipt> {
     // Without a supervisor this process stores the result. The ID has to be in
     // the error, because no receipt is printed. A fault names it already.
     let unstored = unstored(&r.run_id);
@@ -129,7 +154,7 @@ pub(super) fn launch(
         let row = row.context("admission receipt missing")?.clone();
         Ok((lock, row))
     });
-    let (lock, row) = match (read, &fault) {
+    let (lock, row) = match (read, fault) {
         (Ok(read), _) => read,
         (Err(error), Some(fault)) => anyhow::bail!("{}. {error:#}", fault.error),
         (Err(error), None) => return Err(error.context(unstored)),
@@ -137,10 +162,10 @@ pub(super) fn launch(
     // Only the ledger tells whether a supervisor took the run over. The wrapper
     // can print a fault without having started one.
     let ours = row.process_outcome == Outcome::Admitted && row.owner == r.owner;
-    if let Some(fault) = &fault {
+    if let Some(fault) = fault {
         ensure!(fault.stored || ours, "{}", fault.error);
         // The stored receipt still gives the result of the run.
-        crate::child::note(id, &fault.error);
+        *note = true;
     }
     if row.finished_at.is_some() && row.ledger_recorded {
         return Ok(row);
