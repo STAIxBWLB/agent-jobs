@@ -105,9 +105,9 @@ fn admit(root: &Path, id: &str, run_id: &str, ticket: Ticket, timed: bool) -> Re
         .filter_map(|line| serde_json::from_slice::<Fault>(line).ok())
         .find(|fault| fault.run_id == run_id);
     Ok(fault.map_or(Admission::Ended, |mut fault| {
-        // A supervisor that cannot store the result fails. After a success the
-        // ledger is right and the line is not.
-        fault.stored |= status.success();
+        // A supervisor that cannot store the result exits with 1 or ends by a
+        // signal. After any other exit the ledger is right and the line is not.
+        fault.stored |= status.code().is_some_and(|code| code != 1 && code < 128);
         Admission::Faulted(fault)
     }))
 }

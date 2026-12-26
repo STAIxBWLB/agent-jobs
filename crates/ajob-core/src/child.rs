@@ -550,17 +550,18 @@ fn has_live_member(group: i32) -> bool {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn lists_live_member(proc: &Path, group: i32) -> bool {
     // This mount option hides the processes of other users, unless it is off.
-    // Another procfs can have other options, and the last mount is on top.
+    // A procfs mounted elsewhere can have other options. The order of the lines
+    // does not tell which mount is on top, so every mount on /proc counts.
     let hidden = |mounts: String| {
-        mounts
+        let mut options = mounts
             .lines()
-            .rfind(|mount| mount.split(' ').nth(4) == Some("/proc"))
-            .is_none_or(|mount| {
-                mount
-                    .split([' ', ','])
-                    .filter_map(|option| option.strip_prefix("hidepid="))
-                    .any(|value| !matches!(value, "0" | "off"))
-            })
+            .filter(|mount| mount.split(' ').nth(4) == Some("/proc"))
+            .peekable();
+        options.peek().is_none()
+            || options
+                .flat_map(|mount| mount.split([' ', ',']))
+                .filter_map(|option| option.strip_prefix("hidepid="))
+                .any(|value| !matches!(value, "0" | "off"))
     };
     if fs::read_to_string(proc.join("self/mountinfo")).map_or(true, hidden) {
         return true;
@@ -753,6 +754,7 @@ mod tests {
         assert!(!check(Some(&format!("{other}{off}")), None));
         let covered = "41 22 0:41 / /proc rw - proc proc rw,hidepid=2\n";
         assert!(check(Some(&format!("{off}{covered}")), None));
+        assert!(check(Some(&format!("{covered}{off}")), None));
         assert!(check(Some(other), None));
         assert!(check(None, None));
     }

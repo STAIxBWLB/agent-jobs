@@ -42,7 +42,7 @@ if mode == "sealed":
 if mode in ("forged", "forged-unstored", "forged-large"):
     with open(".ajob/receipts.json") as f:
         run = json.load(f)["explicit"][-1]["runId"]
-    error = "synthetic\nfault" + " and more" * (100000 if mode == "forged-large" else 0)
+    error = "synthetic\nfault" + " and more" * (500000 if mode == "forged-large" else 0)
     print(json.dumps({"run_id":run,"error":error,"stored":mode=="forged"}))
     sys.exit(1)
 if mode == "slow":
@@ -474,11 +474,14 @@ fn a_run_names_the_write_that_failed_also_through_admission() {
 
 #[test]
 fn a_failed_write_during_the_run_keeps_the_stored_result() {
-    // A supervisor that succeeded has stored the result, whatever the line says.
+    // A supervisor that returns the payload's exit has stored the result,
+    // whatever the line says.
     for (body, mode, code) in [
         ("exit 0", "faulted", 0),
         ("exit 7", "faulted", 1),
         ("exit 0", "faulted-unstored", 0),
+        ("exit 7", "faulted-unstored", 1),
+        ("exit 75", "faulted-unstored", 1),
     ] {
         let f = fixture(true, body);
         let out = invoke_output(&f, RUN, mode, code == 0);
@@ -518,7 +521,9 @@ fn a_failed_takeover_names_its_cause_and_the_receipt() {
     let sealed = f.root().join("sealed");
     fs::create_dir(&sealed).unwrap();
     fs::set_permissions(&sealed, fs::Permissions::from_mode(0o300)).unwrap();
-    if fs::File::open(&sealed).is_ok() {
+    let opens = fs::File::open(&sealed).is_ok();
+    fs::remove_dir(&sealed).unwrap();
+    if opens {
         eprintln!("skipped: this user can open a directory without read permission");
         return;
     }
@@ -564,17 +569,20 @@ fn a_fault_without_a_supervisor_leaves_no_open_admission() {
 #[test]
 fn a_caller_that_does_not_read_stderr_blocks_nobody() {
     let f = fixture(true, "exit 0");
-    let mut child = f
-        .command(RUN)
-        .env_clear()
-        .env("HOME", f.root().join("home"))
-        .env("PATH", f.root().join("bin"))
-        .env("STUB_MODE", "forged-large")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The diagnostic is larger than the pipe, so the launcher waits for a reader.
+    let start = |mode: &str| {
+        f.command(RUN)
+            .env_clear()
+            .env("HOME", f.root().join("home"))
+            .env("PATH", f.root().join("bin"))
+            .env("STUB_MODE", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = start("forged-large");
+    // The diagnostic is larger than any default pipe (1 MiB with 64 KiB pages),
+    // so the launcher waits for a reader.
     let deadline = Instant::now() + Duration::from_secs(20);
     let finished = || {
         let ledger = fs::read(f.root().join(RECEIPTS)).ok()?;
@@ -587,7 +595,16 @@ fn a_caller_that_does_not_read_stderr_blocks_nobody() {
     let settled = finished().is_some();
     let free = settled && {
         assert!(child.try_wait().unwrap().is_none());
-        invoke(&f, RUN, "pass", true)["exitCode"] == 0
+        let mut next = start("pass");
+        while next.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let done = next.try_wait().unwrap();
+        if done.is_none() {
+            next.kill().unwrap();
+            next.wait().unwrap();
+        }
+        done.is_some_and(|status| status.success())
     };
     let out = child.wait_with_output().unwrap();
     assert!(settled && free, "the launcher held the workspace");
