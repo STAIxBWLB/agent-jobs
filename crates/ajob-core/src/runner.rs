@@ -323,7 +323,7 @@ fn run_admitted(
             }
         }
     };
-    (r.process_outcome, r.exit_code) = result.unwrap_or((Outcome::Failed, None));
+    (r.process_outcome, r.exit_code) = crate::child::recorded(&job.id, result);
     finish(r, publish, running, now())
 }
 

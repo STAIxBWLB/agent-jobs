@@ -69,6 +69,34 @@ cooldown = {{ exitCodes = [42], seconds = 60 }}
 }
 
 #[test]
+fn an_interruption_after_an_earlier_failure_holds_the_job() {
+    let f = declared(
+        r#"
+[[jobs.steps]]
+id = "a"
+program = { command = "/bin/sh", args = ["-c", "exit 17"] }
+onFailure = "continue"
+[[jobs.steps]]
+id = "b"
+program = { command = "/bin/sh", args = ["-c", "kill -TERM $PPID; exec sleep 5"] }
+onFailure = "continue"
+[[jobs.steps]]
+id = "c"
+program = { command = "/usr/bin/true" }
+"#,
+    );
+    f.apply(&["install"]);
+    let out = f.command(&["exec", "explicit"]).output().unwrap();
+    assert!(!out.status.success());
+    let row = &f.json(".ajob/receipts.json")["explicit"][0];
+    assert_eq!(row["steps"][0]["exitCode"], 17);
+    assert_eq!(row["steps"][1]["outcome"], "interrupted");
+    assert_eq!(row["steps"][2]["outcome"], "not_started");
+    assert_eq!(row["processOutcome"], "interrupted");
+    assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+}
+
+#[test]
 fn ordered_failure_policy_keeps_first_exit_and_does_not_retry_a_failed_fire() {
     for (policy, calls) in [("", "a\n"), ("onFailure = 'continue'", "a\nb\nc\n")] {
         let f = declared(&format!(

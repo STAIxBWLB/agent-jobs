@@ -212,6 +212,7 @@ pub(crate) fn with_termination(
     #[cfg(unix)]
     {
         let mut saved = Vec::new();
+        let mut mask = None;
         let result = (|| {
             for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 // SAFETY: query the current disposition before changing it.
@@ -241,6 +242,9 @@ pub(crate) fn with_termination(
                     saved.push((sig, old));
                 }
             }
+            // The launcher can pass on a mask that blocks these signals. Then
+            // no thread would see the signal that stops the run.
+            mask = Some(unblock(saved.iter().map(|(sig, _)| *sig))?);
             run()
         })();
         // SAFETY: all waiters have joined and terminal publication was attempted.
@@ -260,6 +264,9 @@ pub(crate) fn with_termination(
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
             }
+            if let Some(mask) = mask {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+            }
         }
         result
     }
@@ -267,6 +274,25 @@ pub(crate) fn with_termination(
     {
         let _ = (id, timed);
         run()
+    }
+}
+
+/// Unblock the signals on this thread and return its previous mask. Threads
+/// and children that this thread starts later inherit the new mask.
+#[cfg(unix)]
+fn unblock(signals: impl Iterator<Item = libc::c_int>) -> io::Result<libc::sigset_t> {
+    // SAFETY: every call gets valid signal numbers and owned storage.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        let mut old = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in signals {
+            libc::sigaddset(&mut set, sig);
+        }
+        match libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut old) {
+            0 => Ok(old),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
     }
 }
 
@@ -335,7 +361,14 @@ fn has_exited(child: &mut Child) -> io::Result<bool> {
         let mut info = std::mem::zeroed::<libc::siginfo_t>();
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         if libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // The caller of `wait_child` may already have collected the
+            // status. The handle keeps it, and `wait` returns it again.
+            if error.raw_os_error() == Some(libc::ECHILD) && matches!(child.try_wait(), Ok(Some(_)))
+            {
+                return Ok(true);
+            }
+            return Err(error);
         }
         Ok(info.si_signo != 0)
     }
@@ -349,54 +382,141 @@ fn has_exited(child: &mut Child) -> io::Result<bool> {
 // A step shares the run's monotonic budget. Even an unbounded step needs
 // the signal-aware group waiter.
 pub(crate) fn wait_group(
-    mut child: Child,
+    child: Child,
     start: Instant,
     limit: Duration,
+) -> io::Result<(Outcome, Option<i32>)> {
+    let left = || limit.saturating_sub(start.elapsed());
+    wait_until(child, has_exited, left)
+}
+
+fn wait_until(
+    mut child: Child,
+    mut exited: impl FnMut(&mut Child) -> io::Result<bool>,
+    left: impl Fn() -> Duration,
 ) -> io::Result<(Outcome, Option<i32>)> {
     let outcome = loop {
         // The one decision point: see the exit, then read the signal once.
         // A signal up to this read wins, a later one does not.
-        let exited = has_exited(&mut child)?;
+        let exited = exited(&mut child)?;
         if pending_signal() != 0 {
             break Outcome::Interrupted;
         }
         if exited {
             return Ok((Outcome::Exited, child.wait()?.code()));
         }
-        let left = limit.saturating_sub(start.elapsed());
+        let left = left();
         if left.is_zero() {
             break Outcome::TimedOut;
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
     };
+    #[cfg(unix)]
+    stop(&mut child, send_kill)?;
+    #[cfg(not(unix))]
     stop(&mut child)?;
     Ok((outcome, None))
 }
 
+/// The error of a stop that may have left the payload running.
+#[derive(Debug)]
+struct Unstopped(io::Error);
+
+impl std::fmt::Display for Unstopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot stop the payload: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unstopped {}
+
+/// The outcome to record for a spawned child. A payload that could not be
+/// stopped counts as interrupted: that holds the job until the child is gone.
+pub(crate) fn recorded(
+    id: &str,
+    result: io::Result<(Outcome, Option<i32>)>,
+) -> (Outcome, Option<i32>) {
+    result.unwrap_or_else(|error| {
+        if error.get_ref().is_some_and(|inner| inner.is::<Unstopped>()) {
+            note(id, &format!("{error}. The job is on hold until it ends"));
+            return (Outcome::Interrupted, None);
+        }
+        (Outcome::Failed, None)
+    })
+}
+
+/// How long to wait for a state that normally follows at once.
 #[cfg(unix)]
-fn stop(child: &mut Child) -> io::Result<()> {
-    // The group leader is our unreaped child, so its PID cannot be reused.
-    // Kill the entire payload group, including descendants ignoring TERM.
-    let group = i32::try_from(child.id()).map_err(io::Error::other)?;
-    // SAFETY: process_group(0) made this child leader of a distinct group.
-    let killed = match unsafe { libc::kill(-group, libc::SIGKILL) } {
+const GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+fn within_grace(mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    let start = Instant::now();
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if start.elapsed() >= GRACE {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Send SIGKILL to a process, or to a group when the number is negative.
+#[cfg(unix)]
+fn send_kill(target: i32) -> io::Result<()> {
+    // SAFETY: the caller names its unreaped child or the group of that child.
+    match unsafe { libc::kill(target, libc::SIGKILL) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
-    };
-    if let Err(error) = killed {
-        // macOS also returns EPERM when only an exiting leader remains, even
-        // before it can be reaped. A signal to that leader succeeds. Any
-        // other error is a group we did not stop, and so is EPERM elsewhere.
-        let leader = child.kill();
-        child.wait()?;
-        if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) && leader.is_ok()
-        {
-            return Ok(());
-        }
-        return Err(error);
+    }
+}
+
+#[cfg(unix)]
+fn stop(child: &mut Child, kill: impl Fn(i32) -> io::Result<()>) -> io::Result<()> {
+    // The group leader is our unreaped child, so its PID cannot be reused.
+    // Kill the entire payload group, including descendants ignoring TERM.
+    let leader = i32::try_from(child.id()).map_err(io::Error::other)?;
+    let group = kill(-leader);
+    // The group accepts the signal when any member does. Only the answer of
+    // the leader shows that the wait for it will end.
+    if let Err(error) = kill(leader)
+        && !within_grace(|| Ok(child.try_wait()?.is_some()))?
+    {
+        return Err(io::Error::other(Unstopped(error)));
     }
     child.wait()?;
-    Ok(())
+    match group {
+        // macOS also returns EPERM when only an exiting leader remains, even
+        // before it can be reaped. Any other error is a group we did not
+        // stop, and so is EPERM elsewhere.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            if within_grace(|| Ok(!has_live_member(leader)))? {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
+
+/// Whether a process other than an unreaped one is left in the group. The
+/// leader must be reaped. An unclear answer counts as a live member.
+#[cfg(target_os = "macos")]
+fn has_live_member(group: i32) -> bool {
+    let mut pids = [0_i32; 64];
+    let size = size_of_val(&pids) as libc::c_int;
+    // SAFETY: the buffer is owned and `size` is its length in bytes. The call
+    // returns 0 for an empty group and for an error, so errno is reset first.
+    let (count, error) = unsafe {
+        *libc::__error() = 0;
+        let count = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
+        (count, *libc::__error())
+    };
+    count > 0 || (error != 0 && error != libc::ESRCH)
 }
 
 #[cfg(not(unix))]
@@ -411,31 +531,86 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
+    fn sh(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    fn await_exit(child: &mut Child) {
+        while !has_exited(child).unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn refuse(_: i32) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+
     #[test]
     fn payload_exiting_at_the_deadline_never_turns_into_an_error() {
-        let mut timed_out = 0;
-        for _ in 0..50 {
-            let mut child = Command::new("/usr/bin/true")
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            // On macOS the group refuses signals as soon as its leader starts
-            // to exit, which is before the leader can be reaped.
-            let group = i32::try_from(child.id()).unwrap();
-            // SAFETY: signal 0 only checks the group of our unreaped child.
-            while unsafe { libc::kill(-group, 0) } == 0 && !has_exited(&mut child).unwrap() {
-                std::hint::spin_loop();
-            }
-            let result = wait_group(child, Instant::now(), Duration::ZERO).unwrap();
-            match result {
-                (Outcome::TimedOut, None) => timed_out += 1,
-                (Outcome::Exited, Some(0)) => {}
-                _ => panic!("neither a timeout nor a clean exit"),
-            }
+        let mut child = sh("exit 0");
+        await_exit(&mut child);
+        // The payload exits after the last probe and before the kill.
+        let result = wait_until(child, |_| Ok(false), || Duration::ZERO).unwrap();
+        assert!(matches!(result, (Outcome::TimedOut, None)));
+    }
+
+    #[test]
+    fn a_status_the_caller_collected_is_returned_again() {
+        let mut child = sh("exit 7");
+        while child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        // Only macOS shows a leader that exits but cannot be reaped yet, and
-        // that window is what this test is about.
-        assert_eq!(timed_out > 0, cfg!(target_os = "macos"));
+        let result = wait(child, Some(5)).unwrap();
+        assert!(matches!(result, (Outcome::Exited, Some(7))));
+    }
+
+    #[test]
+    fn a_payload_that_cannot_be_killed_is_an_error_and_holds_the_job() {
+        // The group can accept a signal that its leader refuses.
+        for group_refuses in [true, false] {
+            let mut child = sh("exec /bin/sleep 30");
+            let start = Instant::now();
+            let kill = |target| {
+                if target < 0 && !group_refuses {
+                    return Ok(());
+                }
+                refuse(target)
+            };
+            let error = stop(&mut child, kill).unwrap_err();
+            let elapsed = start.elapsed();
+            let running = child.try_wait().unwrap().is_none();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(running && elapsed < Duration::from_secs(5), "{elapsed:?}");
+            assert!(error.to_string().starts_with("cannot stop the payload: "));
+            let recorded = recorded("test", Err(error));
+            assert!(matches!(recorded, (Outcome::Interrupted, None)));
+        }
+        let other = recorded("test", Err(io::Error::from_raw_os_error(libc::ESRCH)));
+        assert!(matches!(other, (Outcome::Failed, None)));
+    }
+
+    #[test]
+    fn a_member_that_refuses_the_signal_is_an_error() {
+        // An unprivileged test cannot start a helper of another user, so the
+        // group refuses the signal here while a helper is still running.
+        let mut child = sh("/bin/sleep 30 & exit 0");
+        await_exit(&mut child);
+        let group = -i32::try_from(child.id()).unwrap();
+        let kill = |target| {
+            if target < 0 {
+                refuse(target)
+            } else {
+                send_kill(target)
+            }
+        };
+        let result = stop(&mut child, kill);
+        send_kill(group).unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]
@@ -444,16 +619,14 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        while !has_exited(&mut child).unwrap() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        await_exit(&mut child);
         let group = i32::try_from(child.id()).unwrap();
         // The unreaped leader is what a timeout meets when the payload exits
         // at the deadline. macOS refuses the group, Linux does not.
         // SAFETY: signal 0 only checks the group of our unreaped child.
         let refused = unsafe { libc::kill(-group, 0) } != 0;
         assert_eq!(refused, cfg!(target_os = "macos"));
-        stop(&mut child).unwrap();
+        stop(&mut child, send_kill).unwrap();
     }
 
     #[test]

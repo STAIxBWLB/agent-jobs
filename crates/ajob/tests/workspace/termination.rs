@@ -136,6 +136,36 @@ fn payload_signalling_the_runner_then_exiting_keeps_the_interruption() {
 }
 
 #[test]
+fn a_launcher_that_blocks_the_signals_does_not_hide_an_interruption() {
+    use std::os::unix::process::CommandExt;
+    for (signal, number) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
+        let f = fixture(false, &format!(r#"kill -{signal} "$PPID"; exit 0"#));
+        let mut runner = f.command(EXEC);
+        runner
+            .env_clear()
+            .env("HOME", f.root().join("home"))
+            .env("PATH", f.root().join("bin"));
+        // SAFETY: both calls are async-signal-safe and use owned storage.
+        unsafe {
+            runner.pre_exec(|| {
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::sigaddset(&mut set, sig);
+                }
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let out = runner.output().unwrap();
+        assert_eq!(out.status.signal(), Some(number), "{signal}");
+        let row = &f.json(RECEIPTS)["explicit"][0];
+        assert_eq!(row["processOutcome"], "interrupted", "{signal}");
+        assert!(row["finishedAt"].is_null() && row["exitCode"].is_null());
+    }
+}
+
+#[test]
 fn signal_and_exit_while_the_runner_is_stopped_are_an_interruption() {
     let f = fixture(
         false,

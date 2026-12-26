@@ -205,7 +205,7 @@ impl Run<'_> {
             }
         };
         let row = &mut r.steps[i];
-        (row.outcome, row.exit_code) = result.unwrap_or((Outcome::Failed, None));
+        (row.outcome, row.exit_code) = child::recorded(&self.job.id, result);
         row.finished_at = Some((self.clock)());
         let saved = state.map_or(Ok(()), |(file, declared, input)| {
             Guard::record(self.root, &file, step, declared, row, input)
@@ -251,11 +251,15 @@ pub(super) fn run_steps(
         if writes.is_err() && matches!(row.outcome, Outcome::Running | Outcome::NotStarted) {
             row.outcome = Outcome::Failed;
         }
+        if row.outcome == Outcome::Interrupted {
+            // The payload may still be running, so this holds the job even
+            // after an earlier failure.
+            first_failure = Some((Outcome::Interrupted, None));
+            break;
+        }
         if row.failed() {
             first_failure.get_or_insert((row.outcome, row.exit_code));
-            if step.on_failure == OnFailure::Stop
-                || matches!(row.outcome, Outcome::TimedOut | Outcome::Interrupted)
-            {
+            if step.on_failure == OnFailure::Stop || row.outcome == Outcome::TimedOut {
                 break;
             }
         }
