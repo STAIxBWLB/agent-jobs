@@ -431,14 +431,15 @@ impl std::fmt::Display for Unstopped {
 impl std::error::Error for Unstopped {}
 
 /// The outcome to record for a spawned child. A payload that could not be
-/// stopped counts as interrupted: that holds the job until the child is gone.
+/// stopped counts as interrupted: that holds the scheduled fire, and any other
+/// run until the child is gone.
 pub(crate) fn recorded(
     id: &str,
     result: io::Result<(Outcome, Option<i32>)>,
 ) -> (Outcome, Option<i32>) {
     result.unwrap_or_else(|error| {
         if error.get_ref().is_some_and(|inner| inner.is::<Unstopped>()) {
-            note(id, &format!("{error}. The job is on hold until it ends"));
+            note(id, &format!("{error}. The run counts as interrupted"));
             return (Outcome::Interrupted, None);
         }
         (Outcome::Failed, None)
@@ -489,15 +490,13 @@ fn stop(child: &mut Child, kill: impl Fn(i32) -> io::Result<()>) -> io::Result<(
     child.wait()?;
     match group {
         // macOS also returns EPERM when only an exiting leader remains, even
-        // before it can be reaped. Any other error is a group we did not
-        // stop, and so is EPERM elsewhere.
-        #[cfg(target_os = "macos")]
+        // before it can be reaped. Otherwise a member is still running.
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            #[cfg(target_os = "macos")]
             if within_grace(|| Ok(!has_live_member(leader)))? {
-                Ok(())
-            } else {
-                Err(error)
+                return Ok(());
             }
+            Err(io::Error::other(Unstopped(error)))
         }
         result => result,
     }
@@ -595,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_refuses_the_signal_is_an_error() {
+    fn a_member_that_refuses_the_signal_counts_as_interrupted() {
         // An unprivileged test cannot start a helper of another user, so the
         // group refuses the signal here while a helper is still running.
         let mut child = sh("/bin/sleep 30 & exit 0");
@@ -610,7 +609,8 @@ mod tests {
         };
         let result = stop(&mut child, kill);
         send_kill(group).unwrap();
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        let outcome = recorded("job", result.map(|()| (Outcome::Exited, None)));
+        assert!(matches!(outcome, (Outcome::Interrupted, None)));
     }
 
     #[test]
