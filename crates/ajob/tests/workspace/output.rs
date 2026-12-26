@@ -112,9 +112,10 @@ fn the_report_follows_color_locale_and_width() {
     }
     let json = run(&["doctor", "--json"], &[]);
     assert_eq!(run(&["doctor", "--json", "--ascii"], &[]), json);
-    let root = root.to_str().unwrap();
+    // A path in a command is quoted for the shell and stays on one line.
+    let root = root.to_str().unwrap().replace('\'', r"'\''");
     for line in narrow.lines() {
-        assert!(cell_width(line) <= 80 || line.contains(root), "{line}");
+        assert!(cell_width(line) <= 80 || line.contains(&root), "{line}");
     }
     let (_, tiny) = run(&["doctor"], &[("COLUMNS", "30")]);
     let head: Vec<_> = tiny.lines().take(2).collect();
@@ -257,8 +258,19 @@ fn a_stdout_open_only_for_reading_is_an_error() {
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
         assert!(err.contains(": cannot write to stdout: "), "{err}");
     }
+    // Nothing is changed when the result cannot be told.
+    let before = f.read(SCHEDULER);
+    let plan = f.call(&["install"]);
+    let fingerprint = plan["fingerprint"].as_str().unwrap();
+    let out = human(&f, &["install", "--confirm", fingerprint])
+        .stdout(fs::File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(f.read(SCHEDULER), before);
     // The run is over and must not be repeated because of this error.
     f.apply(&["install"]);
+    assert_ne!(f.read(SCHEDULER), before);
     let out = human(&f, &["run", "explicit"])
         .stdout(fs::File::open(&path).unwrap())
         .output()

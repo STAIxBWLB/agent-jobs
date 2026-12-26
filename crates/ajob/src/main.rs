@@ -338,6 +338,8 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         .iter()
         .any(|name| std::env::var_os(name).is_some());
     let change = |action, selection: Selection| {
+        // An error after the change would look like a change that failed.
+        report::writable()?;
         let workspace = Workspace::lock(&root)?;
         print(&workspace.change(
             &adapter,

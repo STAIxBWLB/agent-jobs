@@ -203,6 +203,7 @@ pub(crate) fn with_termination(
 ) -> anyhow::Result<Receipt> {
     #[cfg(unix)]
     {
+        use std::io::Write;
         let mut saved = Vec::new();
         let result = (|| {
             for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -244,6 +245,12 @@ pub(crate) fn with_termination(
             }
             let sig = pending_signal();
             if sig != 0 {
+                if let Err(error) = &result {
+                    // The signal ends this process before the caller can
+                    // report the error, for example a result not stored.
+                    let error = format!("{error:#}").replace(char::is_control, " ");
+                    let _ = writeln!(io::stderr(), "ajob: {error}");
+                }
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
             }
