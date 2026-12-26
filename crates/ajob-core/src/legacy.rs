@@ -41,7 +41,7 @@ impl Workspace {
         ids.dedup();
         ensure!(ids.iter().all(|id| valid_id(id)), "invalid legacy job ID");
         if !ids.is_empty() {
-            fs::create_dir_all(self.root().join(".maru/jobs-state"))
+            fs::create_dir_all(self.dir.join(".maru/jobs-state"))
                 .context("cannot create legacy lock directory")?;
         }
 
@@ -60,7 +60,7 @@ impl Workspace {
         for id in ids {
             for kind in LEGACY_LOCKS {
                 let name = format!(".maru/jobs-state/{id}.{kind}.lock");
-                let path = self.root().join(&name);
+                let path = self.dir.join(&name);
                 ensure!(!path.is_symlink(), "refusing linked lock file {name}");
                 let mut options = File::options();
                 options.write(true).create(create);

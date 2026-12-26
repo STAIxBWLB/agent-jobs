@@ -227,6 +227,9 @@ mod tests {
         let legacy: Jobs =
             serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
         assert!(!workspace.evidence(&legacy)["sample"].queued);
+        let _locks = workspace.legacy_locks(&["sample".into()]).unwrap();
+        let lock = ".maru/jobs-state/sample.run.lock";
+        assert!(held.path().join(lock).exists() && !named.path().join(lock).exists());
         // The other directory is not even locked.
         Workspace::lock_within(named.path(), named.path(), Duration::ZERO).unwrap();
     }

@@ -112,7 +112,7 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `ajob` as an opt-in, binary-only release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. `ajob manifest --json` describes a release to Suite. Suite registration of the MCP server and the console dashboard are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the console dashboard are separate work.
 
 ### Cut a release
 
@@ -171,7 +171,7 @@ ajob --workspace /absolute/workspace mcp
 - Each successful result also names the `mode` (`live` or `simulated`) and `scheduler`. Both come from the workspace at each call, so `--live` is refused. `--scheduler` only selects what a simulated workspace is compared with.
 - No tool changes the workspace or a registration, or starts a job. A live `ajob_status` queries the host scheduler.
 - Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by the `ajob doctor` command that shows it.
-- The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later.
+- The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later. Calls run one after another, and the 2 seconds count from the start of each one.
 - Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
 - Name the workspace directory itself. A link to it is refused at the start, but a parent directory may be a link.
 - If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory. This does not cover another process of the same user that swaps `.ajob` or `.maru` inside the workspace during a call.

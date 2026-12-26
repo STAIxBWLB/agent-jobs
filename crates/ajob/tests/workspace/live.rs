@@ -678,7 +678,15 @@ fn a_relative_path_entry_never_runs_a_program_of_the_workspace() {
         }
     }
     let bin = f.root().canonicalize().unwrap().join("bin");
-    let path = format!(":decoy:./decoy:{}", bin.display());
+    // A program that cannot run does not end the search. Root may run any
+    // executable, so the interpreter is missing as well.
+    let broken = bin.with_file_name("broken");
+    fs::create_dir(&broken).unwrap();
+    for name in ["launchctl", "systemctl"] {
+        fs::write(broken.join(name), "#!/missing\n").unwrap();
+        fs::set_permissions(broken.join(name), fs::Permissions::from_mode(0o410)).unwrap();
+    }
+    let path = format!(":decoy:./decoy:{}:{}", broken.display(), bin.display());
     let inside = |mut c: Command, path: &str| {
         c.current_dir(f.root()).env("PATH", path);
         c
@@ -687,7 +695,10 @@ fn a_relative_path_entry_never_runs_a_program_of_the_workspace() {
     assert_eq!(status["drift"], json!({}));
     let reason = ok(&mut inside(live(&f, &["status"]), "decoy"))["drift"]["explicit"].clone();
     let reason = reason.as_str().unwrap();
-    assert!(reason.contains("in no absolute PATH directory"), "{reason}");
+    assert!(
+        reason.contains("PATH has no absolute directory"),
+        "{reason}"
+    );
 
     // The server changes to the workspace by itself.
     let mut server = mcp::Session::open(&f, cmd(&f, &["mcp"]).env("PATH", &path));
