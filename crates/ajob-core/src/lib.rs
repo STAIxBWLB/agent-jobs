@@ -18,9 +18,10 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{ErrorKind, Write},
+    fs::{self, File, TryLockError},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -32,31 +33,86 @@ pub fn digest(value: &impl Serialize) -> Result<String> {
 // leave no lock file or state directory behind. Never rename this lock target.
 pub struct Workspace {
     root: PathBuf,
+    /// Where the state is read and written. The same directory as `root`.
+    dir: PathBuf,
     _lock: File,
     #[cfg(test)]
     interrupt_after: std::cell::Cell<usize>,
 }
 
+/// `Workspace::lock_within` ran out of time.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("workspace busy")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// The directory lock guarantees one runner per job. A plain `File::open` cannot
+/// open a directory on Windows, so refuse there instead of running unlocked.
+fn supported() -> Result<()> {
+    ensure!(!cfg!(windows), "workspaces are not supported on Windows");
+    Ok(())
+}
+
 impl Workspace {
     pub fn lock(root: &Path) -> Result<Self> {
-        // The directory lock guarantees one runner per job. A plain `File::open`
-        // cannot open a directory on Windows, so refuse there instead of
-        // running unlocked.
-        ensure!(!cfg!(windows), "workspaces are not supported on Windows");
+        supported()?;
         let root = root
             .canonicalize()
             .context("open the workspace directory")?;
         ensure!(root.is_dir(), "workspace must be a directory");
-        let lock = File::open(&root)?;
-        lock.lock().context("cannot lock the workspace")?;
+        Self::open(&root, &root, |lock| {
+            lock.lock().context("cannot lock the workspace")
+        })
+    }
+
+    /// Like `lock`, but fails with `Busy` when another process keeps the lock
+    /// for longer than `wait`. All state is reached through `dir`. `root` is only
+    /// the canonical path that the registrations name, so a caller that passes
+    /// its current directory as `.` is not redirected when `root` is replaced.
+    pub fn lock_within(root: &Path, dir: &Path, wait: Duration) -> Result<Self> {
+        supported()?;
+        let start = Instant::now();
+        Self::open(root, dir, |lock| {
+            let mut left = wait;
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => return Ok(()),
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(error)) => {
+                        return Err(error).context("cannot lock the workspace");
+                    }
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+                left = wait.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(Busy.into());
+                }
+            }
+        })
+    }
+
+    fn open(root: &Path, dir: &Path, acquire: impl FnOnce(&File) -> Result<()>) -> Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECTORY);
+        let lock = options.open(dir).context("open the workspace directory")?;
+        acquire(&lock)?;
         for name in [".ajob", ".maru", ".maru/jobs-state"] {
             ensure!(
-                !root.join(name).is_symlink(),
+                !dir.join(name).is_symlink(),
                 "refusing linked state directory {name}"
             );
         }
         Ok(Self {
-            root,
+            root: root.into(),
+            dir: dir.into(),
             _lock: lock,
             #[cfg(test)]
             interrupt_after: std::cell::Cell::new(0),
@@ -68,17 +124,30 @@ impl Workspace {
     }
 
     fn read(&self, name: &str) -> Result<Option<String>> {
-        let path = self.root.join(name);
+        let path = self.dir.join(name);
         ensure!(!path.is_symlink(), "refusing linked state file {name}");
-        match fs::read_to_string(path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).context(format!("cannot read {name}")),
-        }
+        let mut options = File::options();
+        options.read(true);
+        // Opening a FIFO without a writer would block.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let file = match options.open(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result.with_context(|| format!("cannot read {name}"))?,
+        };
+        ensure!(
+            file.metadata()?.is_file(),
+            "expected a regular state file {name}"
+        );
+        let text = io::read_to_string(file).with_context(|| format!("cannot read {name}"))?;
+        Ok(Some(text))
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let path = self.root.join(name);
+        let path = self.dir.join(name);
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut temp = NamedTempFile::new_in(dir)?;
@@ -104,8 +173,8 @@ impl Workspace {
         if let Some(text) = original {
             self.write(name, text.as_bytes())
         } else {
-            match fs::remove_file(self.root.join(name)) {
-                Ok(()) => Ok(File::open(self.root.join(name).parent().unwrap())?.sync_all()?),
+            match fs::remove_file(self.dir.join(name)) {
+                Ok(()) => Ok(File::open(self.dir.join(name).parent().unwrap())?.sync_all()?),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e.into()),
             }
@@ -113,9 +182,69 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_lock_tries_once_and_gives_up_in_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let held = Workspace::lock(temp.path()).unwrap();
+        for wait in [0, 10, 120].map(Duration::from_millis) {
+            let start = Instant::now();
+            let error = Workspace::lock_within(temp.path(), temp.path(), wait)
+                .err()
+                .unwrap();
+            assert!(error.is::<Busy>() && start.elapsed() >= wait);
+        }
+        drop(held);
+        Workspace::lock_within(temp.path(), temp.path(), Duration::ZERO).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_lock_takes_only_a_directory() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = Workspace::lock_within(file.path(), file.path(), Duration::ZERO).err();
+        let error = error.unwrap().downcast::<io::Error>().unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_comes_from_the_locked_directory() {
+        let (named, held) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(named.path().join("state"), "other").unwrap();
+        fs::write(held.path().join("state"), "own").unwrap();
+        let queue = named
+            .path()
+            .join(".maru/jobs-state/sample.manual-requests/1");
+        fs::create_dir_all(queue).unwrap();
+        let workspace = Workspace::lock_within(named.path(), held.path(), Duration::ZERO).unwrap();
+        assert_eq!(workspace.root(), named.path());
+        assert_eq!(workspace.read("state").unwrap().unwrap(), "own");
+        let legacy: Jobs =
+            serde_json::from_str(include_str!("../../../tests/fixtures/jobs.json")).unwrap();
+        assert!(!workspace.evidence(&legacy)["sample"].queued);
+        let _locks = workspace.legacy_locks(&["sample".into()]).unwrap();
+        let lock = ".maru/jobs-state/sample.run.lock";
+        assert!(held.path().join(lock).exists() && !named.path().join(lock).exists());
+        // The other directory is not even locked.
+        Workspace::lock_within(named.path(), named.path(), Duration::ZERO).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_that_would_block_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state");
+        let status = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(status.unwrap().success());
+        let error = Workspace::lock(temp.path()).unwrap().read("state");
+        let error = error.unwrap_err().to_string();
+        assert_eq!(error, "expected a regular state file state");
+    }
 
     #[test]
     fn declarations_parse_without_a_workspace() {
@@ -126,6 +255,7 @@ mod tests {
         assert_eq!(digest(&again).unwrap(), digest(&jobs).unwrap());
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_workspace_is_refused_and_left_unchanged() {
         let temp = tempfile::tempdir().unwrap();

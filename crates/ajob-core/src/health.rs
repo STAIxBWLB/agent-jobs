@@ -23,6 +23,10 @@ pub struct Report {
     /// can still create a guard that is missing. Not part of the JSON.
     #[serde(skip)]
     pub guard_blocks: bool,
+    /// The IDs whose `drift` reason is the text of a runtime error, which can
+    /// name a local path. Not part of the JSON.
+    #[serde(skip)]
+    pub errors: BTreeSet<String>,
 }
 
 /// Three independent facts. None of them is derived from another.
@@ -199,7 +203,10 @@ impl Workspace {
                         "registration file differs".into()
                     }
                     Ok(_) => "registration not loaded".into(),
-                    Err(error) => error.to_string(),
+                    Err(error) => {
+                        report.errors.insert(unit.id.clone());
+                        error.to_string()
+                    }
                 };
                 report.drift.insert(unit.id.clone(), reason);
             }
@@ -250,6 +257,7 @@ impl Workspace {
             let expected = match renderer.render(self.root(), Some(job)) {
                 Ok(unit) => unit,
                 Err(error) => {
+                    report.errors.insert(id.clone());
                     report.drift.insert(id, error.to_string());
                     continue;
                 }

@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 ajob-core = { path = "../ajob-core" }
 clap = { version = "4", features = ["derive"] }
 plist = "1"

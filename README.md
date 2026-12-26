@@ -1,6 +1,6 @@
 # Agent Jobs
 
-ajob previews macOS LaunchAgents and Linux systemd user timers. Simulation is the default. Only `--live` uses the host scheduler. The runner executes local programs even in simulation, so use trusted fixtures.
+ajob previews macOS LaunchAgents and Linux systemd user timers. Simulation is the default. Only `--live` uses the host scheduler, except that `ajob mcp` queries it for a live workspace. The runner executes local programs even in simulation, so use trusted fixtures.
 
 ## Preview a Linux user timer
 
@@ -112,7 +112,7 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `ajob` as an opt-in, binary-only release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. The Suite manifest, MCP server and console dashboard are separate work.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the console dashboard are separate work.
 
 ### Cut a release
 
@@ -132,7 +132,7 @@ Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler invento
 
 If a registered unit loses its file, rollback cannot verify ownership. Check that the label belongs to this workspace before running the exact command printed by the refusal. On macOS it boots out that label. On Linux it disables the timer or, if the timer file is gone, removes its matching wants link, stops the timer if active and reloads the user manager. Wait for removal, then preview `rollback` again and confirm the new fingerprint. A foreign file or link still blocks removal.
 
-The manager must be available on `PATH`. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
+The manager must be in an absolute directory on `PATH`. ajob skips relative and empty entries, which would lead into the current directory. Each command has a five-second limit. macOS uses the current GUI domain and `~/Library/LaunchAgents`. Linux uses `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`. User timers may stop at logout without lingering. ajob never changes lingering or overrides launchd's disabled state.
 
 Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
 
@@ -153,6 +153,30 @@ Live mode excludes Maru imports, external registrations and simulation-only heal
 - Add `--json` when a program reads the output. All other commands always print JSON and accept the flag. ajob 0.3.0 and earlier print this JSON without the flag.
 - `--color=always` or `--color=never` overrides `NO_COLOR`, `FORCE_COLOR` and `CLICOLOR`. By default only a terminal gets color. JSON is never colored. Without a UTF-8 locale, or with `--ascii`, markers are ASCII.
 - `status` exits 0 whatever it finds. `doctor` exits 1 when the summary shows a failure, but not for warnings or unknowns alone. Errors go to stderr as `ajob: <command>: <reason>` and exit 1. A terminal shows a failure marker before the line, and only that marker is colored. An invalid command line exits 2.
+
+## Query from an agent
+
+`ajob mcp` serves three read-only MCP tools on stdin and stdout. Register it with `--workspace`, or start it in the workspace directory:
+
+```sh
+ajob --workspace /absolute/workspace mcp
+```
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `ajob_status` | none | The object of `status --diagnose --json` |
+| `ajob_next` | `id`, optional `after` (Unix seconds) and `count` (1 to 100, default 5) | The next calendar occurrences of one job |
+| `ajob_receipts` | `id` | The latest 20 receipts of one job, newest first, without process identities |
+
+- Each successful result also names the `mode` (`live` or `simulated`) and `scheduler`. Both come from the workspace at each call, so `--live` is refused. `--scheduler` only selects what a simulated workspace is compared with.
+- No tool changes the workspace or a registration, or starts a job. A live `ajob_status` queries the host scheduler.
+- Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by the `ajob doctor` command that shows it.
+- The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later. Calls run one after another, and the 2 seconds count from the start of each one.
+- Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
+- Name the workspace directory itself. A link to it is refused at the start, but a parent directory may be a link.
+- If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory. This does not cover another process of the same user that swaps `.ajob` or `.maru` inside the workspace during a call.
+- Arguments that do not fit the input schema come back as a tool result with `isError`. Malformed requests and unknown tools are JSON-RPC errors.
+- The server speaks MCP 2026-07-28 without a handshake and 2025-11-25, 2025-06-18 and 2024-11-05 with one. It does not offer 2025-03-26, which requires JSON-RPC batches.
 
 ## Migrate synthetic schedules
 

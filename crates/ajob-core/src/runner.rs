@@ -241,6 +241,22 @@ impl Workspace {
         Ok(ledger)
     }
 
+    /// The latest `limit` receipts of a job, newest first. A run whose owner is
+    /// gone reads as interrupted, but its finish time stays unknown.
+    pub fn receipts(&self, id: &str, limit: usize) -> Result<Vec<Receipt>> {
+        let state = self.snapshot()?;
+        ensure!(state.ids().contains(id), "unknown job");
+        let rows = state.ledger.rows(id).iter().rev().take(limit);
+        Ok(rows
+            .map(|row| {
+                let mut copy = row.clone();
+                copy.reconcile_owner();
+                copy.finished_at = row.finished_at;
+                copy
+            })
+            .collect())
+    }
+
     fn publish(&self, id: &str, r: &mut Receipt) -> Result<()> {
         let mut ledger = self.ledger()?;
         ledger.update(id, r)?;

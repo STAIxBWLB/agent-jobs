@@ -11,7 +11,10 @@ run() {
   env -i HOME="$work/home" PATH="$work/bin" "$binary" --workspace "$work" "$@"
 }
 [ "$(run --version)" = "ajob $version" ]
-run --help | grep -q 'install'
+run --help | grep 'install' > /dev/null
+env -i "$binary" manifest --json > "$work/manifest"
+grep -Fq "\"version\": \"$version\"" "$work/manifest"
+grep -q '"name": "ajob_status"' "$work/manifest"
 printf '%s\n' '{"units":[]}' > "$work/.ajob/scheduler.json"
 cat > "$work/.ajob/jobs.toml" <<'TOML'
 schema = 2
@@ -38,6 +41,13 @@ run status > "$work/status"
 grep -q 'ajob Status' "$work/status"
 run --json status > "$work/status"
 grep -q '"confirmed": {' "$work/status"
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ajob_receipts","arguments":{"id":"smoke"}}}' |
+  run mcp > "$work/replies"
+[ "$(wc -l < "$work/replies")" -eq 2 ]
+grep -q '"isError":false' "$work/replies"
 apply rollback
 grep -Fq '"units": []' "$work/.ajob/scheduler.json"
 echo "Simulated install, run and rollback passed for ajob $version"

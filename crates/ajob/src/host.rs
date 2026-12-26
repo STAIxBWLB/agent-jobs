@@ -3,7 +3,9 @@ use ajob_core::{Outcome, Unit, wait_child};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{ErrorKind, Read, Write},
     os::{
         fd::OwnedFd,
@@ -19,14 +21,26 @@ pub fn home() -> Result<PathBuf> {
         .context("missing absolute home directory")
 }
 
+/// The absolute entries of `PATH`. A relative one would run a program of the
+/// workspace whenever that is the current directory. `None` when nothing is
+/// left, because an empty `PATH` also means the current directory.
+fn search_path() -> Option<OsString> {
+    let path = env::var_os("PATH")?;
+    let dirs = env::split_paths(&path).filter(|dir| dir.is_absolute());
+    env::join_paths(dirs).ok().filter(|path| !path.is_empty())
+}
+
 // Capture diagnostics without a blocking read on an inherited pipe. Host
 // command stdout is never parsed to decide whether launchd loaded a unit.
 pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
     let command = format!("{program} {}", args.join(" "));
-    ensure!(env::var_os("PATH").is_some(), "{command}: missing PATH");
     let (mut errors, writer) = UnixStream::pair()?;
+    let path = search_path()
+        .with_context(|| format!("cannot start {command}: PATH has no absolute directory"))?;
+    // The system searches this PATH and passes over files it cannot run.
     let child = Command::new(program)
         .args(args)
+        .env("PATH", path)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -213,6 +213,11 @@ impl Workspace {
         self.snapshot()?.scheduler.check_mode(renderer)
     }
 
+    /// The scheduler of a live inventory, or `None` for a simulated one.
+    pub fn backend(&self) -> Result<Option<Backend>> {
+        Ok(self.snapshot()?.scheduler.backend)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         self.snapshot_for(None)
     }
