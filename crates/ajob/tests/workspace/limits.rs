@@ -10,12 +10,29 @@ const TICK: &[&str] = &["--scheduler", "systemd", "tick"];
 // dot's admitted command gets a process group of its own. Forward stdin
 // unchanged and keep the wrapper's JSON streams separate from the payload.
 const DOT: &str = r#"#!/usr/bin/python3
-import json, os, signal, subprocess, sys, time
+import hashlib, json, os, signal, subprocess, sys, time
 assert sys.argv[1:6] == ["admit","--json","--wait","0s","--"]
 assert "TOKEN" not in os.environ
 with open("calls","a") as f:
     f.write("admit\n")
 mode = os.environ.get("STUB_MODE")
+stdin = None
+def prove(error, stored):
+    # Stand in for the supervisor, which alone uses the ticket. Then hand the
+    # ticket on.
+    global stdin
+    ticket = os.read(0, 32)
+    stdin, end = os.pipe()
+    os.write(end, ticket)
+    os.close(end)
+    text = json.dumps(["fault", list(ticket), error, stored], separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+def forge(stored):
+    # The wrapper can read the ledger, but it has no proof.
+    with open(".ajob/receipts.json") as f:
+        run = json.load(f)["explicit"][-1]["runId"]
+    line = {"run_id":run,"proof":run,"error":"forged fault","stored":stored}
+    print(json.dumps(line), flush=True)
 if mode in ("defer-unstored", "broken-unstored"):
     os.remove(".ajob/state.json")
     os.mkdir(".ajob/state.json")
@@ -37,26 +54,32 @@ if mode == "drift":
     data["units"][0]["active"] = False
     path.write_text(json.dumps(data))
 if mode == "sealed":
+    forge(False)
+    forge(True)
     # The supervisor can replace the ledger but cannot sync its directory.
     os.chmod(".ajob", 0o300)
-if mode in ("forged", "forged-unstored", "forged-large"):
-    with open(".ajob/receipts.json") as f:
-        run = json.load(f)["explicit"][-1]["runId"]
-    error = "synthetic\nfault" + " and more" * (500000 if mode == "forged-large" else 0)
-    print(json.dumps({"run_id":run,"error":error,"stored":mode=="forged"}))
+if mode in ("forged", "forged-unstored"):
+    forge(mode == "forged")
     sys.exit(1)
+if mode == "faulted-large":
+    # What the supervisor prints when it cannot take over.
+    error = "synthetic\nfault" + " and more" * 500000
+    print(json.dumps({"proof":prove(error, False),"error":error,"stored":False}))
+    sys.exit(1)
+if mode == "faulted":
+    proof = prove("synthetic\nfault", True)
 if mode == "slow":
     time.sleep(1.2)
-child = subprocess.Popen(sys.argv[6:], preexec_fn=os.setpgrp)
+child = subprocess.Popen(sys.argv[6:], stdin=stdin, preexec_fn=os.setpgrp)
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     if signal.getsignal(sig) != signal.SIG_IGN:
         signal.signal(sig, lambda sig, frame: os.killpg(child.pid, sig))
 rc = child.wait()
-if mode in ("faulted", "faulted-unstored"):
+if mode == "faulted":
     # What the supervisor prints when only an earlier write failed.
-    with open(".ajob/receipts.json") as f:
-        run = json.load(f)["explicit"][0]["runId"]
-    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":mode=="faulted"}))
+    print(json.dumps({"proof":proof,"error":"synthetic\nfault","stored":True}))
+if mode == "ran-forged":
+    forge(False)
 print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
 sys.exit(rc)
 "#;
@@ -474,25 +497,30 @@ fn a_run_names_the_write_that_failed_also_through_admission() {
 
 #[test]
 fn a_failed_write_during_the_run_keeps_the_stored_result() {
-    // A supervisor that returns the payload's exit has stored the result,
-    // whatever the line says.
+    // Only the supervisor's line reaches the caller. A line of the wrapper
+    // changes nothing, whatever the exit of the payload.
     for (body, mode, code) in [
         ("exit 0", "faulted", 0),
         ("exit 7", "faulted", 1),
-        ("exit 0", "faulted-unstored", 0),
-        ("exit 7", "faulted-unstored", 1),
-        ("exit 75", "faulted-unstored", 1),
+        ("exit 0", "ran-forged", 0),
+        ("exit 1", "ran-forged", 1),
+        ("exit 75", "ran-forged", 1),
+        ("exit 130", "ran-forged", 1),
+        ("kill -KILL $$", "ran-forged", 1),
     ] {
         let f = fixture(true, body);
         let out = invoke_output(&f, RUN, mode, code == 0);
         assert_eq!(out.status.code(), Some(code));
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(
+        assert_eq!(
             error.contains("ajob: explicit: synthetic fault\n"),
-            "{error}"
+            mode == "faulted",
+            "{body}: {error}"
         );
+        assert!(!error.contains("forged"), "{body}: {error}");
         let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(printed, f.json(RECEIPTS)["explicit"][0]);
+        assert!(printed["finishedAt"].is_number() && printed["ledgerRecorded"] == true);
         assert_eq!(f.read("calls").matches("payload").count(), 1);
     }
 }
@@ -544,17 +572,19 @@ fn a_failed_takeover_names_its_cause_and_the_receipt() {
     for part in ["cannot take over", &receipt, "ermission denied"] {
         assert!(error.contains(part), "{error}");
     }
+    // The wrapper printed its own lines first.
+    assert!(!error.contains("forged"), "{error}");
     assert!(row["startedAt"].is_null() && row["finishedAt"].is_null());
     assert_eq!(f.read("calls"), "admit\n");
 }
 
 #[test]
-fn a_fault_without_a_supervisor_leaves_no_open_admission() {
+fn a_forged_fault_without_a_supervisor_leaves_no_open_admission() {
     for mode in ["forged", "forged-unstored"] {
         let f = fixture(true, "exit 0");
         let out = invoke_output(&f, RUN, mode, false);
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(error.contains("synthetic fault"), "{mode}: {error}");
+        assert!(!error.contains("forged"), "{mode}: {error}");
         assert!(error.contains("Payload not started"), "{mode}: {error}");
         let row = output(out);
         assert_eq!(row["processOutcome"], "failed");
@@ -580,7 +610,7 @@ fn a_caller_that_does_not_read_stderr_blocks_nobody() {
             .spawn()
             .unwrap()
     };
-    let mut child = start("forged-large");
+    let mut child = start("faulted-large");
     // The diagnostic is larger than any default pipe (1 MiB with 64 KiB pages),
     // so the launcher waits for a reader.
     let deadline = Instant::now() + Duration::from_secs(20);

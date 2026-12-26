@@ -551,17 +551,25 @@ fn has_live_member(group: i32) -> bool {
 fn lists_live_member(proc: &Path, group: i32) -> bool {
     // This mount option hides the processes of other users, unless it is off.
     // A procfs mounted elsewhere can have other options. The order of the lines
-    // does not tell which mount is on top, so every mount on /proc counts.
+    // does not tell which mount on /proc is on top, but a covered one is the
+    // parent of another. The first two fields are the mount and the parent ID.
     let hidden = |mounts: String| {
-        let mut options = mounts
+        let mounts: Vec<Vec<&str>> = mounts
             .lines()
-            .filter(|mount| mount.split(' ').nth(4) == Some("/proc"))
-            .peekable();
-        options.peek().is_none()
-            || options
-                .flat_map(|mount| mount.split([' ', ',']))
-                .filter_map(|option| option.strip_prefix("hidepid="))
-                .any(|value| !matches!(value, "0" | "off"))
+            .map(|mount| mount.split(' ').collect())
+            .filter(|mount: &Vec<_>| mount.get(4) == Some(&"/proc"))
+            .collect();
+        let mut visible = mounts
+            .iter()
+            .filter(|mount| !mounts.iter().any(|other| other[1] == mount[0]));
+        let (Some(mount), None) = (visible.next(), visible.next()) else {
+            return true;
+        };
+        mount
+            .iter()
+            .flat_map(|field| field.split(','))
+            .filter_map(|option| option.strip_prefix("hidepid="))
+            .any(|value| !matches!(value, "0" | "off"))
     };
     if fs::read_to_string(proc.join("self/mountinfo")).map_or(true, hidden) {
         return true;
@@ -752,9 +760,21 @@ mod tests {
         let other = "40 28 0:40 / /other rw - proc proc rw,hidepid=2\n";
         assert!(!check(Some(&format!("{off}{other}")), None));
         assert!(!check(Some(&format!("{other}{off}")), None));
-        let covered = "41 22 0:41 / /proc rw - proc proc rw,hidepid=2\n";
-        assert!(check(Some(&format!("{off}{covered}")), None));
-        assert!(check(Some(&format!("{covered}{off}")), None));
+        // Each mount with parent 22 is on top of the first. A mount below
+        // /proc covers nothing, and two mounts on one parent leave it open.
+        let below = "50 41 0:50 / /proc/sys/fs/binfmt_misc rw - binfmt_misc none rw\n";
+        let above = "41 22 0:41 / /proc rw - proc proc rw";
+        let first = "22 28 0:21 / /proc rw - proc proc rw";
+        let beside = "41 28 0:41 / /proc rw - proc proc rw";
+        for (one, two, unclear) in [
+            (format!("{first},hidepid=2\n"), format!("{above}\n"), false),
+            (format!("{first}\n"), format!("{above},hidepid=2\n"), true),
+            (format!("{first}\n"), format!("{beside}\n"), true),
+        ] {
+            for mounts in [format!("{one}{two}{below}"), format!("{below}{two}{one}")] {
+                assert_eq!(check(Some(&mounts), None), unclear, "{mounts}");
+            }
+        }
         assert!(check(Some(other), None));
         assert!(check(None, None));
     }
