@@ -256,7 +256,7 @@ ajob --workspace /absolute/workspace jobs
 
 - Every value is an ID, a number or a fixed word. Reasons, paths, titles and commands are left out. Times are Unix seconds.
 - `inventory` is `aligned`, `drift` or `unregistered`. `dueAt`, `outcome` and `verification` describe the latest due fire, as `status --diagnose --json` does. `nextAt` is `null` for a disabled or retired job.
-- `failure` is the latest run that ended, scheduled or manual, when it did not succeed. An interrupted run counts. A run in progress and a request that started nothing do not, so a failure stays until a run succeeds. It is `null` for a job that is disabled, retired or not registered by ajob.
+- `failure` is the latest run that ended, scheduled or manual, when it did not succeed. An interrupted run counts. A run in progress and a request that started nothing do not, so a failure stays until a run succeeds. A newer Maru success that an import brings counts too. It is `null` for a job that is disabled, retired or not registered by ajob.
 - A job that waits for import from another owner is not listed. Without a scheduler inventory, which is the state before the first live installation and after its rollback, every declared job is `unregistered` and the mode is `null`. The same holds for a directory without `.ajob`, which has no jobs.
 - The mode and the scheduler come from the workspace, so `--live` is refused and `--scheduler` changes nothing once a job is registered. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. Releases up to 0.4.0 do not have the command and exit 2.
 - Run it from the same `ajob` path that installed the timers. A registration names that path, so another path reports it as drift.

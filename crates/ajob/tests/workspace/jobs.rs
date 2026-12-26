@@ -108,6 +108,42 @@ fn an_interrupted_run_is_a_failure_and_a_skipped_request_is_none() {
     assert_eq!(only(&f)["failure"], Value::Null);
 }
 
+#[test]
+fn a_newer_maru_success_from_an_import_clears_a_failure() {
+    let f = Fixture::new();
+    let mut manifest = f.json(MARU);
+    manifest["jobs"][0]["program"]["args"] = json!(["-c", "exit 23"]);
+    f.put(MARU, manifest.clone());
+    let mut scheduler = f.json(SCHEDULER);
+    for unit in scheduler["units"].as_array_mut().unwrap() {
+        unit["observed"] = manifest["jobs"][0].clone();
+    }
+    f.put(SCHEDULER, scheduler);
+    f.apply(IMPORT);
+    let run = output(f.command(&["run", "sample"]).output().unwrap());
+    let ended = run["finishedAt"].as_u64().unwrap();
+    assert_eq!(only(&f)["failure"]["exitCode"], 23);
+
+    // A success from before the failure does not clear it. A later one does.
+    for (success, code) in [(ended - 1, json!(23)), (ended + 1, Value::Null)] {
+        f.apply(&["rollback"]);
+        let fire = run["scheduledFireAt"].as_u64().unwrap();
+        f.put(
+            STATE,
+            json!({"lastSuccessAt":success, "lastSuccessFireAt":fire}),
+        );
+        f.apply(IMPORT);
+        assert_eq!(only(&f)["failure"]["exitCode"], code);
+    }
+    // The next failure counts again.
+    let mut row = f.json(RECEIPTS)["sample"][0].clone();
+    row["finishedAt"] = json!(ended + 2);
+    let mut rows = f.json(RECEIPTS);
+    rows["sample"].as_array_mut().unwrap().push(row);
+    f.put(RECEIPTS, rows);
+    assert_eq!(only(&f)["failure"]["finishedAt"], ended + 2);
+}
+
 fn rows_of(f: &Fixture) -> Vec<Value> {
     f.json(RECEIPTS)["explicit"].as_array().unwrap().clone()
 }
@@ -132,6 +168,15 @@ fn declarations_are_listed_before_there_is_an_inventory() {
     assert_eq!(job["inventory"], "unregistered");
     assert_eq!(job["failure"], Value::Null);
     assert!(job["nextAt"].as_u64() > job["dueAt"].as_u64());
+
+    // An external declaration is valid there, and hides no other job.
+    let jobs = f.read(JOBS);
+    f.write(
+        JOBS,
+        &format!("{jobs}externalLabel = 'org.example.legacy'\n"),
+    );
+    assert_eq!(f.call(&["jobs"])["jobs"][0]["inventory"], "unregistered");
+    f.write(JOBS, &jobs);
 
     // An inventory that a change once wrote is lost, and a damaged one stays an error.
     let refused = |f: &Fixture| f.command(&["jobs"]).output().unwrap().status.code();

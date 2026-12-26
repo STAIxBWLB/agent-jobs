@@ -17,17 +17,20 @@ interface Job {
   failure: { outcome: string; exitCode: number | null; finishedAt: number | null } | null;
 }
 
-const text = (value: unknown): value is string => typeof value === "string";
+const matches = (shape: RegExp, value: unknown) => typeof value === "string" && shape.test(value);
+const name = (value: unknown) => matches(/^[a-z0-9-]+$/, value);
+// One status word of the binary. A path or an error text does not have this shape.
+const word = (value: unknown) => matches(/^[a-z_]{1,20}$/, value);
 const whole = (value: unknown): value is number | null => value === null || Number.isInteger(value);
 
 /** The fields the panel shows and nothing else. Throws on a row it cannot show. */
 function row(job: Job): Job {
   const { id, inventory, dueAt, outcome, verification, nextAt } = job;
-  const words = [id, inventory, outcome, verification].every(text);
-  if (!words || !whole(dueAt) || !whole(nextAt)) throw new Error("unexpected job");
+  const words = [inventory, outcome, verification].every(word);
+  if (!name(id) || !words || !whole(dueAt) || !whole(nextAt)) throw new Error("unexpected job");
   if (job.failure === null) return { id, inventory, dueAt, outcome, verification, nextAt, failure: null };
   const { outcome: ended, exitCode, finishedAt } = job.failure;
-  if (!text(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
+  if (!word(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
   const failure = { outcome: ended, exitCode, finishedAt };
   return { id, inventory, dueAt, outcome, verification, nextAt, failure };
 }

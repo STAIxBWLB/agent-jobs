@@ -149,6 +149,10 @@ logs = { dir = "logs" }
       { api: 1, mode: "live", jobs: [{}] }, { api: 1, mode: "live", jobs: [null] },
       { api: 1, mode: "live", jobs: [{ ...job, dueAt: "soon" }] },
       { api: 1, mode: "live", jobs: [{ ...job, failure: { outcome: "exited" } }] },
+      ...["id", "inventory", "outcome", "verification"].map((key) => (
+        { api: 1, mode: "live", jobs: [{ ...job, [key]: "/synthetic/path" }] }
+      )),
+      { api: 1, mode: "live", jobs: [{ ...job, failure: { ...job.failure, outcome: "synthetic error" } }] },
     ]) {
       print(bad);
       expect(await provider.snapshot(request)).toEqual({ error: "status" });

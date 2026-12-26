@@ -489,14 +489,17 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             let root = root
                 .canonicalize()
                 .context("open the workspace directory")?;
-            let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
-            // Without an inventory nothing is registered, which is no error.
-            let (mode, jobs) = if let Some(jobs) = workspace.declared()? {
-                (None, jobs)
-            } else {
-                let adapter = Adapter::of(&workspace, cli.scheduler)?;
-                adapter.supported()?;
-                (Some(adapter.mode()), workspace.entries(&adapter)?)
+            // A reader that stops reading must not keep the workspace locked.
+            let (mode, jobs) = {
+                let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
+                // Without an inventory nothing is registered, which is no error.
+                if let Some(jobs) = workspace.declared()? {
+                    (None, jobs)
+                } else {
+                    let adapter = Adapter::of(&workspace, cli.scheduler)?;
+                    adapter.supported()?;
+                    (Some(adapter.mode()), workspace.entries(&adapter)?)
+                }
             };
             print(&serde_json::json!({"api":1, "mode":mode, "jobs":jobs}))?;
             true

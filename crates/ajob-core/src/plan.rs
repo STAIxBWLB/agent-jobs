@@ -359,7 +359,10 @@ impl Workspace {
             || history
                 .last()
                 .is_some_and(|c| !c.applied && c.before.is_empty());
-        let state = self.snapshot_for(backend.filter(|_| first))?;
+        let state = self.snapshot_for(backend.filter(|_| first).map(|backend| Scheduler {
+            backend: Some(backend),
+            ..Scheduler::default()
+        }))?;
         state.scheduler.check_mode(renderer)?;
         ensure!(
             action != Action::Import || !state.invalid_legacy,

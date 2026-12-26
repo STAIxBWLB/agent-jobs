@@ -116,8 +116,9 @@ pub struct Failure {
 }
 
 /// A run in progress and a request that started nothing decide nothing, so an
-/// earlier failure stays until a run succeeds.
-fn failure(rows: &[Receipt]) -> Option<Failure> {
+/// earlier failure stays until a run succeeds. An import can bring a newer
+/// success from Maru, which has no receipt here.
+fn failure(rows: &[Receipt], state: Option<&runner::RunState>) -> Option<Failure> {
     let (last, finished_at) = rows.iter().rev().find_map(|row| {
         let mut copy = row.clone();
         copy.reconcile_owner();
@@ -125,7 +126,9 @@ fn failure(rows: &[Receipt]) -> Option<Failure> {
         let interrupted = copy.process_outcome == Outcome::Interrupted && !copy.suppressed();
         (copy.executed() || interrupted).then_some((copy, row.finished_at))
     })?;
-    (!last.ok()).then_some(Failure {
+    let ended = finished_at.or(last.started_at).unwrap_or(last.admitted_at);
+    let succeeded = state.is_some_and(|s| s.last_success_at > Some(ended));
+    (!last.ok() && !succeeded).then_some(Failure {
         outcome: last.process_outcome,
         exit_code: last.exit_code,
         finished_at,
@@ -137,6 +140,7 @@ fn entry(
     job: Option<&Job>,
     found: Diagnosis,
     ledger: &runner::Ledger,
+    state: Option<&runner::RunState>,
     at: u64,
 ) -> Entry {
     let active = job.filter(|job| job.enabled && !job.retired);
@@ -148,7 +152,7 @@ fn entry(
         // Without a registration the job is another owner's, or nobody's.
         failure: active
             .filter(|_| found.inventory != Inventory::Unregistered)
-            .and_then(|_| failure(ledger.rows(&id))),
+            .and_then(|_| failure(ledger.rows(&id), state)),
         inventory: found.inventory,
         id,
     }
@@ -246,11 +250,13 @@ impl Workspace {
         let at = runner::now();
         let diagnosis = self.report(renderer, Some(at))?.diagnosis;
         let state = self.snapshot()?;
+        let states = self.states()?;
         let mut entries = Vec::new();
         for (id, found) in diagnosis.unwrap_or_default() {
             let job = state.jobs.get(&id);
             if job.is_some() || found.inventory != Inventory::Unregistered {
-                entries.push(entry(id, job, found, &state.ledger, at));
+                let last = states.get(&id);
+                entries.push(entry(id, job, found, &state.ledger, last, at));
             }
         }
         Ok(entries)
@@ -264,8 +270,7 @@ impl Workspace {
             return Ok(None);
         }
         ensure!(!self.changed()?, "missing scheduler inventory");
-        // Nothing is registered, so the choice of scheduler changes nothing.
-        let state = self.snapshot_for(Some(Backend::Launchd))?;
+        let state = self.snapshot_for(Some(Scheduler::default()))?;
         let states = self.states()?;
         let at = runner::now();
         let mut entries = Vec::new();
@@ -273,7 +278,7 @@ impl Workspace {
             let (id, last) = (job.id.clone(), states.get(&job.id));
             let found = Inventory::Unregistered;
             let found = diagnose(Some(job), &state.ledger, &id, last, found, at)?;
-            entries.push(entry(id, Some(job), found, &state.ledger, at));
+            entries.push(entry(id, Some(job), found, &state.ledger, last, at));
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Some(entries))

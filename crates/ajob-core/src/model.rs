@@ -232,7 +232,7 @@ impl Workspace {
         self.snapshot_for(None)
     }
 
-    pub(crate) fn snapshot_for(&self, first: Option<Backend>) -> Result<Snapshot> {
+    pub(crate) fn snapshot_for(&self, first: Option<Scheduler>) -> Result<Snapshot> {
         let inventory = self.read(SCHEDULER)?;
         let scheduler = if let Some(text) = &inventory {
             let parsed: Scheduler = serde_json::from_str(text)
@@ -247,10 +247,7 @@ impl Workspace {
             }
             parsed
         } else {
-            Scheduler {
-                backend: Some(first.context("missing scheduler inventory")?),
-                ..Scheduler::default()
-            }
+            first.context("missing scheduler inventory")?
         };
         scheduler.validate()?;
         let manifest = self.read(MARU);
