@@ -152,6 +152,11 @@ logs = { dir = "logs" }
       ...["id", "inventory", "outcome", "verification"].map((key) => (
         { api: 1, mode: "live", jobs: [{ ...job, [key]: "/synthetic/path" }] }
       )),
+      // Words, but none of the contract.
+      ...[{ inventory: "broken" }, { outcome: "permission_denied" }, { verification: "err" },
+        { failure: { ...job.failure, outcome: "running" } }].map((change) => (
+        { api: 1, mode: "live", jobs: [{ ...job, ...change }] }
+      )),
       { api: 1, mode: "live", jobs: [{ ...job, failure: { ...job.failure, outcome: "synthetic error" } }] },
     ]) {
       print(bad);

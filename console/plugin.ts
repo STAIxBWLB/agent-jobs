@@ -19,18 +19,25 @@ interface Job {
 
 const matches = (shape: RegExp, value: unknown) => typeof value === "string" && shape.test(value);
 const name = (value: unknown) => matches(/^[a-z0-9-]+$/, value);
-// One status word of the binary. A path or an error text does not have this shape.
-const word = (value: unknown) => matches(/^[a-z_]{1,20}$/, value);
+// The words of the `jobs` contract of the binary in this package.
+const inventories = ["aligned", "drift", "unregistered"];
+const verifications = ["verified", "failed", "unknown"];
+const failures = ["exited", "failed", "timed_out", "interrupted", "cooling_down"];
+const outcomes = [
+  ...failures, "admitted", "running", "deferred", "skipped_active", "deduplicated", "disabled",
+  "not_started", "skipped_unchanged", "unknown",
+];
 const whole = (value: unknown): value is number | null => value === null || Number.isInteger(value);
 
 /** The fields the panel shows and nothing else. Throws on a row it cannot show. */
 function row(job: Job): Job {
   const { id, inventory, dueAt, outcome, verification, nextAt } = job;
-  const words = [inventory, outcome, verification].every(word);
+  const words = inventories.includes(inventory) && outcomes.includes(outcome)
+    && verifications.includes(verification);
   if (!name(id) || !words || !whole(dueAt) || !whole(nextAt)) throw new Error("unexpected job");
   if (job.failure === null) return { id, inventory, dueAt, outcome, verification, nextAt, failure: null };
   const { outcome: ended, exitCode, finishedAt } = job.failure;
-  if (!word(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
+  if (!failures.includes(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
   const failure = { outcome: ended, exitCode, finishedAt };
   return { id, inventory, dueAt, outcome, verification, nextAt, failure };
 }

@@ -109,6 +109,34 @@ fn an_interrupted_run_is_a_failure_and_a_skipped_request_is_none() {
 }
 
 #[test]
+fn an_attempt_that_launched_nothing_is_no_failure() {
+    let f = switchable();
+    f.apply(&["install"]);
+    fail(&f, "run");
+    let exited = only(&f)["failure"].clone();
+    assert_eq!(exited["exitCode"], 1);
+    let prior = f.json(RECEIPTS);
+
+    // As a missing `dot` or program leaves it, then as an active cooldown does.
+    let mut failed = rows_of(&f).pop().unwrap();
+    failed["finishedAt"] = json!(failed["finishedAt"].as_u64().unwrap() + 60);
+    failed["exitCode"] = Value::Null;
+    failed["child"] = Value::Null;
+    let mut cooling = failed.clone();
+    failed["processOutcome"] = json!("failed");
+    failed["startedAt"] = Value::Null;
+    cooling["processOutcome"] = json!("cooling_down");
+    cooling["steps"] = json!([{"id":"one", "outcome":"cooling_down", "exitCode":null, "startedAt":null, "finishedAt":null}]);
+    for row in [failed, cooling] {
+        f.put(RECEIPTS, prior.clone());
+        push(&f, row.clone());
+        assert_eq!(only(&f)["failure"], exited);
+        f.put(RECEIPTS, json!({"explicit":[row]}));
+        assert_eq!(only(&f)["failure"], Value::Null);
+    }
+}
+
+#[test]
 fn a_newer_maru_success_from_an_import_clears_a_failure() {
     let f = Fixture::new();
     let mut manifest = f.json(MARU);

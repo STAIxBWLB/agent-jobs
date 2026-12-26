@@ -502,6 +502,14 @@ impl Receipt {
             && self.no_step_started()
     }
 
+    /// A request that ended before any program was launched. An interruption
+    /// that cannot prove this is not one.
+    pub(crate) fn started_nothing(&self) -> bool {
+        self.suppressed()
+            || self.interrupted_before_spawn()
+            || self.executed() && (self.started_at.is_none() || self.no_step_started())
+    }
+
     fn settled(&self) -> bool {
         self.finished_at.is_some()
             && self.ledger_recorded
