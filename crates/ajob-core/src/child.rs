@@ -549,8 +549,20 @@ fn has_live_member(group: i32) -> bool {
 /// ended since the listing may be missing.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn lists_live_member(proc: &Path, group: i32) -> bool {
-    // This mount option hides the processes of other users.
-    let hidden = |mounts: String| mounts.contains("hidepid=");
+    // This mount option hides the processes of other users, unless it is off.
+    // A procfs mounted elsewhere can have other options. The order of the lines
+    // does not tell which mount is on top, so every mount on /proc counts.
+    let hidden = |mounts: String| {
+        let mut options = mounts
+            .lines()
+            .filter(|mount| mount.split(' ').nth(4) == Some("/proc"))
+            .peekable();
+        options.peek().is_none()
+            || options
+                .flat_map(|mount| mount.split([' ', ',']))
+                .filter_map(|option| option.strip_prefix("hidepid="))
+                .any(|value| !matches!(value, "0" | "off"))
+    };
     if fs::read_to_string(proc.join("self/mountinfo")).map_or(true, hidden) {
         return true;
     }
@@ -727,6 +739,23 @@ mod tests {
         assert!(check(plain, Some("8 (c) S 1 7 7 0")));
         assert!(check(plain, Some("unreadable")));
         assert!(check(hidden, None));
+        assert!(!check(
+            Some("22 28 0:21 / /proc rw - proc proc rw,hidepid=0"),
+            None
+        ));
+        let off = "22 28 0:21 / /proc rw - proc proc rw,hidepid=off,gid=4\n";
+        assert!(!check(Some(off), None));
+        assert!(check(
+            Some("22 28 0:21 / /proc rw - proc proc rw,gid=4,hidepid=2\n"),
+            None
+        ));
+        let other = "40 28 0:40 / /other rw - proc proc rw,hidepid=2\n";
+        assert!(!check(Some(&format!("{off}{other}")), None));
+        assert!(!check(Some(&format!("{other}{off}")), None));
+        let covered = "41 22 0:41 / /proc rw - proc proc rw,hidepid=2\n";
+        assert!(check(Some(&format!("{off}{covered}")), None));
+        assert!(check(Some(&format!("{covered}{off}")), None));
+        assert!(check(Some(other), None));
         assert!(check(None, None));
     }
 

@@ -385,12 +385,13 @@ fn both(first: Result<()>, second: Result<()>) -> Result<()> {
     }
 }
 
-pub struct TickResult {
-    pub id: String,
-    pub result: Result<Receipt>,
-}
-
-pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
+/// Run the due jobs in turn. `report` gets each result before the next job
+/// starts, because a signal during a job ends the process.
+pub fn tick(
+    root: &Path,
+    renderer: &impl Renderer,
+    mut report: impl FnMut(&str, Result<Receipt>),
+) -> Result<()> {
     let lock = Workspace::lock(root)?;
     lock.check_recovery()?;
     let state = lock.snapshot()?;
@@ -420,13 +421,12 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
         ids.push(job.id.clone());
     }
     drop(lock);
-    // A single job can lose the admission race after this scan. Keep the
+    // A single job can lose the admission race after this scan. Report the
     // result for each ID so later jobs still get their own admission check.
-    Ok(ids
-        .into_iter()
-        .map(|id| TickResult {
-            result: execute(root, renderer, &id, Source::Recovery).and_then(
-                |receipt| match receipt.process_outcome {
+    for id in ids {
+        let result =
+            execute(root, renderer, &id, Source::Recovery).and_then(|receipt| {
+                match receipt.process_outcome {
                     Outcome::Disabled => anyhow::bail!("job disabled"),
                     Outcome::Deduplicated => anyhow::bail!("fire already covered"),
                     Outcome::Interrupted | Outcome::SkippedActive => {
@@ -436,11 +436,11 @@ pub fn tick(root: &Path, renderer: &impl Renderer) -> Result<Vec<TickResult>> {
                         anyhow::bail!("active or interrupted job")
                     }
                     _ => Ok(receipt),
-                },
-            ),
-            id,
-        })
-        .collect())
+                }
+            });
+        report(&id, result);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

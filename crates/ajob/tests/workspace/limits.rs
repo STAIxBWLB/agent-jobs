@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
 
 const INSTALL: &[&str] = &["--scheduler", "systemd", "install"];
 const EXEC: &[&str] = &["--scheduler", "systemd", "exec", "explicit"];
@@ -35,6 +36,15 @@ if mode == "drift":
     data = json.loads(path.read_text())
     data["units"][0]["active"] = False
     path.write_text(json.dumps(data))
+if mode == "sealed":
+    # The supervisor can replace the ledger but cannot sync its directory.
+    os.chmod(".ajob", 0o300)
+if mode in ("forged", "forged-unstored", "forged-large"):
+    with open(".ajob/receipts.json") as f:
+        run = json.load(f)["explicit"][-1]["runId"]
+    error = "synthetic\nfault" + " and more" * (500000 if mode == "forged-large" else 0)
+    print(json.dumps({"run_id":run,"error":error,"stored":mode=="forged"}))
+    sys.exit(1)
 if mode == "slow":
     time.sleep(1.2)
 child = subprocess.Popen(sys.argv[6:], preexec_fn=os.setpgrp)
@@ -42,11 +52,11 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     if signal.getsignal(sig) != signal.SIG_IGN:
         signal.signal(sig, lambda sig, frame: os.killpg(child.pid, sig))
 rc = child.wait()
-if mode == "faulted":
+if mode in ("faulted", "faulted-unstored"):
     # What the supervisor prints when only an earlier write failed.
     with open(".ajob/receipts.json") as f:
         run = json.load(f)["explicit"][0]["runId"]
-    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":True}))
+    print(json.dumps({"run_id":run,"error":"synthetic\nfault","stored":mode=="faulted"}))
 print(json.dumps({"outcome":"completed","exit_code":rc}), file=sys.stderr)
 sys.exit(rc)
 "#;
@@ -464,9 +474,17 @@ fn a_run_names_the_write_that_failed_also_through_admission() {
 
 #[test]
 fn a_failed_write_during_the_run_keeps_the_stored_result() {
-    for (body, code) in [("exit 0", 0), ("exit 7", 1)] {
+    // A supervisor that returns the payload's exit has stored the result,
+    // whatever the line says.
+    for (body, mode, code) in [
+        ("exit 0", "faulted", 0),
+        ("exit 7", "faulted", 1),
+        ("exit 0", "faulted-unstored", 0),
+        ("exit 7", "faulted-unstored", 1),
+        ("exit 75", "faulted-unstored", 1),
+    ] {
         let f = fixture(true, body);
-        let out = invoke_output(&f, RUN, "faulted", code == 0);
+        let out = invoke_output(&f, RUN, mode, code == 0);
         assert_eq!(out.status.code(), Some(code));
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(
@@ -495,6 +513,103 @@ fn a_fault_of_a_run_that_stays_on_hold_reaches_the_caller() {
     assert!(row["finishedAt"].is_null());
     let run = row["runId"].as_str().unwrap();
     assert!(error.contains(&format!("see receipt {run}")), "{error}");
+}
+
+#[test]
+fn a_failed_takeover_names_its_cause_and_the_receipt() {
+    let f = fixture(true, "exit 0");
+    let sealed = f.root().join("sealed");
+    fs::create_dir(&sealed).unwrap();
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o300)).unwrap();
+    let opens = fs::File::open(&sealed).is_ok();
+    fs::remove_dir(&sealed).unwrap();
+    if opens {
+        eprintln!("skipped: this user can open a directory without read permission");
+        return;
+    }
+    let out = f
+        .command(RUN)
+        .env_clear()
+        .env("HOME", f.root().join("home"))
+        .env("PATH", f.root().join("bin"))
+        .env("STUB_MODE", "sealed")
+        .output()
+        .unwrap();
+    let dir = f.root().join(".ajob");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    let row = &f.json(RECEIPTS)["explicit"][0];
+    let receipt = format!("see receipt {}: ", row["runId"].as_str().unwrap());
+    assert!(!out.status.success() && out.stdout.is_empty(), "{error}");
+    for part in ["cannot take over", &receipt, "ermission denied"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(row["startedAt"].is_null() && row["finishedAt"].is_null());
+    assert_eq!(f.read("calls"), "admit\n");
+}
+
+#[test]
+fn a_fault_without_a_supervisor_leaves_no_open_admission() {
+    for mode in ["forged", "forged-unstored"] {
+        let f = fixture(true, "exit 0");
+        let out = invoke_output(&f, RUN, mode, false);
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(error.contains("synthetic fault"), "{mode}: {error}");
+        assert!(error.contains("Payload not started"), "{mode}: {error}");
+        let row = output(out);
+        assert_eq!(row["processOutcome"], "failed");
+        assert_eq!(row["ledgerRecorded"], true);
+        assert!(row["finishedAt"].is_number() && row["startedAt"].is_null());
+        assert_eq!(row, f.json(RECEIPTS)["explicit"][0]);
+        assert_eq!(invoke(&f, RUN, "pass", true)["exitCode"], 0);
+        assert_eq!(f.read("calls").matches("payload").count(), 1);
+    }
+}
+
+#[test]
+fn a_caller_that_does_not_read_stderr_blocks_nobody() {
+    let f = fixture(true, "exit 0");
+    let start = |mode: &str| {
+        f.command(RUN)
+            .env_clear()
+            .env("HOME", f.root().join("home"))
+            .env("PATH", f.root().join("bin"))
+            .env("STUB_MODE", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = start("forged-large");
+    // The diagnostic is larger than any default pipe (1 MiB with 64 KiB pages),
+    // so the launcher waits for a reader.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let finished = || {
+        let ledger = fs::read(f.root().join(RECEIPTS)).ok()?;
+        let ledger: Value = serde_json::from_slice(&ledger).ok()?;
+        ledger["explicit"][0]["finishedAt"].as_i64()
+    };
+    while finished().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let settled = finished().is_some();
+    let free = settled && {
+        assert!(child.try_wait().unwrap().is_none());
+        let mut next = start("pass");
+        while next.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let done = next.try_wait().unwrap();
+        if done.is_none() {
+            next.kill().unwrap();
+            next.wait().unwrap();
+        }
+        done.is_some_and(|status| status.success())
+    };
+    let out = child.wait_with_output().unwrap();
+    assert!(settled && free, "the launcher held the workspace");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("synthetic fault and more"));
+    assert_eq!(output(out)["processOutcome"], "failed");
 }
 
 #[path = "termination.rs"]
