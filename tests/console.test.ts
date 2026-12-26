@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -95,6 +95,20 @@ logs = { dir = "logs" }
     expect(JSON.stringify(view)).not.toContain("gone");
     panel.show("jobs", {});
 
+    // The host cuts a table after 500 rows.
+    const many = Array.from({ length: 1001 }, (_, n) => ({ ...data.jobs[1], id: `job-${n}` }));
+    publish({ mode: "live", jobs: many });
+    expect(view.map((part) => part.text)).toEqual(["More jobs", undefined]);
+    panel.show("jobs", view[0].to.params);
+    expect(view.map((part) => part.text)).toEqual(["Previous jobs", "More jobs", undefined]);
+    expect(view[2].rows[0].id).toBe("job-500");
+    panel.show("jobs", view[1].to.params);
+    expect(view[1].rows.map((row: { id: string }) => row.id)).toEqual(["job-1000"]);
+    panel.show("jobs", { page: "-3" });
+    expect(view[1].rows[0].id).toBe("job-0");
+    publish(data);
+    panel.show("jobs", {});
+
     // A success removes the failure.
     writeFileSync(join(root, "first-ok"), "");
     run("run", "first");
@@ -115,12 +129,42 @@ logs = { dir = "logs" }
     const failed = await provider.snapshot(request);
     expect(failed).toEqual({ error: "status" });
     publish(failed);
-    expect(view[0].hint).toContain("ajob doctor");
+    expect(view[0].hint).toContain("ajob --workspace . doctor");
     publish({ error: "workspace" });
     expect(view[0].hint).toContain("asuite sync --tools ajob");
     panel.hide();
     panel.destroy();
     expect(view).toEqual([]);
+
+    // Output of a faulty binary: only complete rows, and only the fields of the panel.
+    const print = (value: unknown) => {
+      rmSync(binary, { force: true });
+      writeFileSync(binary, `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(value)}\nJSON\n`, { mode: 0o755 });
+    };
+    const job = data.jobs[0];
+    print({ api: 1, mode: "live", jobs: [{ ...job, title: "SYNTHETIC_SECRET", failure: { ...job.failure, log: "x" } }] });
+    expect(await provider.snapshot(request)).toEqual({ mode: "live", jobs: [job] });
+    for (const bad of [
+      { api: 2, mode: "live", jobs: [] }, { api: 1, mode: "other", jobs: [] }, { api: 1, mode: "live" },
+      { api: 1, mode: "live", jobs: [{}] }, { api: 1, mode: "live", jobs: [null] },
+      { api: 1, mode: "live", jobs: [{ ...job, dueAt: "soon" }] },
+      { api: 1, mode: "live", jobs: [{ ...job, failure: { outcome: "exited" } }] },
+    ]) {
+      print(bad);
+      expect(await provider.snapshot(request)).toEqual({ error: "status" });
+    }
+
+    // A path that became a link is not followed.
+    print({ api: 1, mode: "live", jobs: [] });
+    const moved = join(dir, "moved");
+    renameSync(root, moved);
+    symlinkSync(moved, root);
+    expect(await provider.snapshot(request)).toEqual({ error: "workspace" });
+    rmSync(root);
+    renameSync(moved, root);
+    renameSync(binary, moved);
+    symlinkSync(moved, binary);
+    expect(await provider.snapshot(request)).toEqual({ error: "status" });
     rmSync(binary);
     expect(await provider.snapshot(request)).toEqual({ error: "status" });
   } finally {

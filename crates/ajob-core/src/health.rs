@@ -1,5 +1,5 @@
 use crate::{Outcome, Receipt, Renderer, Source, StepReceipt, Workspace, digest, model::*, runner};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,14 +121,37 @@ fn failure(rows: &[Receipt]) -> Option<Failure> {
     let (last, finished_at) = rows.iter().rev().find_map(|row| {
         let mut copy = row.clone();
         copy.reconcile_owner();
-        (copy.executed() || copy.process_outcome == Outcome::Interrupted)
-            .then_some((copy, row.finished_at))
+        // A later request for an interrupted fire is held under the same outcome.
+        let interrupted = copy.process_outcome == Outcome::Interrupted && !copy.suppressed();
+        (copy.executed() || interrupted).then_some((copy, row.finished_at))
     })?;
     (!last.ok()).then_some(Failure {
         outcome: last.process_outcome,
         exit_code: last.exit_code,
         finished_at,
     })
+}
+
+fn entry(
+    id: String,
+    job: Option<&Job>,
+    found: Diagnosis,
+    ledger: &runner::Ledger,
+    at: u64,
+) -> Entry {
+    let active = job.filter(|job| job.enabled && !job.retired);
+    Entry {
+        due_at: found.fire.due_at,
+        outcome: found.fire.outcome,
+        verification: found.verification.state,
+        next_at: active.and_then(|job| job.schedule.next_runs(at, 1).ok()?.pop()),
+        // Without a registration the job is another owner's, or nobody's.
+        failure: active
+            .filter(|_| found.inventory != Inventory::Unregistered)
+            .and_then(|_| failure(ledger.rows(&id))),
+        inventory: found.inventory,
+        id,
+    }
 }
 
 fn diagnose(
@@ -226,25 +249,34 @@ impl Workspace {
         let mut entries = Vec::new();
         for (id, found) in diagnosis.unwrap_or_default() {
             let job = state.jobs.get(&id);
-            let registered = found.inventory != Inventory::Unregistered;
-            if job.is_none() && !registered {
-                continue;
+            if job.is_some() || found.inventory != Inventory::Unregistered {
+                entries.push(entry(id, job, found, &state.ledger, at));
             }
-            let active = job.filter(|job| job.enabled && !job.retired);
-            entries.push(Entry {
-                inventory: found.inventory,
-                due_at: found.fire.due_at,
-                outcome: found.fire.outcome,
-                verification: found.verification.state,
-                next_at: active.and_then(|job| job.schedule.next_runs(at, 1).ok()?.pop()),
-                // Without a registration the job is another owner's, or nobody's.
-                failure: active
-                    .filter(|_| registered)
-                    .and_then(|_| failure(state.ledger.rows(&id))),
-                id,
-            });
         }
         Ok(entries)
+    }
+
+    /// The same list before the first live installation and after its rollback,
+    /// when there is no inventory. `None` with one. A missing inventory that a
+    /// change once wrote is damage.
+    pub fn declared(&self) -> Result<Option<Vec<Entry>>> {
+        if self.read(SCHEDULER)?.is_some() {
+            return Ok(None);
+        }
+        ensure!(!self.changed()?, "missing scheduler inventory");
+        // Nothing is registered, so the choice of scheduler changes nothing.
+        let state = self.snapshot_for(Some(Backend::Launchd))?;
+        let states = self.states()?;
+        let at = runner::now();
+        let mut entries = Vec::new();
+        for job in &state.jobs.jobs {
+            let (id, last) = (job.id.clone(), states.get(&job.id));
+            let found = Inventory::Unregistered;
+            let found = diagnose(Some(job), &state.ledger, &id, last, found, at)?;
+            entries.push(entry(id, Some(job), found, &state.ledger, at));
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Some(entries))
     }
 
     fn report(&self, renderer: &impl Renderer, diagnose_at: Option<u64>) -> Result<Report> {

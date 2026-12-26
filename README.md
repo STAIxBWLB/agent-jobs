@@ -168,7 +168,7 @@ ajob --workspace /absolute/workspace mcp
 | `ajob_next` | `id`, optional `after` (Unix seconds) and `count` (1 to 100, default 5) | The next calendar occurrences of one job |
 | `ajob_receipts` | `id` | The latest 20 receipts of one job, newest first, without process identities |
 
-- Each successful result also names the `mode` (`live` or `simulated`) and `scheduler`. Both come from the workspace at each call, so `--live` is refused. `--scheduler` only selects what a simulated workspace is compared with.
+- Each successful result also names the `mode` (`live` or `simulated`) and `scheduler`. Both come from the workspace at each call, so `--live` is refused. `--scheduler` only matters for a simulated workspace where ajob has registered nothing yet.
 - No tool changes the workspace or a registration, or starts a job. A live `ajob_status` queries the host scheduler.
 - Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by the `ajob doctor` command that shows it.
 - The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later. Calls run one after another, and the 2 seconds count from the start of each one.
@@ -257,8 +257,8 @@ ajob --workspace /absolute/workspace jobs
 - Every value is an ID, a number or a fixed word. Reasons, paths, titles and commands are left out. Times are Unix seconds.
 - `inventory` is `aligned`, `drift` or `unregistered`. `dueAt`, `outcome` and `verification` describe the latest due fire, as `status --diagnose --json` does. `nextAt` is `null` for a disabled or retired job.
 - `failure` is the latest run that ended, scheduled or manual, when it did not succeed. An interrupted run counts. A run in progress and a request that started nothing do not, so a failure stays until a run succeeds. It is `null` for a job that is disabled, retired or not registered by ajob.
-- A job that waits for import from another owner is not listed. A directory without `.ajob` has no jobs and the mode `null`.
-- The mode comes from the workspace, so `--live` is refused. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. Releases up to 0.4.0 do not have the command and exit 2.
+- A job that waits for import from another owner is not listed. Without a scheduler inventory, which is the state before the first live installation and after its rollback, every declared job is `unregistered` and the mode is `null`. The same holds for a directory without `.ajob`, which has no jobs.
+- The mode and the scheduler come from the workspace, so `--live` is refused and `--scheduler` changes nothing once a job is registered. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. Releases up to 0.4.0 do not have the command and exit 2.
 - Run it from the same `ajob` path that installed the timers. A registration names that path, so another path reports it as drift.
 
 The console panel in `console/plugin.ts` shows this list for the workspace that Agent Console passes to it, and changes nothing. The route `/#/local/ajob/jobs?id=<job>` opens it at one job. Without a workspace, or when the command fails, it shows a fixed hint.

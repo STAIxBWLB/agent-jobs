@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { lstat, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ConsoleHost, ConsolePlugin, ConsoleProvider } from "@staix/agent-console/contract";
@@ -16,10 +17,27 @@ interface Job {
   failure: { outcome: string; exitCode: number | null; finishedAt: number | null } | null;
 }
 
+const text = (value: unknown): value is string => typeof value === "string";
+const whole = (value: unknown): value is number | null => value === null || Number.isInteger(value);
+
+/** The fields the panel shows and nothing else. Throws on a row it cannot show. */
+function row(job: Job): Job {
+  const { id, inventory, dueAt, outcome, verification, nextAt } = job;
+  const words = [id, inventory, outcome, verification].every(text);
+  if (!words || !whole(dueAt) || !whole(nextAt)) throw new Error("unexpected job");
+  if (job.failure === null) return { id, inventory, dueAt, outcome, verification, nextAt, failure: null };
+  const { outcome: ended, exitCode, finishedAt } = job.failure;
+  if (!text(ended) || !whole(exitCode) || !whole(finishedAt)) throw new Error("unexpected failure");
+  const failure = { outcome: ended, exitCode, finishedAt };
+  return { id, inventory, dueAt, outcome, verification, nextAt, failure };
+}
+
 // Keep the browser module self-contained. The host supplies snapshots and
 // renders table cells as text. The panel only reads.
 function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   let selected: string | undefined;
+  let page = 0;
+  const size = 500; // The host cuts a longer table.
   let last: { mode?: unknown; jobs?: unknown; error?: unknown } | undefined;
   const words = (value: string) => value.replaceAll("_", " ");
   const time = (seconds: number | null) => {
@@ -38,12 +56,15 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
     if (!Array.isArray(last.jobs)) {
       const hint = last.error === "workspace"
         ? "Set the workspace of ajob in Agent Suite, run asuite sync --tools ajob and restart the console."
-        : "Check the installed package and run ajob doctor in the configured workspace.";
+        : "In the configured workspace run ajob --workspace . doctor, with the --live and --scheduler options of the installation.";
       mount.replaceChildren(ui.empty("Job status unavailable", hint));
       return;
     }
     // The parameter only picks a row of this list.
-    const jobs = last.jobs.filter((job: Job) => selected === undefined || job.id === selected);
+    const all = last.jobs.filter((job: Job) => selected === undefined || job.id === selected);
+    const pages = Math.max(1, Math.ceil(all.length / size));
+    const at = Math.min(page, pages - 1);
+    const jobs = all.slice(at * size, (at + 1) * size);
     const view = jobs.length === 0
       ? selected === undefined
         ? ui.empty("No jobs", "The configured workspace has no ajob jobs.")
@@ -69,8 +90,11 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
           failure: failed(job.failure),
         })),
       });
-    if (selected === undefined) mount.replaceChildren(view);
-    else mount.replaceChildren(ui.link({ panel: "jobs" }, "All jobs"), view);
+    const links = selected === undefined ? [] : [ui.link({ panel: "jobs" }, "All jobs")];
+    const turn = (to: number, label: string) => ui.link({ panel: "jobs", params: { page: String(to + 1) } }, label);
+    if (at > 0) links.push(turn(at - 1, "Previous jobs"));
+    if (at + 1 < pages) links.push(turn(at + 1, "More jobs"));
+    mount.replaceChildren(...links, view);
   };
   onSnapshot((snapshot) => {
     last = snapshot;
@@ -79,6 +103,8 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   return {
     show(_panel: string, params?: Record<string, string>) {
       selected = params?.id;
+      const wanted = Number(params?.page);
+      page = Number.isSafeInteger(wanted) && wanted > 0 ? wanted - 1 : 0;
       render();
     },
     hide() {},
@@ -102,12 +128,17 @@ export default {
         if (panel !== "jobs") return {};
         if (!workspace) return { error: "workspace" };
         try {
-          // The binary waits up to 2 seconds for the workspace lock.
+          // Neither may have become a link to something else since the console opened this.
+          if (await realpath(workspace) !== workspace) return { error: "workspace" };
+          if (!(await lstat(binary)).isFile()) return { error: "status" };
+          // The console expects a snapshot in 5 seconds. The binary waits up to 2 of them for the
+          // workspace lock, and a scheduler that answers later than that shows the hint until
+          // the next poll. One job takes about 250 bytes, so 1 MiB holds about 4000 jobs.
           const { stdout } = await run(binary, ["--workspace", workspace, "jobs"], {
             timeout: 4000, maxBuffer: 1024 * 1024, encoding: "utf8",
           });
           const { api, mode, jobs } = JSON.parse(stdout);
-          if (api === 1 && Array.isArray(jobs)) return { mode, jobs };
+          if (api === 1 && [null, "live", "simulated"].includes(mode)) return { mode, jobs: jobs.map(row) };
         } catch {
           // Child process errors can include arguments, stderr and paths.
         }

@@ -474,7 +474,8 @@ impl Receipt {
         self.ledger_recorded = true;
     }
 
-    fn suppressed(&self) -> bool {
+    /// A request that started nothing.
+    pub(crate) fn suppressed(&self) -> bool {
         match self.process_outcome {
             Outcome::Deduplicated | Outcome::SkippedActive | Outcome::Disabled => true,
             Outcome::Interrupted => self.coalesced_into.is_some(),

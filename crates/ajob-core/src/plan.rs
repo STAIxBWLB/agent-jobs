@@ -225,6 +225,11 @@ impl Workspace {
             .collect())
     }
 
+    /// The journal holds a change, finished or not.
+    pub(crate) fn changed(&self) -> Result<bool> {
+        Ok(!self.history()?.is_empty())
+    }
+
     pub(crate) fn check_recovery(&self) -> Result<()> {
         ensure!(
             self.history()?.last().is_none_or(|c| c.applied),

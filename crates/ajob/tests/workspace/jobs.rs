@@ -92,7 +92,66 @@ fn an_interrupted_run_is_a_failure_and_a_skipped_request_is_none() {
     row["processOutcome"] = json!("interrupted");
     rows["explicit"].as_array_mut().unwrap().push(row);
     f.put(RECEIPTS, rows);
-    assert_eq!(only(&f)["failure"]["outcome"], "interrupted");
+    let failure = only(&f)["failure"].clone();
+    assert_eq!(failure["outcome"], "interrupted");
+
+    // A later request for the interrupted fire is held. It is no new failure.
+    let mut held = rows_of(&f).pop().unwrap();
+    held["coalescedInto"] = held["runId"].clone();
+    held["finishedAt"] = json!(held["finishedAt"].as_u64().unwrap() + 60);
+    push(&f, held.clone());
+    assert_eq!(only(&f)["failure"], failure);
+    f.write("ok", "");
+    f.call(&["run", "explicit"]);
+    assert_eq!(only(&f)["failure"], Value::Null);
+    push(&f, held);
+    assert_eq!(only(&f)["failure"], Value::Null);
+}
+
+fn rows_of(f: &Fixture) -> Vec<Value> {
+    f.json(RECEIPTS)["explicit"].as_array().unwrap().clone()
+}
+
+fn push(f: &Fixture, row: Value) {
+    let mut rows = f.json(RECEIPTS);
+    rows["explicit"].as_array_mut().unwrap().push(row);
+    f.put(RECEIPTS, rows);
+}
+
+#[test]
+fn declarations_are_listed_before_there_is_an_inventory() {
+    let f = switchable();
+    fs::remove_file(f.root().join(SCHEDULER)).unwrap();
+    let before = f.durable();
+    let list = f.call(&["jobs"]);
+    assert_eq!(f.durable(), before);
+    assert_eq!(list["mode"], Value::Null);
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+    let job = &list["jobs"][0];
+    assert_eq!(job["id"], "explicit");
+    assert_eq!(job["inventory"], "unregistered");
+    assert_eq!(job["failure"], Value::Null);
+    assert!(job["nextAt"].as_u64() > job["dueAt"].as_u64());
+
+    // An inventory that a change once wrote is lost, and a damaged one stays an error.
+    let refused = |f: &Fixture| f.command(&["jobs"]).output().unwrap().status.code();
+    f.write(SCHEDULER, "{");
+    assert_eq!(refused(&f), Some(1));
+    f.put(SCHEDULER, json!({"units":[]}));
+    f.apply(&["install"]);
+    fs::remove_file(f.root().join(SCHEDULER)).unwrap();
+    assert_eq!(refused(&f), Some(1));
+}
+
+#[test]
+fn a_simulated_inventory_says_which_scheduler_it_is_for() {
+    for (scheduler, other) in [("launchd", "systemd"), ("systemd", "launchd")] {
+        let f = switchable();
+        f.apply(&["--scheduler", scheduler, "install"]);
+        assert_eq!(only(&f)["inventory"], "aligned");
+        let list = f.call(&["--scheduler", other, "jobs"]);
+        assert_eq!(list["jobs"][0]["inventory"], "aligned");
+    }
 }
 
 #[test]

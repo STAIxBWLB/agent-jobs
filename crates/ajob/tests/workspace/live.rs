@@ -163,6 +163,9 @@ fn removed(f: &Fixture, plan: &Value) {
     assert!(files(plan).iter().all(|p| !p.exists()));
     assert_eq!(fs::read_dir(f.root().join("host")).unwrap().count(), 0);
     assert_eq!(f.json(JOURNAL), json!([]));
+    let list = ok(&mut cmd(f, &["jobs"]));
+    assert_eq!(list["mode"], Value::Null);
+    assert_eq!(list["jobs"][0]["inventory"], "unregistered");
 }
 
 #[cfg(target_os = "macos")]

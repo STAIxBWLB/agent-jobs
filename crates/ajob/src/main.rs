@@ -82,16 +82,17 @@ struct Adapter {
 }
 
 impl Adapter {
-    /// The workspace says whether it is live or simulated.
+    /// The workspace says whether it is live or simulated, and for which
+    /// scheduler. `simulated` decides before anything is registered.
     fn of(workspace: &Workspace, simulated: Scheduler) -> Result<Self> {
-        let backend = workspace.backend()?;
+        let (backend, live) = workspace.backend()?;
         Ok(Self {
             scheduler: match backend {
                 Some(Backend::Launchd) => Scheduler::Launchd,
                 Some(Backend::Systemd) => Scheduler::Systemd,
                 None => simulated,
             },
-            live: backend.is_some(),
+            live,
         })
     }
 
@@ -489,13 +490,13 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 .canonicalize()
                 .context("open the workspace directory")?;
             let workspace = Workspace::lock_within(&root, &root, mcp::LOCK_WAIT)?;
-            // A directory that never had ajob has no jobs, which is no error.
-            let (mode, jobs) = if root.join(".ajob").try_exists()? {
+            // Without an inventory nothing is registered, which is no error.
+            let (mode, jobs) = if let Some(jobs) = workspace.declared()? {
+                (None, jobs)
+            } else {
                 let adapter = Adapter::of(&workspace, cli.scheduler)?;
                 adapter.supported()?;
                 (Some(adapter.mode()), workspace.entries(&adapter)?)
-            } else {
-                (None, Vec::new())
             };
             print(&serde_json::json!({"api":1, "mode":mode, "jobs":jobs}))?;
             true
