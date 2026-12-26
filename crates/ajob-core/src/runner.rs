@@ -335,7 +335,15 @@ fn wait_while_publishing<T: Send>(
     wait: impl FnOnce() -> T + Send,
 ) -> (Result<()>, T) {
     std::thread::scope(|scope| {
-        let waiter = scope.spawn(wait);
+        let (start, started) = std::sync::mpsc::channel::<()>();
+        let waiter = scope.spawn(move || {
+            let _ = started.recv();
+            wait()
+        });
+        // From here on only the waiter takes the signals that stop the run.
+        #[cfg(unix)]
+        let _signals = crate::child::SignalsToWaiter::new();
+        drop(start);
         let write = publish(receipt).context("cannot publish running receipt");
         (write, waiter.join().expect("child waiter panicked"))
     })
