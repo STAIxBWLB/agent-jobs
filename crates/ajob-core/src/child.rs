@@ -202,7 +202,7 @@ pub(crate) fn with_termination(
     run: impl FnOnce() -> anyhow::Result<Receipt>,
 ) -> anyhow::Result<Receipt> {
     #[cfg(unix)]
-    if timed {
+    {
         let mut saved = Vec::new();
         let result = (|| {
             for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -216,7 +216,7 @@ pub(crate) fn with_termination(
                     // A parent that ignored SIGCHLD would have the payload
                     // reaped before the waiter can see its exit.
                     let children = sig == libc::SIGCHLD;
-                    if children != (old.sa_sigaction == libc::SIG_IGN) {
+                    if children != (old.sa_sigaction == libc::SIG_IGN) || !(children || timed) {
                         continue;
                     }
                     let mut action = std::mem::zeroed::<libc::sigaction>();
@@ -236,7 +236,8 @@ pub(crate) fn with_termination(
             run()
         })();
         // SAFETY: all waiters have joined and terminal publication was attempted.
-        // Restore dispositions between jobs so an untimed job stays untouched.
+        // Restore dispositions between jobs so an untimed job keeps the
+        // default reaction to the signals that stop a run.
         unsafe {
             for (sig, old) in saved {
                 libc::sigaction(sig, &old, std::ptr::null_mut());
@@ -247,9 +248,13 @@ pub(crate) fn with_termination(
                 libc::raise(sig);
             }
         }
-        return result;
+        result
     }
-    run()
+    #[cfg(not(unix))]
+    {
+        let _ = timed;
+        run()
+    }
 }
 
 /// Keeps the calling thread from taking the signals that stop a run, until it
@@ -368,10 +373,11 @@ fn stop(child: &mut Child) -> io::Result<()> {
     if let Err(error) = killed {
         // macOS also returns EPERM when only an exiting leader remains, even
         // before it can be reaped. A signal to that leader succeeds. Any
-        // other error is a group we did not stop.
+        // other error is a group we did not stop, and so is EPERM elsewhere.
         let leader = child.kill();
         child.wait()?;
-        if error.raw_os_error() == Some(libc::EPERM) && leader.is_ok() {
+        if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) && leader.is_ok()
+        {
             return Ok(());
         }
         return Err(error);
@@ -394,6 +400,7 @@ mod tests {
 
     #[test]
     fn payload_exiting_at_the_deadline_never_turns_into_an_error() {
+        let mut timed_out = 0;
         for _ in 0..50 {
             let mut child = Command::new("/usr/bin/true")
                 .process_group(0)
@@ -407,11 +414,15 @@ mod tests {
                 std::hint::spin_loop();
             }
             let result = wait_group(child, Instant::now(), Duration::ZERO).unwrap();
-            assert!(matches!(
-                result,
-                (Outcome::TimedOut, None) | (Outcome::Exited, Some(0))
-            ));
+            match result {
+                (Outcome::TimedOut, None) => timed_out += 1,
+                (Outcome::Exited, Some(0)) => {}
+                _ => panic!("neither a timeout nor a clean exit"),
+            }
         }
+        // Only macOS shows a leader that exits but cannot be reaped yet, and
+        // that window is what this test is about.
+        assert_eq!(timed_out > 0, cfg!(target_os = "macos"));
     }
 
     #[test]

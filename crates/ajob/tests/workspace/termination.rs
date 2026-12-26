@@ -171,7 +171,18 @@ exit 0"#,
 
 #[test]
 fn a_parent_that_ignores_sigchld_does_not_change_the_outcome() {
-    let f = fixture(false, "exit 19");
+    // An untimed program has its own wait and no other signal handling.
+    for timed in [true, false] {
+        let f = declared(false, "exit 19", "");
+        if !timed {
+            f.write(JOBS, &f.read(JOBS).replace("timeoutSeconds = 1\n", ""));
+        }
+        f.apply(INSTALL);
+        sigchld_ignored(&f);
+    }
+}
+
+fn sigchld_ignored(f: &Fixture) {
     let out = Command::new("/usr/bin/python3")
         .args([
             "-c",
