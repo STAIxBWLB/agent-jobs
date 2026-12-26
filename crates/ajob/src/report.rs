@@ -305,7 +305,10 @@ fn build(
     let width = cell_width(&format!(" ajob {name}  {mode}"));
     if columns.is_some_and(|columns| width > columns) {
         out.header("ajob", name, None);
-        out.append(&[vec![Span::role(format!("  {mode}"), Role::Hint)]]);
+        // Indent only as far as the mode itself still fits.
+        let room = columns.map_or(2, |columns| columns.saturating_sub(cell_width(&mode)));
+        let indent = " ".repeat(room.min(2));
+        out.append(&[vec![Span::role(format!("{indent}{mode}"), Role::Hint)]]);
     } else {
         out.header("ajob", name, Some(&mode));
     }
@@ -410,21 +413,25 @@ pub fn write(text: &str) -> anyhow::Result<()> {
 
 /// Do the only output of this process, and finish it.
 pub fn written(output: impl FnOnce() -> io::Result<()>) -> anyhow::Result<()> {
-    writable()
-        .and_then(|()| output())
-        .and_then(|()| stdout().flush())
-        .map_err(|why| anyhow::anyhow!("cannot write to stdout: {why}"))
+    writable()?;
+    output().and_then(|()| stdout().flush()).map_err(unwritable)
 }
 
-/// Rust drops what is written to a stdout that is open only for reading.
-fn writable() -> io::Result<()> {
+pub fn unwritable(why: io::Error) -> anyhow::Error {
+    anyhow::anyhow!("cannot write to stdout: {why}")
+}
+
+/// Rust drops what is written to a stdout that is not open for writing.
+pub fn writable() -> anyhow::Result<()> {
     // SAFETY: the call takes no pointer and only reads the flags.
-    match unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) } {
-        -1 => Err(io::Error::last_os_error()),
-        flags if flags & libc::O_ACCMODE == libc::O_RDONLY => {
-            Err(io::Error::from_raw_os_error(libc::EBADF))
-        }
-        _ => Ok(()),
+    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(unwritable(io::Error::last_os_error()));
+    }
+    // Linux has a fourth access mode that allows neither reading nor writing.
+    match flags & libc::O_ACCMODE {
+        libc::O_WRONLY | libc::O_RDWR => Ok(()),
+        _ => Err(unwritable(io::Error::from_raw_os_error(libc::EBADF))),
     }
 }
 

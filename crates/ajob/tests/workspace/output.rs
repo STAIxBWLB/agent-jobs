@@ -97,7 +97,10 @@ fn the_report_follows_color_locale_and_width() {
         &[("FORCE_COLOR", "1")]
     ));
 
-    let glyphs = |view: &str| ["▸", "✗", "→"].map(|glyph| view.contains(glyph));
+    let glyphs = |view: &str| {
+        // The path is the caller's and can hold any character.
+        ["▸", "✗", "→"].map(|glyph| view.lines().any(|l| l.trim_start().starts_with(glyph)))
+    };
     assert_eq!(glyphs(&view), [true; 3], "{view}");
     let (_, narrow) = run(&["doctor"], &[("LANG", "C"), ("COLUMNS", "80")]);
     let ascii = run(&["doctor", "--ascii"], &[]).1;
@@ -115,6 +118,10 @@ fn the_report_follows_color_locale_and_width() {
     let (_, tiny) = run(&["doctor"], &[("COLUMNS", "30")]);
     let head: Vec<_> = tiny.lines().take(2).collect();
     assert_eq!(head, [" ajob Doctor", "  launchd simulation"]);
+    for (columns, line) in [("19", " launchd simulation"), ("18", "launchd simulation")] {
+        let (_, tiny) = run(&["doctor"], &[("COLUMNS", columns)]);
+        assert_eq!(tiny.lines().nth(1), Some(line));
+    }
     let wide = run(&["doctor"], &[("COLUMNS", "32")]).1;
     let head = wide.lines().next();
     assert_eq!(head, Some(" ajob Doctor  launchd simulation"));
@@ -249,6 +256,18 @@ fn a_stdout_open_only_for_reading_is_an_error() {
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
         assert!(err.contains(": cannot write to stdout: "), "{err}");
     }
+    // Nobody would see that the replies are lost.
+    f.write(
+        "ping",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+    );
+    let open = |name| fs::File::open(f.root().join(name)).unwrap();
+    let mut server = human(&f, &["mcp"]);
+    let out = server.stdin(open("ping")).stdout(open("old"));
+    let out = out.output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("mcp: cannot write to stdout: "), "{err}");
     assert_eq!(f.read("old"), "old content");
 
     let mut open = fs::File::options();

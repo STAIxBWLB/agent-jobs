@@ -412,6 +412,33 @@ fn minimal_path_uses_home_tools_and_warns_only_for_missing_scheduler_tools() {
     assert_eq!(f.read("calls"), "admit\nsecrets\npayload\n");
 }
 
+#[test]
+fn a_run_names_the_write_that_failed_also_through_admission() {
+    for heavy in [false, true] {
+        let f = fixture(heavy, "rm .ajob/state.json; mkdir .ajob/state.json");
+        let out = f
+            .command(RUN)
+            .env_clear()
+            .env("HOME", f.root().join("home"))
+            .env("PATH", format!("{}:/bin", f.root().join("bin").display()))
+            .env("STUB_MODE", "pass")
+            .output()
+            .unwrap();
+        check_redaction(&out);
+        let error = String::from_utf8_lossy(&out.stderr);
+        let id = f.json(RECEIPTS)["explicit"][0]["runId"].clone();
+        let id = id.as_str().unwrap();
+        assert!(!out.status.success(), "heavy {heavy}: {error}");
+        for part in [
+            &format!("may not be fully stored, see receipt {id}: ")[..],
+            "state.json",
+        ] {
+            assert!(error.contains(part), "heavy {heavy}: {error}");
+        }
+        assert_eq!(error.matches(id).count(), 1, "heavy {heavy}: {error}");
+    }
+}
+
 #[path = "termination.rs"]
 mod termination;
 

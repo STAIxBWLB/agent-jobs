@@ -357,16 +357,20 @@ fn finish(
     match (running, terminal) {
         (Ok(()), Ok(())) => Ok(r),
         (Err(error), Ok(())) => Err(error.context(format!("run stopped, see receipt {id}"))),
-        (running, Err(error)) => {
-            // The admitted receipt is stored in any case.
-            let error = match running {
-                Ok(()) => error,
-                Err(first) => anyhow::anyhow!("{first:#}. {error:#}"),
-            };
-            Err(error.context(format!(
+        // The admitted receipt is stored in any case.
+        (running, terminal) => both(running, terminal)
+            .context(format!(
                 "the result may not be fully stored, see receipt {id}"
-            )))
-        }
+            ))
+            .map(|()| r),
+    }
+}
+
+/// Keep both causes when two writes fail.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}. {second:#}")),
+        (first, second) => first.and(second),
     }
 }
 

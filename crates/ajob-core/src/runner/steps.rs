@@ -207,11 +207,11 @@ impl Run<'_> {
         let row = &mut r.steps[i];
         (row.outcome, row.exit_code) = result.unwrap_or((Outcome::Failed, None));
         row.finished_at = Some((self.clock)());
-        if let Some((file, declared, input)) = state {
+        let saved = state.map_or(Ok(()), |(file, declared, input)| {
             Guard::record(self.root, &file, step, declared, row, input)
-                .context("cannot save step state")?;
-        }
-        write?;
+                .context("cannot save step state")
+        });
+        both(write, saved)?;
         Ok(None)
     }
 }
@@ -736,6 +736,16 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; read code < 
     // the last receipt published, which exists even when the run fails.
     #[cfg(unix)]
     fn fire_guarded(root: &Path, guards: &str, code: u8, at: u64) -> (Result<Receipt>, Receipt) {
+        fire_guarded_with(root, guards, code, at, |_| Ok(()))
+    }
+
+    fn fire_guarded_with(
+        root: &Path,
+        guards: &str,
+        code: u8,
+        at: u64,
+        mut publish: impl FnMut(&Receipt) -> Result<()>,
+    ) -> (Result<Receipt>, Receipt) {
         let job: Job = toml::from_str(&format!(
             r#"
 id = "pipeline"
@@ -757,7 +767,7 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; sh payload; 
             Receipt::new(&job, Source::Manual).unwrap(),
             |row| {
                 last = Some(row.clone());
-                Ok(())
+                publish(row)
             },
             || at,
         );
@@ -872,6 +882,28 @@ program = {{ command = "/bin/sh", args = ["-c", "echo ran >> calls; sh payload; 
         let (result, row) = fire_guarded(&root, &both, 0, 120);
         assert!(result?.ok() && row.steps[0].outcome == Outcome::Exited);
         assert_eq!(calls(&root), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_running_receipt_and_state_write_are_both_reported() -> Result<()> {
+        let (_temp, root, file) = workspace()?;
+        fs::write(root.join("payload"), format!("mkdir {file}\n"))?;
+        let mut published = 0;
+        let (result, row) = fire_guarded_with(&root, SKIP, 0, 100, |row| {
+            published += 1;
+            // Only the write that stores the running child fails.
+            let running = row.child.is_some() && row.finished_at.is_none();
+            ensure!(!running, "synthetic publication failure");
+            Ok(())
+        });
+        let error = format!("{:#}", result.err().unwrap());
+        for cause in ["synthetic publication failure", "cannot save step state"] {
+            assert!(error.contains(cause), "{error}");
+        }
+        assert!(row.finished_at.is_some() && row.steps[0].exit_code == Some(0));
+        assert!(published >= 3, "{published}");
         Ok(())
     }
 
