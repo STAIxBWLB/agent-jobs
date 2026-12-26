@@ -115,7 +115,7 @@ fn restore_integers(request: &mut Value, frame: &[u8]) {
         if let Some(value) = request.pointer_mut(path).filter(|value| value.is_f64())
             && let Some(number) = raw(frame, path).and_then(whole)
         {
-            *value = json!(number);
+            *value = number;
         }
     }
 }
@@ -129,22 +129,27 @@ fn raw<'a>(frame: &'a [u8], path: &str) -> Option<&'a str> {
     Some(value.get())
 }
 
-/// The exact value of a JSON number, if it is an integer in range.
-fn whole(number: &str) -> Option<i64> {
+/// The exact value of a JSON number, if it is an integer that a plain JSON
+/// number can also carry: from `i64::MIN` up to `u64::MAX`.
+fn whole(number: &str) -> Option<Value> {
     let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
     let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = format!("{integer}{fraction}");
     let kept = digits.trim_end_matches('0');
     if matches!(kept, "" | "-") {
-        return Some(0);
+        return Some(json!(0));
     }
     let dropped = (digits.len() - kept.len()) as i64;
     let scale = exponent
         .parse::<i64>()
         .ok()?
         .checked_add(dropped - fraction.len() as i64)?;
-    let power = 10_i64.checked_pow(scale.try_into().ok()?)?;
-    kept.parse::<i64>().ok()?.checked_mul(power)
+    let power = 10_i128.checked_pow(scale.try_into().ok()?)?;
+    let exact = kept.parse::<i128>().ok()?.checked_mul(power)?;
+    match u64::try_from(exact) {
+        Ok(exact) => Some(json!(exact)),
+        Err(_) => i64::try_from(exact).ok().map(Value::from),
+    }
 }
 
 /// A tool call whose arguments fit the schema.

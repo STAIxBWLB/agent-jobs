@@ -234,7 +234,8 @@ jobs:
               repository(owner:$owner, name:$name) { release(tagName:$tag) { databaseId isDraft } }
             }' --jq '.data.repository.release | if . == null then "absent" elif .isDraft then .databaseId else "published" end')
           cp "release-notes/${tag%%-*}.md" notes.md
-          echo "Linux requires glibc 2.17 or later." >> notes.md
+          # Two breaks, because the notes may end without a newline.
+          printf '\n\n%s\n' "Linux requires glibc 2.17 or later." >> notes.md
           if [[ "$SIGNED" != true ]]; then
             echo "Draft only. One or both macOS builds lack verified Developer ID signing and notarization." >> notes.md
           fi
