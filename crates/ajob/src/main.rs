@@ -1,11 +1,13 @@
 mod host;
 mod launchd;
 mod mcp;
+mod program;
 mod report;
 mod systemd;
 
 use ajob_core::{
-    Action, Backend, Job, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute, tick,
+    Action, Backend, Job, Pinned, Receipt, Renderer, Source, UNFINISHED, Unit, Workspace, execute,
+    tick,
 };
 use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
@@ -122,9 +124,35 @@ impl Renderer for Adapter {
         })
     }
     fn render(&self, root: &std::path::Path, job: Option<&Job>) -> Result<Unit> {
+        self.render_with(&program::registered()?, root, job)
+    }
+
+    fn pinned(
+        &self,
+        root: &std::path::Path,
+        job: Option<&Job>,
+        unit: &Unit,
+    ) -> Result<Option<Pinned>> {
+        for (path, version) in program::pinned(&unit.contents)? {
+            if self.render_with(&path, root, job)? == *unit {
+                let present = path.is_file();
+                return Ok(Some(Pinned { version, present }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Adapter {
+    fn render_with(
+        &self,
+        program: &std::path::Path,
+        root: &std::path::Path,
+        job: Option<&Job>,
+    ) -> Result<Unit> {
         match self.scheduler {
-            Scheduler::Launchd => launchd::render(root, job, self.live),
-            Scheduler::Systemd => systemd::render(root, job, self.live),
+            Scheduler::Launchd => launchd::render(program, root, job, self.live),
+            Scheduler::Systemd => systemd::render(program, root, job, self.live),
         }
     }
 }

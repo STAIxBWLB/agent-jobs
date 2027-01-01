@@ -7,7 +7,7 @@ use std::{
 };
 
 const MAC: bool = cfg!(target_os = "macos");
-const BACKEND: &str = if MAC { "launchd" } else { "systemd" };
+pub(super) const BACKEND: &str = if MAC { "launchd" } else { "systemd" };
 const JOURNAL: &str = ".ajob/recovery.json";
 const MANAGER: &str = r#"#!/bin/sh
 set -eu
@@ -75,7 +75,7 @@ case "$op" in
 esac
 "#;
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let f = standalone("/bin/sh");
     fs::remove_file(f.root().join(SCHEDULER)).unwrap();
     f.write(
@@ -96,7 +96,7 @@ fn fixture() -> Fixture {
     f
 }
 
-fn cmd(f: &Fixture, args: &[&str]) -> Command {
+pub(super) fn cmd(f: &Fixture, args: &[&str]) -> Command {
     let root = f.root().canonicalize().unwrap();
     let mut c = f.command(args);
     c.env_clear()
@@ -109,7 +109,7 @@ fn cmd(f: &Fixture, args: &[&str]) -> Command {
     c
 }
 
-fn live(f: &Fixture, args: &[&str]) -> Command {
+pub(super) fn live(f: &Fixture, args: &[&str]) -> Command {
     cmd(f, &[&["--live", "--scheduler", BACKEND], args].concat())
 }
 

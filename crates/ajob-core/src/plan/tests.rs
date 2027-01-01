@@ -467,6 +467,12 @@ struct MemoryHost {
     step: Cell<usize>,
     fault: Cell<usize>,
     crash: Cell<bool>,
+    // Renders as a version that names its own executable.
+    old: Cell<bool>,
+    // That executable is gone.
+    gone: Cell<bool>,
+    contents: RefCell<BTreeMap<String, String>>,
+    registered: RefCell<Vec<String>>,
 }
 
 impl Renderer for MemoryHost {
@@ -474,7 +480,19 @@ impl Renderer for MemoryHost {
         Some(self)
     }
     fn render(&self, root: &Path, job: Option<&Job>) -> Result<Unit> {
-        Simulated.render(root, job)
+        let mut unit = Simulated.render(root, job)?;
+        if self.old.get() {
+            unit.contents = "pinned".into();
+        }
+        Ok(unit)
+    }
+    fn pinned(&self, root: &Path, job: Option<&Job>, unit: &Unit) -> Result<Option<Pinned>> {
+        let mut pinned = Simulated.render(root, job)?;
+        pinned.contents = "pinned".into();
+        Ok((pinned == *unit).then(|| Pinned {
+            version: "0.5.0".into(),
+            present: !self.gone.get(),
+        }))
     }
 }
 
@@ -500,13 +518,21 @@ impl Host for MemoryHost {
         self.step()?;
         let (file, loaded) = self.units.borrow().get(&u.id).copied().unwrap_or_default();
         Ok(Observation {
-            files: BTreeMap::from([(u.label.clone().into(), file.then_some(true))]),
+            files: BTreeMap::from([(
+                u.label.clone().into(),
+                file.then(|| self.contents.borrow()[&u.id] == u.contents),
+            )]),
             active: loaded,
             enabled: loaded,
         })
     }
     fn register(&self, u: &Unit) -> Result<()> {
-        assert_eq!(self.units.borrow().contains_key("demo"), u.guard);
+        assert!(!self.units.borrow().contains_key(&u.id));
+        assert!(!u.guard || self.units.borrow().contains_key("demo"));
+        self.registered.borrow_mut().push(u.id.clone());
+        self.contents
+            .borrow_mut()
+            .insert(u.id.clone(), u.contents.clone());
         self.units.borrow_mut().insert(u.id.clone(), (true, false));
         self.step()?;
         self.units.borrow_mut().insert(u.id.clone(), (true, true));
@@ -600,6 +626,165 @@ fn live_host_failures_and_stops_at_every_step_are_recoverable() {
             }
         }
     }
+}
+
+/// A live workspace that ajob 0.5.0 registered, with a job that is not due soon.
+fn pinned_fixture() -> (tempfile::TempDir, Workspace, MemoryHost) {
+    let (tmp, ws) = live_fixture();
+    let jobs = ws.read(JOBS).unwrap().unwrap();
+    let hour = (0..24)
+        .find(|hour| {
+            let schedule: crate::Schedule =
+                serde_json::from_value(serde_json::json!({"hour": hour, "minute": 3})).unwrap();
+            schedule.fire(now() + 7200).unwrap() + 7200 < now()
+        })
+        .unwrap();
+    let jobs = jobs.replace("hour = 2", &format!("hour = {hour}"));
+    ws.write(JOBS, jobs.as_bytes()).unwrap();
+    let host = MemoryHost::default();
+    host.old.set(true);
+    confirmed(&ws, &host, Action::Install).unwrap();
+    host.old.set(false);
+    host.registered.take();
+    (tmp, ws, host)
+}
+
+fn registrations(ws: &Workspace, host: &MemoryHost) -> Vec<String> {
+    let scheduler = ws.snapshot().unwrap().scheduler;
+    let units = host.units.borrow();
+    assert_eq!(units.len(), scheduler.units.len());
+    for unit in &scheduler.units {
+        assert_eq!(units[&unit.id], (true, true));
+        assert_eq!(host.contents.borrow()[&unit.id], unit.contents);
+    }
+    scheduler.units.into_iter().map(|u| u.contents).collect()
+}
+
+#[test]
+fn a_move_replaces_every_registration_and_keeps_the_run_state() {
+    let (_tmp, ws, host) = pinned_fixture();
+    let mut states = ws.states().unwrap();
+    states.get_mut("demo").unwrap().last_success_at = Some(7);
+    ws.save(STATE, &states).unwrap();
+    let before = ws.read(STATE).unwrap();
+
+    let ids = ["demo".to_owned()];
+    let named = ws
+        .change(&host, Action::Install, &ids, None, false)
+        .unwrap();
+    assert!(named.selected.is_empty() && named.moves.is_empty());
+    assert_eq!(named.excluded["demo"], MOVE_FIRST);
+
+    let plan = ws.change(&host, Action::Install, &[], None, false).unwrap();
+    assert_eq!(plan.selected, ["demo"]);
+    assert_eq!(plan.moves.keys().collect::<Vec<_>>(), ["demo", "guard"]);
+    confirmed(&ws, &host, Action::Install).unwrap();
+    assert_eq!(*host.registered.borrow(), ["demo", "guard"]);
+    assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
+    assert_eq!(ws.read(STATE).unwrap(), before);
+    let again = ws.change(&host, Action::Install, &[], None, false).unwrap();
+    assert!(again.selected.is_empty() && again.moves.is_empty());
+
+    host.gone.set(true);
+    let error = confirmed(&ws, &host, Action::Rollback).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("asuite install ajob --version 0.5.0")
+    );
+    host.gone.set(false);
+    confirmed(&ws, &host, Action::Rollback).unwrap();
+    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+    assert_eq!(ws.read(STATE).unwrap(), before);
+    // The installation before the move can still be rolled back.
+    confirmed(&ws, &host, Action::Rollback).unwrap();
+    assert!(host.units.borrow().is_empty());
+}
+
+#[test]
+fn a_move_waits_for_runs_and_fires() {
+    let (_tmp, ws, host) = pinned_fixture();
+    let job = |fire: u64| -> Job {
+        use chrono::{TimeZone, Timelike, Utc};
+        let at = Utc.timestamp_opt(fire as i64, 0).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "id": "due", "title": "Due", "program": {"command": "x"}, "logs": {"dir": "logs"},
+            "schedule": {"cron": format!("{} {} * * *", at.minute(), at.hour()), "timeZone": "UTC"}
+        }))
+        .unwrap()
+    };
+    let minute = now() / 60 * 60;
+    assert!(check_window(&job(minute + 60), now()).is_err());
+    assert!(check_window(&job(minute), minute + 29).is_err());
+    assert!(check_window(&job(minute), minute + 31).is_ok());
+    assert!(check_window(&job(minute + 600), now()).is_ok());
+
+    let state = ws.snapshot().unwrap();
+    let job = state.jobs.get("demo").unwrap();
+    let row = crate::Receipt::new(job, crate::runner::Source::Manual).unwrap();
+    ws.save(LEDGER, &BTreeMap::from([("demo", [row])])).unwrap();
+    let error = confirmed(&ws, &host, Action::Install).unwrap_err();
+    assert!(
+        error.to_string().starts_with("Change blocked for demo."),
+        "{error}"
+    );
+    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+}
+
+#[test]
+fn a_move_can_fail_or_stop_at_every_step() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        Error,
+        Crash,
+        Write,
+    }
+    let case = |action, stop| {
+        for index in 1.. {
+            let (tmp, ws, host) = pinned_fixture();
+            if action == Action::Rollback {
+                confirmed(&ws, &host, Action::Install).unwrap();
+            }
+            host.step.set(0);
+            host.crash.set(stop == Stop::Crash);
+            if stop == Stop::Write {
+                ws.interrupt_after.set(index);
+            } else {
+                host.fault.set(index);
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                confirmed(&ws, &host, action)
+            }));
+            let finished = matches!(result, Ok(Ok(())));
+            drop(ws);
+            host.fault.set(0);
+            let ws = Workspace::lock(tmp.path()).unwrap();
+            let history = ws.history().unwrap();
+            let at = format!("{action:?} {stop:?} {index}");
+            if !finished && stop == Stop::Error && action == Action::Install {
+                // The failed move has already restored the old registrations.
+                assert_eq!(history.len(), 1, "{at}");
+            }
+            if history.len() == 2 {
+                // An interrupted move needs no old executable to recover.
+                host.gone.set(!history[1].applied);
+                confirmed(&ws, &host, Action::Rollback).unwrap();
+            }
+            assert_eq!(registrations(&ws, &host), ["pinned", "pinned"], "{at}");
+            if finished {
+                assert!(index > 4, "{at}");
+                return;
+            }
+            assert!(index < 80, "{at}");
+        }
+    };
+    std::thread::scope(|scope| {
+        for action in [Action::Install, Action::Rollback] {
+            for stop in [Stop::Error, Stop::Crash, Stop::Write] {
+                scope.spawn(move || case(action, stop));
+            }
+        }
+    });
 }
 
 #[test]

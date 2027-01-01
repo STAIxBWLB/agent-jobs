@@ -19,6 +19,14 @@ pub struct Report {
     /// a job ID. Only this tells the two apart. Not part of the JSON.
     #[serde(skip)]
     pub unfinished: bool,
+    /// The registrations that name the executable of one Suite version, by ID.
+    /// Installing without an ID moves them to the launcher.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned: BTreeMap<String, String>,
+    /// Another difference of a registration keeps the pinned ones from moving.
+    /// Not part of the JSON.
+    #[serde(skip)]
+    pub move_blocked: bool,
     /// The registered guard has drifted, which rejects every install. A plan
     /// can still create a guard that is missing. Not part of the JSON.
     #[serde(skip)]
@@ -31,6 +39,25 @@ pub struct Report {
     /// name a local path. Not part of the JSON.
     #[serde(skip)]
     pub errors: BTreeSet<String>,
+}
+
+impl Report {
+    fn pin(&mut self, id: &str, pinned: &Pinned) {
+        self.pinned.insert(id.into(), pinned.version.clone());
+        if !pinned.present {
+            self.drift.insert(id.into(), gone(&pinned.version));
+        }
+    }
+
+    /// The registration differs in more than an executable that is gone.
+    fn differs(&self, id: &str) -> bool {
+        let gone = self.pinned.get(id).map(|version| gone(version));
+        self.drift.get(id).is_some_and(|r| Some(r) != gone.as_ref())
+    }
+}
+
+fn gone(version: &str) -> String {
+    format!("its executable, ajob {version}, is gone")
 }
 
 /// Three independent facts. None of them is derived from another.
@@ -297,7 +324,10 @@ impl Workspace {
             report.unfinished = true;
             report.drift.insert("workspace".into(), UNFINISHED.into());
         }
-        if !state.guard_ok(&renderer.render(self.root(), None)?)
+        let guard = state.registration(renderer, self.root(), None)?;
+        if let Registration::Pinned(pinned) = &guard {
+            report.pin("guard", pinned);
+        } else if !guard.works()
             && (!state.scheduler.for_id("guard").is_empty()
                 || state.scheduler.units.iter().any(|u| u.owner == Owner::Ajob))
         {
@@ -306,6 +336,8 @@ impl Workspace {
                 "missing or mismatched workspace guard".into(),
             );
         }
+        // Moving the registrations replaces a guard whose executable is gone.
+        let mut movable = matches!(guard, Registration::Pinned(_));
         if let Some(host) = renderer.host() {
             for unit in &state.scheduler.units {
                 let reason = match host.observe(unit) {
@@ -322,11 +354,13 @@ impl Workspace {
                         error.to_string()
                     }
                 };
+                movable &= !unit.guard;
                 report.drift.insert(unit.id.clone(), reason);
             }
         }
-        report.guard_blocks =
-            report.drift.contains_key("guard") && !state.scheduler.for_id("guard").is_empty();
+        report.guard_blocks = report.drift.contains_key("guard")
+            && !movable
+            && !state.scheduler.for_id("guard").is_empty();
         let mut ids = state.ids();
         ids.extend(states.keys().cloned());
         let mut aligned = BTreeSet::new();
@@ -368,15 +402,21 @@ impl Workspace {
                 }
                 continue;
             }
-            let expected = match renderer.render(self.root(), Some(job)) {
-                Ok(unit) => unit,
+            let registration = match state.registration(renderer, self.root(), Some(job)) {
+                Ok(registration) => registration,
                 Err(error) => {
                     report.errors.insert(id.clone());
                     report.drift.insert(id, error.to_string());
                     continue;
                 }
             };
-            if units != [&expected] {
+            if let Registration::Pinned(pinned) = &registration {
+                report.pin(&id, pinned);
+                if !pinned.present {
+                    continue;
+                }
+            }
+            if !registration.works() {
                 if !registered
                     && let Err(reason) = state.candidate(self.root(), &id, crate::Action::Install)
                 {
@@ -419,6 +459,11 @@ impl Workspace {
             };
             report.confirmed.insert(id, status);
         }
+        report.move_blocked = state
+            .scheduler
+            .units
+            .iter()
+            .any(|u| u.owner == Owner::Ajob && report.differs(&u.id));
         // A separate pass, because the loop above stops at the first reason.
         if let Some(at) = diagnose_at {
             let mut all = BTreeMap::new();

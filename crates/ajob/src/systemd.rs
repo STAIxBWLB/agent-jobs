@@ -59,7 +59,7 @@ fn calendar(job: &Job) -> Result<String> {
     })
 }
 
-pub fn render(root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
+pub fn render(program: &Path, root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
     let id = job.map_or("guard", |j| j.id.as_str());
     let label = format!(
         "ajob-{}-{id}",
@@ -95,7 +95,7 @@ pub fn render(root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
     let live_flag = if live { " --live" } else { "" };
     let service = format!(
         "[Service]\nType=oneshot\nExecStart=:{} --workspace {} --scheduler systemd{live_flag} {action}\n",
-        argument(&std::env::current_exe()?)?,
+        argument(program)?,
         argument(root)?
     );
     let mut unit = Unit::replacement(id, label, service, job)?;

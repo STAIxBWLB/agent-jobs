@@ -1,0 +1,21 @@
+[
+  {
+    "active": true,
+    "contents": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>ai.staix.ajob.explicit.HASH</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>EXE</string>\n\t\t<string>--workspace</string>\n\t\t<string>ROOT</string>\n\t\t<string>exec</string>\n\t\t<string>explicit</string>\n\t</array>\n\t<key>WorkingDirectory</key>\n\t<string>ROOT</string>\n\t<key>StartInterval</key>\n\t<integer>60</integer>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>StartCalendarInterval</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>Hour</key>\n\t\t\t<integer>0</integer>\n\t\t\t<key>Minute</key>\n\t\t\t<integer>0</integer>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>",
+    "declarationHash": "9aaef5d31739942280142769d0a4f2de203f4b6fa935920d953f40e56fd553cd",
+    "disabled": false,
+    "guard": false,
+    "id": "explicit",
+    "label": "ai.staix.ajob.explicit.HASH",
+    "owner": "ajob"
+  },
+  {
+    "active": true,
+    "contents": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>ai.staix.ajob.guard.HASH</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>EXE</string>\n\t\t<string>--workspace</string>\n\t\t<string>ROOT</string>\n\t\t<string>tick</string>\n\t</array>\n\t<key>WorkingDirectory</key>\n\t<string>ROOT</string>\n\t<key>StartInterval</key>\n\t<integer>60</integer>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>",
+    "disabled": false,
+    "guard": true,
+    "id": "guard",
+    "label": "ai.staix.ajob.guard.HASH",
+    "owner": "ajob"
+  }
+]

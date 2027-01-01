@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -72,12 +73,13 @@ def snapshot():
     return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
-def apply(action, damaged=False):
+def apply(action, damaged=False, kept=None):
+    # `kept` holds the files that a move replaces and its rollback restores.
     before = snapshot()
     plan = json.loads(run(*cli, action).stdout)
     assert not plan["applied"] and before == snapshot(), f"{action} preview wrote files"
     if not damaged:
-        check_units(action == "rollback")
+        check_units(action == "rollback" or kept is not None)
     if action == "install":
         assert {u["id"]: u["label"] for u in plan["units"]} == labels
         for unit in plan["units"]:
@@ -89,11 +91,53 @@ def apply(action, damaged=False):
         check_units(True)
         assert all(p.read_bytes() == data for p, data in expected.items())
         created.update(labels.values())
+    elif kept is not None:
+        check_units(True)
+        assert all(p.read_bytes() == data for p, data in kept.items())
+        expected.update(kept)
     else:
         check_units(False)
         assert not (state / "scheduler.json").exists()
         expected.clear()
         created.clear()
+
+
+def package(version, receipt):
+    """A copy in a Suite home. Without its receipt it registers its own path, as 0.5.0 does."""
+    path = root / "suite/pkgs/ajob" / version / "ajob"
+    path.parent.mkdir(parents=True)
+    shutil.copy2(binary, path)
+    if receipt:
+        (path.parent / ".suite.json").write_text("{}")
+    return path
+
+
+def names(program):
+    units = [p.read_bytes() for p in expected if p.suffix != ".timer"]
+    return len(units) == 2 and all(str(program).encode() in data for data in units)
+
+
+def move():
+    old, new = package("0.5.0", False), package("9.9.9", True)
+    launcher = root / "suite/bin/ajob"
+    launcher.parent.mkdir()
+    launcher.symlink_to(new)
+    cli[0] = old
+    apply("install")
+    assert names(old)
+    kept = dict(expected)
+    cli[0] = new
+    apply("install", kept=kept)
+    assert names(launcher)
+    apply("rollback", kept=kept)
+    assert names(old)
+    apply("install", kept=kept)
+    # The moved timer fires through the launcher.
+    calendar()
+    apply("rollback", kept=kept)
+    cli[0] = old
+    apply("rollback")
+    cli[0] = binary
 
 
 def calendar():
@@ -102,6 +146,8 @@ def calendar():
     while time.monotonic() < deadline:
         if receipts.exists():
             rows = json.loads(receipts.read_text()).get("probe", [])
+            # An earlier case may have left its own run.
+            rows = [r for r in rows if r["scheduledFireAt"] == due]
             if rows and rows[-1]["ledgerRecorded"]:
                 row, = rows
                 assert row["source"] == "calendar" and row["scheduledFireAt"] == due, row
@@ -203,8 +249,8 @@ with tempfile.TemporaryDirectory() as tmp:
         signal.signal(sig, interrupted)
     try:
         cases = [("plist",)] if mac else [("timer",), ("service",), ("timer", "service")]
-        for missing in [(), *cases]:
-            due = (int(time.time()) // 60 + 3) * 60
+        for missing in [(), "move", *cases]:
+            due = (int(time.time()) // 60 + (4 if missing == "move" else 3)) * 60
             local = time.localtime(due)
             (state / "jobs.toml").write_text(f'''schema = 2
 [[jobs]]
@@ -215,6 +261,11 @@ schedule = {{hour = {local.tm_hour}, minute = {local.tm_min}}}
 logs = {{dir = "logs"}}
 ''')
             check_units(False)
+            (root / "marker").unlink(missing_ok=True)
+            if missing == "move":
+                move()
+                print(backend, "passed move", flush=True)
+                continue
             apply("install")
             if missing:
                 recover(missing)

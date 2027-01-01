@@ -70,6 +70,38 @@ pub trait Renderer {
     }
 
     fn render(&self, root: &Path, job: Option<&Job>) -> Result<Unit>;
+
+    /// Set when `unit` is exactly what this version renders, except that it
+    /// names the executable of one Suite version instead of the launcher.
+    fn pinned(&self, _root: &Path, _job: Option<&Job>, _unit: &Unit) -> Result<Option<Pinned>> {
+        Ok(None)
+    }
+}
+
+/// The Suite version whose executable a registration made by ajob 0.4.0 or
+/// 0.5.0 names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinned {
+    pub version: String,
+    /// The executable still exists.
+    pub present: bool,
+}
+
+pub(crate) enum Registration {
+    Current,
+    Pinned(Pinned),
+    Differs,
+}
+
+impl Registration {
+    /// The registration runs this job as this version would.
+    pub(crate) fn works(&self) -> bool {
+        match self {
+            Self::Current => true,
+            Self::Pinned(pinned) => pinned.present,
+            Self::Differs => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +196,13 @@ impl Scheduler {
 
     pub(crate) fn for_id(&self, id: &str) -> Vec<&Unit> {
         self.units.iter().filter(|u| u.id == id).collect()
+    }
+
+    /// The registration that `unit` takes the place of, under the same label.
+    pub(crate) fn replaced(&self, unit: &Unit) -> Option<&Unit> {
+        self.units
+            .iter()
+            .find(|u| u.owner == Owner::Ajob && u.label == unit.label && *u != unit)
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -340,8 +379,31 @@ impl Snapshot {
         None
     }
 
-    pub fn guard_ok(&self, expected: &Unit) -> bool {
-        self.scheduler.for_id("guard") == [expected]
+    /// The declaration of a unit. None for the guard and for an undeclared job.
+    pub(crate) fn job_of(&self, unit: &Unit) -> Option<&Job> {
+        self.jobs.get(&unit.id).filter(|_| !unit.guard)
+    }
+
+    /// How the registration of one job, or of the guard, compares with the one
+    /// this version renders.
+    pub(crate) fn registration(
+        &self,
+        renderer: &impl Renderer,
+        root: &Path,
+        job: Option<&Job>,
+    ) -> Result<Registration> {
+        let units = self
+            .scheduler
+            .for_id(job.map_or("guard", |job| job.id.as_str()));
+        if units == [&renderer.render(root, job)?] {
+            return Ok(Registration::Current);
+        }
+        let [unit] = units[..] else {
+            return Ok(Registration::Differs);
+        };
+        Ok(renderer
+            .pinned(root, job, unit)?
+            .map_or(Registration::Differs, Registration::Pinned))
     }
 }
 

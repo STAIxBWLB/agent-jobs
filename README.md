@@ -112,7 +112,7 @@ ajob --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server and, after 0.4.0, the console panel. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the registration of the panel are separate work in Agent Suite.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) lists `ajob` as an opt-in release tool: once an Agent Suite release ships that catalog, `asuite install ajob` installs the latest `ajob` release at or above the catalog pin, and `asuite install ajob --version <version>` installs an exact one. `asuite install --all` leaves it out. Installation never runs a job or registers a timer. Releases up to 0.3.0 have no manifest and are installed as a binary only. Later releases answer `ajob manifest --json`, which names the MCP server and, after 0.4.0, the console panel. Suite 0.1.44 registers it only on a named `asuite sync --tools ajob`; the default sync leaves it out. That registration cannot name a workspace yet, so the server takes the directory the host starts it in. A workspace setting and the registration of the panel are separate work in Agent Suite. Timers follow a Suite update as described in [Update a Suite installation](#update-a-suite-installation).
 
 ### Cut a release
 
@@ -123,11 +123,11 @@ The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/cat
 
 ## Register user timers
 
-Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler inventory for the first live installation. An existing inventory with no `backend` is simulated. There is no conversion between modes. Keep the executable and workspace at stable paths.
+Use a workspace with explicit jobs in `.ajob/jobs.toml` and no scheduler inventory for the first live installation. An existing inventory with no `backend` is simulated. There is no conversion between modes. Keep the executable and workspace at stable paths. An `ajob` that Agent Suite installed registers the Suite launcher, `<suite home>/bin/ajob`. Any other `ajob` registers its own path.
 
 1. On macOS preview with `ajob --workspace "$workspace" --live --scheduler launchd install`. On Linux use `--scheduler systemd`. Use `--id` to restrict the selection. `start` follows the same procedure.
 2. Check the units, file paths, observed registrations, warnings and exclusions. The preview queries the manager without changing it. To register the jobs, repeat the command with `--confirm` followed by its fingerprint. A changed observation requires a fresh preview. A job may start immediately after confirmation.
-3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift (see [Read the report](#read-the-report)). Both check files, loaded state and the installed executable path. Moving the binary causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
+3. With the same workspace, `--live` and scheduler, use `status` or `doctor` to inspect drift (see [Read the report](#read-the-report)). Both check files, loaded state and the registered executable path. Moving that executable causes drift. Replacing it in place preserves the registration. A healthy job needs a successful latest execution from the calendar or recovery guard. A manual run alone cannot establish health.
 4. Preview `rollback` with the same flags and confirm its fingerprint to remove the most recent installation. Roll back stacked changes in reverse order. Active and uncertain runs must be reconciled first.
 
 If a registered unit loses its file, rollback cannot verify ownership. Check that the label belongs to this workspace before running the exact command printed by the refusal. On macOS it boots out that label. On Linux it disables the timer or, if the timer file is gone, removes its matching wants link, stops the timer if active and reloads the user manager. Wait for removal, then preview `rollback` again and confirm the new fingerprint. A foreign file or link still blocks removal.
@@ -137,6 +137,21 @@ The manager must be in an absolute directory on `PATH`. ajob skips relative and 
 Keep `.ajob/recovery.json` private and intact. ajob journals registrations before modifying the host, installs the guard last and publishes the inventory after checking loaded state. Early invocations wait for the workspace lock. If automatic removal fails, new runs and changes stay blocked. Resolve the reported manager or ownership problem and preview `rollback` again. Preserve foreign files and symlinks for inspection. Use the original home and configuration paths during recovery.
 
 Live mode excludes Maru imports, external registrations and simulation-only health or failure injection. Pull requests and `scripts/check.sh` use fake managers and temporary homes. Only a manual dispatch of `ci.yml` with `live` selected runs `scripts/live-check.sh` on disposable GitHub-hosted runners. It checks a real calendar fire, health, rollback and missing-file recovery. The Ubuntu workflow enables lingering for that runner only.
+
+### Update a Suite installation
+
+Timers that name the Suite launcher run the version that is current when they fire. After `asuite update ajob` there is nothing to register again. A run keeps the version it started with until it ends. If the launcher is missing, commands that compare or create registrations stop and name its path. Repair the Suite installation first.
+
+ajob 0.4.0 and 0.5.0 registered the path of their own version, such as `<suite home>/pkgs/ajob/0.5.0/ajob`. A later version treats such a registration as matching while that file exists, and the jobs keep running on the old version. `doctor` shows one warning with the command that moves them, or says that other failed registrations must be settled first:
+
+1. Preview `install` without `--id`. `moves` names each registration and the version it runs now. Other installs, starts and imports wait until the move is done. The move itself waits until every other difference that `doctor` reports for an ajob registration is settled.
+2. Confirm the fingerprint. ajob removes and registers each job in turn, then the guard. Run state and evidence stay as they are. If a step fails, the earlier registrations are restored. If ajob itself is stopped, runs are blocked and `doctor` prints `rollback`, which restores them.
+3. The move is refused while a run is open, and when a job fired less than 30 seconds ago or fires within 60 seconds. Retry it later. A job that fires every minute never has such a gap: roll it back with the version that installed it and install it again. A `repeat` job with `runAtLoad` starts once when it is registered again, and the preview warns about it. Rolling back a move checks the same conditions once, when it starts. It cannot stop halfway, so a rollback that takes longer than 60 seconds can miss a fire.
+4. Restart `ajob mcp` servers that still run an older version. They report the launcher as drift.
+
+Move the registrations before the next update. `asuite gc` keeps the current and the previous version and does not look at timers, so a second update lets it remove the version they name. Those jobs then no longer run, and `doctor` reports them as failed with the same command.
+
+To return to an older release, first preview and confirm `rollback` with the newer one, then change the version. Versions up to 0.5.0 report registrations of the launcher as drift. The rollback of a move restores registrations that name the old version, so it is refused if that version is gone. The refusal names the `asuite install` command that brings it back.
 
 ## Read the report
 
@@ -172,7 +187,7 @@ ajob --workspace /absolute/workspace mcp
 - No tool changes the workspace or a registration, or starts a job. A live `ajob_status` queries the host scheduler.
 - Results leave out environment values, secret references, command lines and log text. An error the host reports for a registration is replaced by the `ajob doctor` command that shows it.
 - The workspace is locked only while a call reads it. When another ajob process holds it for more than 2 seconds, the call reports a busy workspace. Retry it later. Calls run one after another, and the 2 seconds count from the start of each one.
-- Start the server from the same `ajob` path that installed the timers. A registration names that path, so a server at another path reports it as drift.
+- Start the server from the same `ajob` that installed the timers. A registration names its path, or the Suite launcher for a Suite installation, so a server from another installation reports it as drift.
 - Name the workspace directory itself. A link to it is refused at the start, but a parent directory may be a link.
 - If the workspace directory is moved or replaced, by a link or by another directory, calls are refused until the original is back or the server is restarted. A call that is already running reads only the original directory. This does not cover another process of the same user that swaps `.ajob` or `.maru` inside the workspace during a call.
 - Arguments that do not fit the input schema come back as a tool result with `isError`. Malformed requests and unknown tools are JSON-RPC errors.
@@ -259,7 +274,7 @@ ajob --workspace /absolute/workspace jobs
 - `failure` is the latest run that ended, scheduled or manual, when it did not succeed. An interrupted run counts. A run in progress and a request that started nothing do not, so a failure stays until a run succeeds. An attempt that ended before the program was launched, for example because `dot` is missing or a cooldown is active, started nothing. When it was the due fire, `outcome` and `verification` show it. A newer Maru success that an import brings counts too. It is `null` for a job that is disabled, retired or not registered by ajob.
 - A job that waits for import from another owner is not listed. Without a scheduler inventory, which is the state before the first live installation and after its rollback, every declared job is `unregistered` and the mode is `null`. The same holds for a directory without `.ajob`, which has no jobs.
 - The mode and the scheduler come from the workspace, so `--live` is refused and `--scheduler` changes nothing once a job is registered. When another ajob process holds the workspace for more than 2 seconds, the command fails with exit code 1. An error is a fixed sentence too; `ajob doctor` gives the reason. Releases up to 0.4.0 do not have the command and exit 2.
-- Run it from the same `ajob` path that installed the timers. A registration names that path, so another path reports it as drift.
+- Run it from the same `ajob` that installed the timers. A registration names its path, or the Suite launcher for a Suite installation, so another installation reports it as drift.
 
 The console panel in `console/plugin.ts` shows this list for the workspace that Agent Console passes to it, and changes nothing. The route `/#/local/ajob/jobs?id=<job>` opens it at one job. A link can add `workspaceId=<SHA-256 of the workspace path in hex>`: a console that runs with another workspace then shows the hint and no job. Without a workspace, or when the command fails, it shows a fixed hint.
 
