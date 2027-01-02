@@ -460,6 +460,9 @@ impl Workspace {
                     history.last_mut().unwrap().applied = true;
                     self.save(RECOVERY, &history)?;
                     // This write counts too. A fire can wait for the lock until here.
+                    // ponytail: a stop during this write can leave a late move
+                    // complete. Its registrations are whole, and a write cannot
+                    // record its own end. Nothing to upgrade unless that changes.
                     in_time()
                 });
             if let Err(error) = activation {
