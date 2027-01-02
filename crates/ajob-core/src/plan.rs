@@ -464,11 +464,22 @@ impl Workspace {
             let change = state.prepare(&plan, agent, self.read(STATE)?)?;
             history.push(change);
             self.save(RECOVERY, &history)?;
+            let in_time = || match plan.moves.is_empty() {
+                true => Ok(()),
+                false => check_time(since),
+            };
             let activation = self
                 .activate(&state, &mut history, renderer.host(), since)
                 .and_then(|()| {
+                    // A late move is never marked as complete, in case ajob stops here.
+                    in_time()?;
                     history.last_mut().unwrap().applied = true;
-                    self.save(RECOVERY, &history)
+                    self.save(RECOVERY, &history)?;
+                    // This write counts too. A fire can wait for the lock until here.
+                    // ponytail: a stop during this write can leave a late move
+                    // complete. Its registrations are whole, and a write cannot
+                    // record its own end. Nothing to upgrade unless that changes.
+                    in_time()
                 });
             if let Err(error) = activation {
                 self.rollback(&mut history, renderer.host())
@@ -894,9 +905,6 @@ impl Workspace {
                     "{} was not loaded",
                     unit.label
                 );
-            }
-            if !history[i].live.as_ref().unwrap().replaced.is_empty() {
-                check_time(since)?;
             }
         }
         let change = history.last().unwrap();

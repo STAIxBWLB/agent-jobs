@@ -404,14 +404,16 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
     let change = |action, selection: Selection| {
         // An error after the change would look like a change that failed.
         report::writable()?;
-        let workspace = Workspace::lock(&root)?;
-        print(&workspace.change(
+        // Timers wait for the workspace, so no command holds it while it writes
+        // to a reader that may have stopped.
+        let plan = Workspace::lock(&root)?.change(
             &adapter,
             action,
             &selection.ids,
             selection.confirm.as_deref(),
             agent,
-        )?)
+        )?;
+        print(&plan)
     };
     let ok = match cli.command {
         Command::Install(s) => {
@@ -463,7 +465,9 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
         Command::Next { id, after, count } => {
             let workspace = Workspace::lock(&root)?;
             workspace.check_mode(&adapter)?;
-            print(&workspace.next_runs(&id, after, count.into())?)?;
+            let runs = workspace.next_runs(&id, after, count.into())?;
+            drop(workspace);
+            print(&runs)?;
             true
         }
         Command::Supervise { id } => {
@@ -511,6 +515,7 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
                 }
                 report => report?,
             };
+            drop(workspace);
             if cli.json {
                 print(&report)?;
             } else {
