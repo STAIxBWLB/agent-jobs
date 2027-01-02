@@ -204,18 +204,48 @@ fn standing<'a>(
 
 /// Refuse to replace the registration of this job while that could lose a fire.
 /// A run that fired after `since` may still wait for the workspace lock that
-/// this change holds.
+/// this change holds. `check_time` ends a move before any later fire.
 // ponytail: a rollback, also one after a failure, checks at most when it starts.
 // If it ends more than FIRES after the change began, it can lose a fire. Shorten
 // the lock if workspaces get that many jobs. The recovery of a fire that was
 // missed before is not protected: the next fire can come before a new guard.
 fn check_window(job: &Job, since: u64) -> Result<()> {
+    // ponytail: assumes that the scheduler uses the time zone of the system. Ask
+    // the scheduler if one is found that does not.
+    ensure!(
+        job.schedule.time_zone.is_some()
+            || std::env::var_os("TZ")
+                .is_none_or(|tz| names_zone(&tz, std::fs::read_link("/etc/localtime").ok())),
+        "{} has no timeZone, and TZ is not known to be the time zone of this system, so its timer may fire at other times than ajob computes. Retry without TZ.",
+        job.id
+    );
     ensure!(
         job.schedule
             .fire(now() + FIRES)
             .is_none_or(|fire| fire + FIRED < since),
         "{} fired less than {FIRED} seconds ago or fires within {FIRES} seconds. Retry later.",
         job.id
+    );
+    Ok(())
+}
+
+/// Whether `tz` is the name of the zone that the system links to.
+fn names_zone(tz: &std::ffi::OsStr, link: Option<std::path::PathBuf>) -> bool {
+    let (Some(tz), Some(link)) = (
+        tz.to_str(),
+        link.as_deref().and_then(std::path::Path::to_str),
+    ) else {
+        return false;
+    };
+    link.split_once("/zoneinfo/")
+        .is_some_and(|(_, name)| name == tz.trim_start_matches(':'))
+}
+
+/// Stop a move that takes so long that a fire could come due under its lock.
+fn check_time(since: u64) -> Result<()> {
+    ensure!(
+        now() < since + FIRES,
+        "the move took more than {FIRES} seconds. Retry later. If it never fits, roll the jobs back with the ajob version that installed them and install them again."
     );
     Ok(())
 }
@@ -491,7 +521,8 @@ impl Workspace {
                 let original = change.original()?;
                 let after: Scheduler = serde_json::from_str(&change.after)?;
                 for old in after.units.iter().filter_map(|u| original.replaced(u)) {
-                    if let Some(job) = state.job_of(old) {
+                    // A live rollback names only what it registers again, below.
+                    if let Some(job) = state.job_of(old).filter(|_| host.is_none()) {
                         plan.warn_restart(job);
                     }
                     let pinned = renderer.pinned(self.root(), state.job_of(old), old)?;
@@ -532,6 +563,10 @@ impl Workspace {
                         let observed = live.inspect(host, &unit)?;
                         let (standing, found) = standing(host, &unit, old)?;
                         found.check_removal(standing, host)?;
+                        let restored = old == Some(standing) && found.loaded();
+                        if let Some(job) = job.filter(|_| old.is_some() && !restored) {
+                            plan.warn_restart(job);
+                        }
                         plan.registrations.insert(unit.label, observed);
                     }
                     plan.retire
@@ -824,8 +859,8 @@ impl Workspace {
                     None => observed.absent(),
                 };
                 ensure!(ready, "registration changed for {}", unit.label);
-                if let Some(job) = old.and_then(|old| state.job_of(old)) {
-                    check_window(job, since)?;
+                if old.is_some() {
+                    check_time(since)?;
                 }
                 live.attempted = index + 1;
                 self.save(RECOVERY, &history)?;
@@ -843,6 +878,9 @@ impl Workspace {
                     "{} was not loaded",
                     unit.label
                 );
+            }
+            if !history[i].live.as_ref().unwrap().replaced.is_empty() {
+                check_time(since)?;
             }
         }
         let change = history.last().unwrap();

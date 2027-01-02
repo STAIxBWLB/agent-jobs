@@ -146,7 +146,7 @@ ajob 0.4.0 and 0.5.0 registered the path of their own version, such as `<suite h
 
 1. Preview `install` without `--id`. `moves` names each registration and the version it runs now. Other installs, starts and imports wait until the move is done. The move itself waits until every other difference that `doctor` reports for an ajob registration is settled.
 2. Confirm the fingerprint. ajob removes and registers each job in turn, then the guard. Run state and evidence stay as they are. If a step fails, the earlier registrations are restored. If ajob itself is stopped, runs are blocked and `doctor` prints `rollback`, which restores them.
-3. The move is refused while a run is open, and when a job has a calendar fire in the last 30 seconds or the next 60. Retry it later. A job that fires every minute never has such a gap: roll it back with the version that installed it and install it again. If a run was interrupted and its processes are gone, run that job once to settle it. Rolling back a move makes the same checks once, when it starts, because it cannot stop halfway.
+3. The move is refused while a run is open, and when a job has a calendar fire in the last 30 seconds or the next 60. It also has to finish within 60 seconds, or the earlier registrations are restored. Retry it later. A job that fires every minute never has such a gap, and very many jobs may not fit in 60 seconds: roll the jobs back with the version that installed them and install them again. The timer of a job without `timeZone` does not follow `TZ`. If `TZ` is set to anything but the zone that `/etc/localtime` links to, the move is refused. Retry with `env -u TZ`. If a run was interrupted and its processes are gone, run that job once to settle it. Rolling back a move makes the same checks once, when it starts, and has no time limit, because it cannot stop halfway.
 4. Restart `ajob mcp` servers that still run an older version. They report the launcher as drift.
 
 Registering a job again has effects that the preview of a move and of its rollback warns about:
@@ -155,7 +155,7 @@ Registering a job again has effects that the preview of a move and of its rollba
 - A `missedFire` job with `runAtLoad` starts only if its last fire is not covered, but then without waiting for its recovery interval.
 - The recovery interval of any other `repeat` job also starts from zero, so its next interval start comes up to one interval later. Calendar fires are not affected.
 
-Timers wait while a move or its rollback runs. A rollback, including the one after a failed move, cannot stop halfway. If it ends more than 60 seconds after the change began, it can miss a calendar fire.
+Timers wait while a move or its rollback runs. A rollback, including the one after a failed move, cannot stop halfway. If it ends more than 60 seconds after the change began, it can miss a calendar fire. This applies whenever a move runs out of its 60 seconds, because restoring the earlier registrations comes after that.
 
 The recovery of a fire that was missed before the move is not protected. A new guard starts counting its 60 seconds again and runs due jobs one after another, so the recovery can come later. If the next fire of the job comes first, the missed fire is not recovered. This mostly concerns `missedFire` jobs that fire every few minutes.
 

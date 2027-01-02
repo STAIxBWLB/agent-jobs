@@ -284,17 +284,29 @@ fn a_missing_launcher_stops_a_registration() {
 
 #[test]
 fn live_registrations_move_and_roll_back_before_the_release() {
-    use std::time::{SystemTime, UNIX_EPOCH};
     let f = fixture();
     // About twelve hours from now, so that no fire is near.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let hour = (now.as_secs() / 3600 + 12) % 24;
+    let hour = Command::new("date")
+        .arg("+%H")
+        .env_remove("TZ")
+        .output()
+        .unwrap();
+    let hour: u8 = String::from_utf8(hour.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let hour = (hour + 12) % 24;
     let jobs = f.read(JOBS);
     f.write(JOBS, &jobs.replace("hour = 0", &format!("hour = {hour}")));
     let suite = Suite::new(&f);
     let old = suite.install("0.5.0", false);
     let new = suite.install("9.9.9", true);
-    let by = |exe: &Path, args: &[&str]| with(exe, &live(&f, args));
+    let by = |exe: &Path, args: &[&str]| {
+        let mut c = with(exe, &live(&f, args));
+        c.env_remove("TZ");
+        c
+    };
 
     apply(|args| by(&old, args), "install");
     assert!(names(&f, &old));
@@ -303,6 +315,12 @@ fn live_registrations_move_and_roll_back_before_the_release() {
     let status = ok(by(&new, &["status"]));
     assert_eq!(status["drift"], json!({}));
     assert_eq!(status["pinned"].as_object().unwrap().len(), 2);
+
+    // The timer does not follow the time zone of this command.
+    let mut elsewhere = by(&new, &["install"]);
+    elsewhere.env("TZ", "Pacific/Kiritimati");
+    let error = reject(elsewhere);
+    assert!(error.contains("Retry without TZ"), "{error}");
 
     // The manager refuses the new guard, and then also the old one.
     f.write("fail", "");

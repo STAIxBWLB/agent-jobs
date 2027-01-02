@@ -475,6 +475,8 @@ struct MemoryHost {
     registered: RefCell<Vec<String>>,
     // Cannot recognize what another version registered.
     standalone: Cell<bool>,
+    // Removing this registration takes a minute.
+    slow: Cell<&'static str>,
 }
 
 impl Renderer for MemoryHost {
@@ -547,6 +549,10 @@ impl Host for MemoryHost {
         self.units.borrow_mut().entry(u.id.clone()).or_default().1 = false;
         self.step()?;
         self.units.borrow_mut().remove(&u.id);
+        if u.id == self.slow.get() {
+            self.slow.take();
+            crate::runner::AHEAD.set(crate::runner::AHEAD.get() + 60);
+        }
         self.step()
     }
 }
@@ -860,36 +866,107 @@ fn a_move_names_what_a_new_registration_restarts() {
 }
 
 #[test]
-fn every_preview_that_registers_again_names_the_restart() {
-    let (_tmp, ws, host) =
-        pinned_with(|jobs| jobs.replace("minute = 3", "minute = 3, runAtLoad = true"));
-    let warned = |action| {
-        let plan = ws.change(&host, action, &[], None, false).unwrap();
-        plan.warnings["demo"]
-            .iter()
-            .filter(|w| w.contains("registered again"))
-            .count()
-    };
-    assert_eq!(warned(Action::Install), 1);
-    confirmed(&ws, &host, Action::Install).unwrap();
-    assert_eq!(warned(Action::Rollback), 1);
-    confirmed(&ws, &host, Action::Rollback).unwrap();
+fn only_the_zone_of_the_system_is_trusted() {
+    let same = |tz: &str, link: Option<&str>| names_zone(tz.as_ref(), link.map(Into::into));
+    let seoul = Some("/var/db/timezone/zoneinfo/Asia/Seoul");
+    assert!(same("Asia/Seoul", seoul));
+    assert!(same(
+        ":Asia/Seoul",
+        Some("../usr/share/zoneinfo/Asia/Seoul")
+    ));
+    assert!(!same("UTC", seoul));
+    assert!(!same("Seoul", seoul));
+    assert!(!same("", seoul));
+    assert!(!same("Asia/Seoul", None));
+}
 
-    host.registered.take();
-    host.step.set(0);
-    host.crash.set(true);
-    host.fault.set(16);
-    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        confirmed(&ws, &host, Action::Install)
-    }));
-    assert!(stopped.is_err());
-    assert_eq!(*host.registered.borrow(), ["demo"]);
-    host.fault.set(0);
-    // An ajob outside the Suite can recover the move, with the same warning.
-    host.standalone.set(true);
-    assert_eq!(warned(Action::Rollback), 1);
-    confirmed(&ws, &host, Action::Rollback).unwrap();
-    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+#[test]
+fn a_move_that_takes_too_long_is_undone() {
+    // The guard comes last, so its turn tests the check after the last one.
+    for (slow, registered) in [
+        ("demo", vec!["demo", "demo"]),
+        ("guard", vec!["demo", "guard", "guard", "demo"]),
+    ] {
+        let (_tmp, ws, host) = pinned_fixture();
+        host.slow.set(slow);
+        let error = confirmed(&ws, &host, Action::Install).unwrap_err();
+        crate::runner::AHEAD.set(0);
+        assert!(
+            format!("{error:#}").contains("more than 60 seconds"),
+            "{error:#}"
+        );
+        assert_eq!(*host.registered.borrow(), registered);
+        assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+        // A completed move is rolled back however long that takes.
+        confirmed(&ws, &host, Action::Install).unwrap();
+        host.slow.set(slow);
+        confirmed(&ws, &host, Action::Rollback).unwrap();
+        crate::runner::AHEAD.set(0);
+        assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+    }
+}
+
+#[test]
+fn every_preview_names_the_jobs_that_it_registers_again() {
+    let (_tmp, ws, host) = pinned_with(|jobs| {
+        let jobs = jobs.replace("minute = 3", "minute = 3, runAtLoad = true");
+        let second = jobs.replace("schema = 2", "").replace("demo", "later");
+        format!("{jobs}{second}")
+    });
+    // What a preview warns about has to be what the change then registers.
+    let compare = |action, at: &str| {
+        let plan = ws.change(&host, action, &[], None, false).unwrap();
+        let warned: Vec<_> = plan
+            .warnings
+            .iter()
+            .filter(|(_, all)| all.iter().any(|w| w.contains("registered again")))
+            .map(|(id, _)| id.clone())
+            .collect();
+        host.registered.take();
+        confirmed(&ws, &host, action).unwrap();
+        let mut registered = host.registered.take();
+        registered.retain(|id| id != "guard");
+        registered.sort();
+        assert_eq!(warned, registered, "{at}");
+        warned.len()
+    };
+    assert_eq!(compare(Action::Install, "move"), 2);
+    assert_eq!(compare(Action::Rollback, "rollback"), 2);
+
+    let mut counts = std::collections::BTreeSet::new();
+    // Stop at each host call, then after each write.
+    for write in [false, true] {
+        for index in 1.. {
+            let plan = ws.change(&host, Action::Install, &[], None, false).unwrap();
+            host.step.set(0);
+            host.crash.set(true);
+            if write {
+                ws.interrupt_after.set(index);
+            } else {
+                host.fault.set(index);
+            }
+            let confirm = Some(plan.fingerprint.as_str());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ws.change(&host, Action::Install, &[], confirm, false)
+            }));
+            host.fault.set(0);
+            ws.interrupt_after.set(0);
+            let history = ws.history().unwrap();
+            if history.len() == 2 {
+                // An ajob outside the Suite can recover the move, with the same warnings.
+                host.standalone.set(!history[1].applied && index % 2 == 0);
+                let at = format!("write {write}, stop {index}");
+                counts.insert(compare(Action::Rollback, &at));
+                host.standalone.set(false);
+            }
+            assert_eq!(registrations(&ws, &host), ["pinned"; 3]);
+            if result.is_ok() {
+                break;
+            }
+            assert!(index < 80);
+        }
+    }
+    assert_eq!(counts, std::collections::BTreeSet::from([0, 1, 2]));
 }
 
 #[test]

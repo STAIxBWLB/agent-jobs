@@ -67,11 +67,20 @@ impl RunState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Seconds by which a test moves the clock of its thread forward.
+    pub(crate) static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn now() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_secs();
+    #[cfg(test)]
+    let now = now + AHEAD.get();
+    now
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
