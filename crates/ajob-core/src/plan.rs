@@ -666,7 +666,7 @@ impl Workspace {
         let states = self.states()?;
         for unit in &state.scheduler.units {
             let job = state.job_of(unit).filter(|_| unit.owner == Owner::Ajob);
-            if let Some(job) = job.filter(|job| state.hold(job).is_none()) {
+            if let Some(job) = job {
                 let run = states.get(&job.id).cloned().unwrap_or_default();
                 check_missed(job, &run, now())?;
             }

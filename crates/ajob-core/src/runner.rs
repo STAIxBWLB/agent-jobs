@@ -66,11 +66,9 @@ impl RunState {
         let settled = self.covers(fire)
             || self.last_deferred_fire_at == Some(fire)
             || (job.steps.is_some() && self.last_step_fire_at == Some(fire));
-        (!settled).then(|| {
-            self.last_run_at.map_or(0, |last| {
-                last.saturating_add(job.schedule.recovery_interval_seconds)
-            })
-        })
+        let interval = job.schedule.recovery_interval_seconds;
+        let last = self.last_run_at.filter(|_| interval > 0);
+        (!settled).then(|| last.map_or(0, |last| last.saturating_add(interval)))
     }
 
     pub fn covers(&self, fire: u64) -> bool {
