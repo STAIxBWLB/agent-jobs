@@ -237,6 +237,33 @@ fn output_that_cannot_be_written_is_an_error() {
     }
 }
 
+#[test]
+fn a_change_whose_result_cannot_be_written_says_that_it_is_applied() {
+    let f = standalone("/usr/bin/true");
+    let applied = "the change is applied, do not repeat it: cannot write to stdout: ";
+    for action in ["install", "rollback"] {
+        let before = f.read(SCHEDULER);
+        // A preview changes nothing, so it does not say so.
+        let out = human(&f, &[action]).stdout(closed()).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(": cannot write to stdout: "), "{err}");
+        assert!(!err.contains("applied"), "{err}");
+        assert_eq!(f.read(SCHEDULER), before);
+
+        let plan = f.call(&[action]);
+        let fingerprint = plan["fingerprint"].as_str().unwrap();
+        let out = human(&f, &[action, "--confirm", fingerprint])
+            .stdout(closed())
+            .output()
+            .unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(&format!("ajob: {action}: {applied}")), "{err}");
+        assert_ne!(f.read(SCHEDULER), before);
+    }
+}
+
 /// A pipe that is full, so that the next write to it waits for its reader.
 fn full() -> (std::io::PipeReader, std::io::PipeWriter) {
     use std::{io::Write, os::fd::AsRawFd};

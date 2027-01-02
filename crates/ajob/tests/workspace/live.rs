@@ -341,7 +341,7 @@ fn installation_health_drift_and_removal() {
         "healthy"
     );
     let moved = f.root().join("moved");
-    fs::copy(AJOB, &moved).unwrap();
+    copy_ajob(&moved);
     let original = live(&f, &["status"]);
     let report = ok(Command::new(&moved)
         .env_clear()

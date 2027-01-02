@@ -413,7 +413,13 @@ fn run(cli: Cli, root: PathBuf) -> Result<ExitCode> {
             selection.confirm.as_deref(),
             agent,
         )?;
-        print(&plan)
+        match print(&plan) {
+            // Repeating a rollback would undo an earlier change too.
+            Err(error) if plan.applied => {
+                Err(error.context("the change is applied, do not repeat it"))
+            }
+            printed => printed,
+        }
     };
     let ok = match cli.command {
         Command::Install(s) => {

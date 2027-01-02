@@ -45,7 +45,7 @@ impl Suite {
     fn install(&self, version: &str, receipt: bool) -> PathBuf {
         let exe = self.version(version);
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::copy(AJOB, &exe).unwrap();
+        copy_ajob(&exe);
         if receipt {
             fs::write(exe.with_file_name(".suite.json"), "{}").unwrap();
         }
