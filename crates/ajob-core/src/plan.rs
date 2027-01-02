@@ -13,9 +13,6 @@ const RECOVERY: &str = ".ajob/recovery.json";
 // would be lost, or cut short just after it started.
 const FIRED: u64 = 30;
 const FIRES: u64 = 60;
-// The guard checks every 60 seconds, and a new one starts counting again. The
-// rest is for replacing it, which comes last.
-const CHECKS: u64 = 90;
 const MOVE_FIRST: &str = "registrations name one Suite version, run install without --id first";
 
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -57,16 +54,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Names what each moved job does when it is registered again.
-    fn warn_restarts(&mut self, state: &Snapshot) -> Result<()> {
-        for id in self.moves.keys().filter(|id| *id != "guard") {
-            let job = state.jobs.get(id).context("missing moved job")?;
-            if let Some(warning) = restart_warning(&job.schedule) {
-                let warnings = self.warnings.entry(id.clone()).or_default();
-                warnings.push(warning.into());
-            }
+    /// Names what this job does when it is registered again.
+    fn warn_restart(&mut self, job: &Job) {
+        if let Some(warning) = restart_warning(&job.schedule) {
+            let warnings = self.warnings.entry(job.id.clone()).or_default();
+            warnings.push(warning.into());
         }
-        Ok(())
     }
 }
 
@@ -213,9 +206,9 @@ fn standing<'a>(
 /// A run that fired after `since` may still wait for the workspace lock that
 /// this change holds.
 // ponytail: a rollback, also one after a failure, checks at most when it starts.
-// If it ends more than FIRES after the change began, it can lose a fire, and if
-// it takes more than CHECKS - 60, a recovery. Shorten the lock if workspaces get
-// that many jobs.
+// If it ends more than FIRES after the change began, it can lose a fire. Shorten
+// the lock if workspaces get that many jobs. The recovery of a fire that was
+// missed before is not protected: the next fire can come before a new guard.
 fn check_window(job: &Job, since: u64) -> Result<()> {
     ensure!(
         job.schedule
@@ -224,27 +217,6 @@ fn check_window(job: &Job, since: u64) -> Result<()> {
         "{} fired less than {FIRED} seconds ago or fires within {FIRES} seconds. Retry later.",
         job.id
     );
-    Ok(())
-}
-
-/// Refuse to restart the guard while that could cost a missed fire its last
-/// check before the next fire of the job replaces it.
-fn check_missed(job: &Job, state: &RunState, at: u64) -> Result<()> {
-    let schedule = &job.schedule;
-    if schedule.recovery_mode != Mode::MissedFire {
-        return Ok(());
-    }
-    let due = schedule
-        .fire(at)
-        .and_then(|fire| state.recovery_due(job, fire));
-    if let (Some(due), Ok(next)) = (due, schedule.next_runs(at, 1)) {
-        // A recovery that is not due before the next fire never runs.
-        ensure!(
-            due >= next[0] || due.max(at) + CHECKS <= next[0],
-            "{} missed a fire, and the guard has little time left to recover it. Retry later.",
-            job.id
-        );
-    }
     Ok(())
 }
 
@@ -447,7 +419,7 @@ impl Workspace {
             history.push(change);
             self.save(RECOVERY, &history)?;
             let activation = self
-                .activate(renderer, &state, &mut history, since)
+                .activate(&state, &mut history, renderer.host(), since)
                 .and_then(|()| {
                     history.last_mut().unwrap().applied = true;
                     self.save(RECOVERY, &history)
@@ -519,6 +491,9 @@ impl Workspace {
                 let original = change.original()?;
                 let after: Scheduler = serde_json::from_str(&change.after)?;
                 for old in after.units.iter().filter_map(|u| original.replaced(u)) {
+                    if let Some(job) = state.job_of(old) {
+                        plan.warn_restart(job);
+                    }
                     let pinned = renderer.pinned(self.root(), state.job_of(old), old)?;
                     // An interrupted move always restores what it found.
                     let Some(pinned) = pinned else {
@@ -538,11 +513,8 @@ impl Workspace {
                     );
                     plan.moves.insert(old.id.clone(), pinned.version);
                 }
-                if !plan.moves.is_empty() {
-                    if change.applied {
-                        self.check_moves(renderer, &state, action, since)?;
-                    }
-                    plan.warn_restarts(&state)?;
+                if change.applied && !plan.moves.is_empty() {
+                    self.check_moves(renderer, &state, since)?;
                 }
                 if let (Some(host), Some(live)) = (host, &change.live) {
                     for unit in change.additions()?.into_iter().take(live.attempted) {
@@ -570,7 +542,7 @@ impl Workspace {
             self.check_recovery()?;
             self.preview(renderer, &state, ids, &mut plan)?;
             if !plan.moves.is_empty() {
-                self.check_moves(renderer, &state, action, since)?;
+                self.check_moves(renderer, &state, since)?;
             }
             if let Some(host) = host {
                 for unit in &plan.units {
@@ -619,13 +591,7 @@ impl Workspace {
 
     /// Moving replaces registrations in place. Refuse while that could stop a
     /// run or lose a fire. The guard may be running any of the jobs.
-    fn check_moves(
-        &self,
-        renderer: &impl Renderer,
-        state: &Snapshot,
-        action: Action,
-        since: u64,
-    ) -> Result<()> {
+    fn check_moves(&self, renderer: &impl Renderer, state: &Snapshot, since: u64) -> Result<()> {
         // A run without its executable cannot record that it ended, so judge
         // a copy. The stored receipts stay as they are.
         let ledger = state.ledger.reconciled();
@@ -642,8 +608,7 @@ impl Workspace {
             // Only a manual run settles the rest, and it needs a registration
             // that works.
             ensure!(
-                action == Action::Rollback
-                    || !ledger.interrupted(&job.id)
+                !ledger.interrupted(&job.id)
                     || !state
                         .registration(renderer, self.root(), Some(job))?
                         .works(),
@@ -652,23 +617,6 @@ impl Workspace {
             );
             if renderer.host().is_some() {
                 check_window(job, since)?;
-            }
-        }
-        self.check_guard(renderer, state)
-    }
-
-    /// Refuse to replace the guard now while that could cost a missed fire its
-    /// recovery. Without a working guard there is none to lose.
-    fn check_guard(&self, renderer: &impl Renderer, state: &Snapshot) -> Result<()> {
-        if renderer.host().is_none() || !state.registration(renderer, self.root(), None)?.works() {
-            return Ok(());
-        }
-        let states = self.states()?;
-        for unit in &state.scheduler.units {
-            let job = state.job_of(unit).filter(|_| unit.owner == Owner::Ajob);
-            if let Some(job) = job {
-                let run = states.get(&job.id).cloned().unwrap_or_default();
-                check_missed(job, &run, now())?;
             }
         }
         Ok(())
@@ -740,13 +688,13 @@ impl Workspace {
         }
         for job in moved {
             self.describe(job, plan)?;
+            plan.warn_restart(job);
         }
         // The guard recovers what the jobs miss, so its turn is last.
         units.sort_by_key(|unit| unit.guard);
         plan.retire = units.iter().map(|unit| unit.label.clone()).collect();
         plan.units = units;
         plan.moves = moves;
-        plan.warn_restarts(state)?;
         Ok(true)
     }
 
@@ -858,12 +806,11 @@ impl Workspace {
 
     fn activate(
         &self,
-        renderer: &impl Renderer,
         state: &Snapshot,
         history: &mut [Change],
+        host: Option<&dyn Host>,
         since: u64,
     ) -> Result<()> {
-        let host = renderer.host();
         if let Some(host) = host {
             let i = history.len() - 1;
             let units = history[i].additions()?;
@@ -879,11 +826,6 @@ impl Workspace {
                 ensure!(ready, "registration changed for {}", unit.label);
                 if let Some(job) = old.and_then(|old| state.job_of(old)) {
                     check_window(job, since)?;
-                }
-                // The jobs before it took time. A refusal here leaves the old
-                // guard as it is.
-                if unit.guard && old.is_some() {
-                    self.check_guard(renderer, state)?;
                 }
                 live.attempted = index + 1;
                 self.save(RECOVERY, &history)?;

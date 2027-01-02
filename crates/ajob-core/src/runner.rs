@@ -61,16 +61,6 @@ impl RunState {
             .is_some_and(|last| at.saturating_sub(last) < interval)
     }
 
-    /// When the guard may run this fire, if it still has to.
-    pub(crate) fn recovery_due(&self, job: &Job, fire: u64) -> Option<u64> {
-        let settled = self.covers(fire)
-            || self.last_deferred_fire_at == Some(fire)
-            || (job.steps.is_some() && self.last_step_fire_at == Some(fire));
-        let interval = job.schedule.recovery_interval_seconds;
-        let last = self.last_run_at.filter(|_| interval > 0);
-        (!settled).then(|| last.map_or(0, |last| last.saturating_add(interval)))
-    }
-
     pub fn covers(&self, fire: u64) -> bool {
         self.install_baseline_at.is_some_and(|at| at >= fire)
             || matches!((self.last_success_fire_at, self.last_success_at), (Some(f),Some(t)) if t >= f && f >= fire)
@@ -424,10 +414,12 @@ pub fn tick(
         let Some(fire) = job.schedule.fire(at) else {
             continue;
         };
-        if states
-            .get(&job.id)
-            .is_some_and(|s| s.recovery_due(job, fire).is_none_or(|due| due > at))
-        {
+        if states.get(&job.id).is_some_and(|s| {
+            s.covers(fire)
+                || s.last_deferred_fire_at == Some(fire)
+                || (job.steps.is_some() && s.last_step_fire_at == Some(fire))
+                || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
+        }) {
             continue;
         }
         ids.push(job.id.clone());

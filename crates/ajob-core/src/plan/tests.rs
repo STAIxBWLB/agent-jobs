@@ -473,8 +473,8 @@ struct MemoryHost {
     gone: Cell<bool>,
     contents: RefCell<BTreeMap<String, String>>,
     registered: RefCell<Vec<String>>,
-    // Runs after the removal of a job, as if the change took that long.
-    meanwhile: RefCell<Option<Box<dyn Fn()>>>,
+    // Cannot recognize what another version registered.
+    standalone: Cell<bool>,
 }
 
 impl Renderer for MemoryHost {
@@ -489,6 +489,9 @@ impl Renderer for MemoryHost {
         Ok(unit)
     }
     fn pinned(&self, root: &Path, job: Option<&Job>, unit: &Unit) -> Result<Option<Pinned>> {
+        if self.standalone.get() {
+            return Ok(None);
+        }
         let mut pinned = Simulated.render(root, job)?;
         pinned.contents = "pinned".into();
         Ok((pinned == *unit).then(|| Pinned {
@@ -544,9 +547,6 @@ impl Host for MemoryHost {
         self.units.borrow_mut().entry(u.id.clone()).or_default().1 = false;
         self.step()?;
         self.units.borrow_mut().remove(&u.id);
-        if let Some(meanwhile) = self.meanwhile.take() {
-            meanwhile();
-        }
         self.step()
     }
 }
@@ -767,8 +767,12 @@ fn a_move_waits_for_runs_and_fires() {
         confirmed(&ws, &host, Action::Install).unwrap();
         assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
         assert_eq!(ws.read(LEDGER).unwrap().unwrap(), before);
-        // No run is admitted until an interrupted move is rolled back.
+        // The new registration can run the job, so its rollback waits for that.
         host.gone.set(false);
+        let error = confirmed(&ws, &host, Action::Rollback).unwrap_err();
+        assert!(error.to_string().contains("blocked for demo"), "{error}");
+        assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
+        // No run is admitted until an interrupted move is rolled back.
         ws.write(LEDGER, b"{}").unwrap();
         confirmed(&ws, &host, Action::Rollback).unwrap();
         ws.write(LEDGER, before.as_bytes()).unwrap();
@@ -821,77 +825,6 @@ fn a_move_waits_for_runs_and_fires() {
 }
 
 #[test]
-fn a_move_leaves_the_guard_time_to_recover_a_missed_fire() {
-    let job: Job = serde_json::from_value(serde_json::json!({
-        "id": "due", "title": "Due", "program": {"command": "x"}, "logs": {"dir": "logs"},
-        "schedule": {
-            "cron": "*/5 * * * *", "timeZone": "UTC",
-            "recoveryMode": "missedFire", "recoveryIntervalSeconds": 60
-        }
-    }))
-    .unwrap();
-    let fire = 1_800_000_000;
-    let check = |state: &RunState, after| check_missed(&job, state, fire + after).is_ok();
-    // Nothing ran, so the next check of the guard recovers the fire.
-    let missed = RunState::default();
-    assert!(check(&missed, 210));
-    assert!(!check(&missed, 211));
-    // A failed run delays that by the recovery interval.
-    let failed = |after| RunState {
-        last_run_at: Some(fire + after),
-        ..RunState::default()
-    };
-    assert!(check(&failed(150), 160));
-    assert!(!check(&failed(151), 160));
-    // The next fire comes first in any case.
-    assert!(check(&failed(240), 241));
-    let covered = RunState {
-        last_success_at: Some(fire + 9),
-        last_success_fire_at: Some(fire),
-        ..failed(9)
-    };
-    assert!(check(&covered, 299));
-}
-
-#[test]
-fn a_move_refuses_a_missed_fire_only_with_a_working_guard() {
-    let (tmp, ws, host) = pinned_with(|jobs| {
-        let recovery = r#"minute = 3, recoveryMode = "missedFire", recoveryIntervalSeconds = 7200"#;
-        jobs.replace("minute = 3", recovery)
-    });
-    let state = ws.snapshot().unwrap();
-    let schedule = &state.jobs.get("demo").unwrap().schedule;
-    let next = schedule.next_runs(now(), 1).unwrap()[0];
-    let due = |before: u64| {
-        let run = RunState {
-            last_run_at: Some(next - before - 7200),
-            ..RunState::default()
-        };
-        ws.save(STATE, &BTreeMap::from([("demo", run)])).unwrap();
-        ws.change(&host, Action::Install, &[], None, false)
-    };
-    let error = due(30).err().unwrap();
-    assert!(error.to_string().contains("missed a fire"), "{error}");
-    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
-    assert!(due(100).is_ok());
-    // The guard's turn comes last, so the time can run out on the way.
-    let root = tmp.path().to_owned();
-    let late = serde_json::json!({"demo": {"lastRunAt": next - 30 - 7200}}).to_string();
-    host.meanwhile.replace(Some(Box::new(move || {
-        std::fs::write(root.join(STATE), &late).unwrap();
-    })));
-    host.registered.take();
-    let error = confirmed(&ws, &host, Action::Install).unwrap_err();
-    assert!(format!("{error:#}").contains("missed a fire"), "{error:#}");
-    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
-    // The old guard kept running.
-    assert_eq!(host.registered.take(), ["demo", "demo"]);
-    // A guard without its executable recovers nothing.
-    host.gone.set(true);
-    assert!(due(30).is_ok());
-}
-
-#[test]
 fn a_move_shows_and_checks_steps() {
     let steps = r#"steps = [{id = "one", program = {command = "fixture", env = {KEY = "x"}}, skipUnchanged = {paths = ["in"]}}]"#;
     let (tmp, ws, host) =
@@ -924,6 +857,39 @@ fn a_move_names_what_a_new_registration_restarts() {
     assert!(warning("missedFire", 60, true).contains("without the recovery interval"));
     assert_eq!(warning("missedFire", 60, false), "");
     assert_eq!(warning("repeat", 0, false), "");
+}
+
+#[test]
+fn every_preview_that_registers_again_names_the_restart() {
+    let (_tmp, ws, host) =
+        pinned_with(|jobs| jobs.replace("minute = 3", "minute = 3, runAtLoad = true"));
+    let warned = |action| {
+        let plan = ws.change(&host, action, &[], None, false).unwrap();
+        plan.warnings["demo"]
+            .iter()
+            .filter(|w| w.contains("registered again"))
+            .count()
+    };
+    assert_eq!(warned(Action::Install), 1);
+    confirmed(&ws, &host, Action::Install).unwrap();
+    assert_eq!(warned(Action::Rollback), 1);
+    confirmed(&ws, &host, Action::Rollback).unwrap();
+
+    host.registered.take();
+    host.step.set(0);
+    host.crash.set(true);
+    host.fault.set(16);
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        confirmed(&ws, &host, Action::Install)
+    }));
+    assert!(stopped.is_err());
+    assert_eq!(*host.registered.borrow(), ["demo"]);
+    host.fault.set(0);
+    // An ajob outside the Suite can recover the move, with the same warning.
+    host.standalone.set(true);
+    assert_eq!(warned(Action::Rollback), 1);
+    confirmed(&ws, &host, Action::Rollback).unwrap();
+    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
 }
 
 #[test]
