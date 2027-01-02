@@ -15,6 +15,13 @@ const RECEIPTS: &str = ".ajob/receipts.json";
 const STATE: &str = ".maru/jobs-state/sample.json";
 const SECRET: &str = "fixture-secret-do-not-log";
 
+/// Copies ajob in another process. A writable descriptor in this one could leak
+/// into a child that another test starts, and then the copy is "text file busy".
+fn copy_ajob(to: &Path) {
+    let done = Command::new("/bin/cp").arg(AJOB).arg(to).status().unwrap();
+    assert!(done.success());
+}
+
 struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
