@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const RECOVERY: &str = ".ajob/recovery.json";
 // A moved unit is not registered for a moment. A calendar fire in that moment
@@ -36,6 +36,8 @@ pub struct Plan {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub warnings: BTreeMap<String, Vec<String>>,
     pub units: Vec<Unit>,
+    /// For the rollback of an interrupted change, every label that the change
+    /// had started on, also one that it had not removed yet.
     pub retire: Vec<String>,
     /// Registered IDs that move from the executable of this Suite version to
     /// the launcher. Their labels are in `retire` and in `units`.
@@ -270,14 +272,14 @@ fn check_time(since: u64) -> Result<()> {
 fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
     if schedule.recovery_mode != Mode::Repeat {
         return schedule.run_at_load.then_some(
-            "an uncovered fire starts when it is registered again, without the recovery interval",
+            "an uncovered fire can start when it is registered again, without the recovery interval",
         );
     }
     match (schedule.run_at_load, schedule.recovery_interval_seconds > 0) {
         (true, true) => Some(
-            "starts once when it is registered again, as at login, and its recovery interval starts again",
+            "starts at most once when it is registered again, as at login, and its recovery interval starts again",
         ),
-        (true, false) => Some("starts once when it is registered again, as at login"),
+        (true, false) => Some("starts at most once when it is registered again, as at login"),
         (false, true) => Some("its recovery interval starts again when it is registered again"),
         (false, false) => None,
     }
@@ -575,6 +577,8 @@ impl Workspace {
                     self.check_moves(renderer, &state, since)?;
                 }
                 if let (Some(host), Some(live)) = (host, &change.live) {
+                    // The IDs that were replaced and have to be put back.
+                    let mut back = BTreeSet::new();
                     for unit in change.additions()?.into_iter().take(live.attempted) {
                         let old = original.replaced(&unit);
                         // A copied workspace must not remove another workspace's units.
@@ -591,13 +595,18 @@ impl Workspace {
                         let (standing, found) = standing(host, &unit, old)?;
                         found.check_removal(standing, host)?;
                         let restored = old == Some(standing) && found.loaded();
-                        if let Some(job) = job.filter(|_| old.is_some() && !restored) {
-                            plan.warn_restart(job);
+                        if old.is_some() && !restored {
+                            back.insert(unit.id.clone());
+                            if let Some(job) = job {
+                                plan.warn_restart(job);
+                            }
                         }
                         plan.registrations.insert(unit.label, observed);
                     }
                     plan.retire
                         .retain(|label| plan.registrations.contains_key(label));
+                    plan.moves.retain(|id, _| back.contains(id));
+                    plan.units.retain(|unit| back.contains(&unit.id));
                 }
             }
         } else {

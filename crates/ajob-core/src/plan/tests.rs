@@ -659,12 +659,15 @@ fn pinned_with(edit: impl FnOnce(String) -> String) -> (tempfile::TempDir, Works
     let jobs = ws.read(JOBS).unwrap().unwrap();
     let hour = (0..24)
         .find(|hour| {
-            let schedule: crate::Schedule =
-                serde_json::from_value(serde_json::json!({"hour": hour, "minute": 3})).unwrap();
+            let schedule: crate::Schedule = serde_json::from_value(
+                serde_json::json!({"hour": hour, "minute": 3, "timeZone": "UTC"}),
+            )
+            .unwrap();
             schedule.fire(now() + 7200).unwrap() + 7200 < now()
         })
         .unwrap();
-    let jobs = edit(jobs.replace("hour = 2", &format!("hour = {hour}")));
+    // Without a zone, a move depends on `TZ`.
+    let jobs = edit(jobs.replace("hour = 2", &format!("timeZone = \"UTC\", hour = {hour}")));
     ws.write(JOBS, jobs.as_bytes()).unwrap();
     let host = MemoryHost::default();
     host.old.set(true);
@@ -797,12 +800,13 @@ fn a_move_waits_for_runs_and_fires() {
         host.gone.set(true);
         host.step.set(0);
         host.crash.set(true);
-        // In the confirmed change, after the first removal has started.
-        host.fault.set(14);
+        // While the confirmed change removes the job.
+        host.fault.set(15);
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             confirmed(&ws, &host, Action::Install)
         }));
         assert!(stopped.is_err());
+        assert!(!host.units.borrow()["demo"].1);
         host.fault.set(0);
         host.crash.set(false);
         assert!(ws.check_recovery().is_err());
@@ -869,7 +873,9 @@ fn a_move_names_what_a_new_registration_restarts() {
         )
         .unwrap_or_default()
     };
-    assert!(warning("repeat", 60, true).contains("starts once"));
+    // Admission can still skip it, for example after an interrupted run.
+    assert!(warning("repeat", 60, true).contains("starts at most once"));
+    assert!(warning("repeat", 0, true).contains("starts at most once"));
     assert!(warning("repeat", 60, true).contains("interval starts again"));
     assert!(!warning("repeat", 0, true).contains("interval"));
     assert!(warning("repeat", 60, false).contains("interval starts again"));
@@ -1035,8 +1041,18 @@ fn every_preview_names_the_jobs_that_it_registers_again() {
         host.registered.take();
         confirmed(&ws, &host, action).unwrap();
         let mut registered = host.registered.take();
-        registered.retain(|id| id != "guard");
         registered.sort();
+        let mut units: Vec<_> = plan.units.iter().map(|u| u.id.clone()).collect();
+        units.sort();
+        assert_eq!(units, registered, "{at}");
+        // An ajob outside the Suite cannot tell which version they name.
+        let moves: Vec<_> = plan.moves.into_keys().collect();
+        if host.standalone.get() {
+            assert!(moves.is_empty(), "{at}: {moves:?}");
+        } else {
+            assert_eq!(moves, registered, "{at}");
+        }
+        registered.retain(|id| id != "guard");
         assert_eq!(warned, registered, "{at}");
         warned.len()
     };
