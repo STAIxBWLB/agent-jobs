@@ -7,3 +7,4 @@ mode = "advise"
 # [risk]
 # high = ["src/hub/sdlc-merge.ts", "src/local/**"]
 # low = ["docs/**", "*.md"]
+required_checks = ["check (macos-15)", "check (ubuntu-24.04)", "windows-core"]
