@@ -33,6 +33,15 @@ case "$1" in
                 exit 0 ;;
             daemon-reload) exit 0 ;;
             get-property)
+                # The object path writes "-" as "_2d" and "." as "_2e".
+                name=${4##*/}
+                name=${name%_2etimer}
+                label=
+                while [ "$name" != "${name#*_2d}" ]; do
+                    label="$label${name%%_2d*}-"
+                    name=${name#*_2d}
+                done
+                [ -f "host/$label$name" ] || exit 98
                 next=4102444800000000
                 [ ! -f next ] || read -r next < next
                 echo "t $next"

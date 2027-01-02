@@ -375,6 +375,12 @@ fn live_registrations_move_and_roll_back_before_the_release() {
     );
     assert_eq!(ok(by(&new, &["status"]))["drift"], json!({}));
 
+    // Someone deleted a timer and followed the guidance to stop it.
+    if BACKEND == "systemd" {
+        fs::remove_file(f.root().join("host").join(&job)).unwrap();
+        let units = f.root().join("home/custom/systemd/user");
+        fs::remove_file(units.join(format!("{job}.timer"))).unwrap();
+    }
     // First the registration, then the release.
     apply(|args| by(&new, args), "rollback");
     assert!(names(&f, &old));

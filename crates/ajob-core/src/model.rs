@@ -56,7 +56,7 @@ pub trait Host {
     fn observe(&self, unit: &Unit) -> Result<Observation>;
     fn register(&self, unit: &Unit) -> Result<()>;
     fn remove(&self, unit: &Unit) -> Result<()>;
-    /// When the loaded timer fires next by its calendar, in Unix seconds, or
+    /// When the active timer fires next by its calendar, in Unix seconds, or
     /// `None` if this scheduler cannot be asked. It is an error if it gives no
     /// time, which also happens while the run that it started is active.
     fn next_fire(&self, _unit: &Unit) -> Result<Option<u64>> {

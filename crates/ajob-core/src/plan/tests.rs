@@ -535,7 +535,9 @@ impl Host for MemoryHost {
             enabled: loaded,
         })
     }
-    fn next_fire(&self, _: &Unit) -> Result<Option<u64>> {
+    fn next_fire(&self, u: &Unit) -> Result<Option<u64>> {
+        let loaded = self.units.borrow().get(&u.id).is_some_and(|u| u.1);
+        ensure!(loaded, "{} is not loaded", u.id);
         match self.next.get() {
             Some(0) => bail!("no next fire"),
             next => Ok(next),
@@ -795,7 +797,8 @@ fn a_move_waits_for_runs_and_fires() {
         host.gone.set(true);
         host.step.set(0);
         host.crash.set(true);
-        host.fault.set(12);
+        // In the confirmed change, after the first removal has started.
+        host.fault.set(14);
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             confirmed(&ws, &host, Action::Install)
         }));
@@ -910,6 +913,27 @@ fn a_move_asks_the_scheduler_for_the_next_fire() {
     check(Action::Install);
     assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
     check(Action::Rollback);
+    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+}
+
+#[test]
+fn a_fire_is_a_full_minute_away() {
+    assert!(fires_soon(100, 100 - FIRES));
+    assert!(!fires_soon(101, 100 - FIRES));
+    assert!(fires_soon(99, 100));
+}
+
+#[test]
+fn a_timer_that_was_stopped_by_hand_is_not_asked() {
+    let (_tmp, ws, host) = pinned_fixture();
+    host.units.borrow_mut().get_mut("demo").unwrap().1 = false;
+    let error = confirmed(&ws, &host, Action::Install).unwrap_err();
+    assert!(error.to_string().contains("registration drift"), "{error}");
+    host.units.borrow_mut().get_mut("demo").unwrap().1 = true;
+
+    confirmed(&ws, &host, Action::Install).unwrap();
+    *host.units.borrow_mut().get_mut("demo").unwrap() = (false, false);
+    confirmed(&ws, &host, Action::Rollback).unwrap();
     assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
 }
 
