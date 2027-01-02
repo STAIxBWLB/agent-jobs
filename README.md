@@ -155,7 +155,7 @@ Registering a job again has effects that the preview of a move and of its rollba
 - A `missedFire` job with `runAtLoad` starts only if its last fire is not covered, but then without waiting for its recovery interval.
 - The recovery interval of any other `repeat` job also starts from zero, so its next interval start comes up to one interval later. Calendar fires are not affected.
 
-Timers wait while a move or its rollback runs. A rollback, including the one after a failed move, cannot stop halfway. If it ends more than 60 seconds after the change began, it can miss a calendar fire. This applies whenever a move runs out of its 60 seconds, because restoring the earlier registrations comes after that.
+Timers wait while a move or its rollback runs. A rollback, including the one after a failed move, cannot stop halfway. If it ends more than 60 seconds after the change began, it can miss a calendar fire. This applies whenever a move runs out of its 60 seconds, because restoring the earlier registrations comes after that. If ajob is killed while it writes that a move is complete, a move that ran slightly over its 60 seconds can stay in place. Its registrations are whole, so there is nothing to restore.
 
 The recovery of a fire that was missed before the move is not protected. A new guard starts counting its 60 seconds again and runs due jobs one after another, so the recovery can come later. If the next fire of the job comes first, the missed fire is not recovered. This mostly concerns `missedFire` jobs that fire every few minutes.
 
