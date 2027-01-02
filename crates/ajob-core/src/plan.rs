@@ -272,7 +272,7 @@ fn check_time(since: u64) -> Result<()> {
 fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
     if schedule.recovery_mode != Mode::Repeat {
         return schedule.run_at_load.then_some(
-            "an uncovered fire starts when it is registered again, without the recovery interval",
+            "an uncovered fire can start when it is registered again, without the recovery interval",
         );
     }
     match (schedule.run_at_load, schedule.recovery_interval_seconds > 0) {
