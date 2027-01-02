@@ -138,7 +138,7 @@ export default {
   manifest: {
     api: 1,
     tool: "ajob",
-    version: "0.6.0",
+    version: "0.6.1",
     title: "Jobs",
     panels: [{ id: "jobs", title: "Jobs" }],
   },
