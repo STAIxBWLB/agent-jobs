@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const RECOVERY: &str = ".ajob/recovery.json";
 // A moved unit is not registered for a moment. A calendar fire in that moment
@@ -277,7 +277,9 @@ fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
         (true, true) => Some(
             "starts once when it is registered again, as at login, and its recovery interval starts again",
         ),
-        (true, false) => Some("starts once when it is registered again, as at login"),
+        (true, false) => Some(
+            "starts once when it is registered again, as at login, unless its last fire was deferred or already ran its steps",
+        ),
         (false, true) => Some("its recovery interval starts again when it is registered again"),
         (false, false) => None,
     }
@@ -564,6 +566,8 @@ impl Workspace {
                     self.check_moves(renderer, &state, since)?;
                 }
                 if let (Some(host), Some(live)) = (host, &change.live) {
+                    // The IDs that were replaced and have to be put back.
+                    let mut back = BTreeSet::new();
                     for unit in change.additions()?.into_iter().take(live.attempted) {
                         let old = original.replaced(&unit);
                         // A copied workspace must not remove another workspace's units.
@@ -580,13 +584,18 @@ impl Workspace {
                         let (standing, found) = standing(host, &unit, old)?;
                         found.check_removal(standing, host)?;
                         let restored = old == Some(standing) && found.loaded();
-                        if let Some(job) = job.filter(|_| old.is_some() && !restored) {
-                            plan.warn_restart(job);
+                        if old.is_some() && !restored {
+                            back.insert(unit.id.clone());
+                            if let Some(job) = job {
+                                plan.warn_restart(job);
+                            }
                         }
                         plan.registrations.insert(unit.label, observed);
                     }
                     plan.retire
                         .retain(|label| plan.registrations.contains_key(label));
+                    plan.moves.retain(|id, _| back.contains(id));
+                    plan.units.retain(|unit| back.contains(&unit.id));
                 }
             }
         } else {
