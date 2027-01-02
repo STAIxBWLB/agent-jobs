@@ -209,7 +209,18 @@ fn standing<'a>(
 // If it ends more than FIRES after the change began, it can lose a fire. Shorten
 // the lock if workspaces get that many jobs. The recovery of a fire that was
 // missed before is not protected: the next fire can come before a new guard.
-fn check_window(job: &Job, since: u64) -> Result<()> {
+fn check_window(host: &dyn Host, unit: &Unit, job: &Job, since: u64) -> Result<()> {
+    // Its rules for a time zone can be newer than the ones built into ajob. A
+    // timer that was stopped by hand does not fire, and has no next time.
+    if host.observe(unit)?.active
+        && let Some(fire) = host.next_fire(unit)?
+    {
+        ensure!(
+            !fires_soon(fire, now()),
+            "{} fires within {FIRES} seconds by its timer. Retry later.",
+            job.id
+        );
+    }
     // ponytail: assumes that the scheduler uses the time zone of the system. Ask
     // the scheduler if one is found that does not.
     ensure!(
@@ -227,6 +238,11 @@ fn check_window(job: &Job, since: u64) -> Result<()> {
         job.id
     );
     Ok(())
+}
+
+/// Both are whole seconds, rounded down, so up to one second more can be gone.
+fn fires_soon(fire: u64, now: u64) -> bool {
+    fire <= now + FIRES
 }
 
 /// Whether `tz` is the name of the zone that the system links to.
@@ -650,8 +666,8 @@ impl Workspace {
                 "Change blocked for {id}. An interrupted run is not settled. Check the job logs and run {id} once, then retry.",
                 id = job.id
             );
-            if renderer.host().is_some() {
-                check_window(job, since)?;
+            if let Some(host) = renderer.host() {
+                check_window(host, unit, job, since)?;
             }
         }
         Ok(())
