@@ -67,11 +67,20 @@ impl RunState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Seconds by which a test moves the clock of its thread forward.
+    pub(crate) static AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn now() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_secs();
+    #[cfg(test)]
+    let now = now + AHEAD.get();
+    now
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +118,7 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    fn new(job: &Job, source: Source) -> Result<Self> {
+    pub(crate) fn new(job: &Job, source: Source) -> Result<Self> {
         let owner = Identity::read(std::process::id())
             .context("cannot establish native process identity")?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -401,7 +410,7 @@ pub fn tick(
     let state = lock.snapshot()?;
     state.scheduler.check_mode(renderer)?;
     ensure!(
-        state.guard_ok(&renderer.render(lock.root(), None)?),
+        state.registration(renderer, lock.root(), None)?.works(),
         "workspace guard differs, review doctor"
     );
     let states = lock.states()?;
@@ -608,6 +617,15 @@ impl Ledger {
         self.rows(id).iter().any(|r| !r.settled())
     }
 
+    /// A copy in which the runs whose processes are gone have ended.
+    pub fn reconciled(&self) -> Self {
+        let mut rows = self.0.clone();
+        for row in rows.values_mut().flatten() {
+            row.reconcile_owner();
+        }
+        Self(rows)
+    }
+
     /// The scheduled receipt that describes a fire, as a reconciled copy.
     /// Suppressed requests only count when nothing else describes the fire.
     pub fn scheduled(&self, id: &str, fire: u64) -> Option<Receipt> {
@@ -645,8 +663,10 @@ impl Workspace {
                 anyhow::bail!("{reason}");
             }
             ensure!(
-                state.scheduler.for_id(id) == [&renderer.render(self.root(), Some(&job))?]
-                    && state.guard_ok(&renderer.render(self.root(), None)?),
+                state
+                    .registration(renderer, self.root(), Some(&job))?
+                    .works()
+                    && state.registration(renderer, self.root(), None)?.works(),
                 "unit drift, review doctor. If edited, restore the installed declaration, roll back, then edit and reinstall."
             );
         }

@@ -189,6 +189,49 @@ fn an_unfinished_change_offers_only_the_rollback_preview() {
 }
 
 #[test]
+fn pinned_registrations_share_one_warning_and_one_command() {
+    let mut health = every_state();
+    health.drift.clear();
+    health.confirmed.remove("d-failed");
+    let all = health.diagnosis.as_mut().unwrap();
+    all.retain(|id, _| !["d-failed", "e-drift", "f-new"].contains(&id.as_str()));
+    for (id, version) in [
+        ("a-ok", "0.4.0"),
+        ("b-unknown", "0.5.0"),
+        ("guard", "0.5.0"),
+    ] {
+        health.pinned.insert(id.into(), version.into());
+    }
+    assert!(health.healthy());
+    let shown = text(&health, &call("/w"), None, true);
+    assert_eq!(
+        shown
+            .matches("registrations run ajob 0.4.0, 0.5.0 only")
+            .count(),
+        1,
+        "{shown}"
+    );
+    let next: Vec<_> = shown.lines().filter(|l| l.contains("->")).collect();
+    assert_eq!(next.len(), 1, "{shown}");
+    assert!(next[0].ends_with("ajob --workspace /w --scheduler launchd --live install"));
+    assert!(
+        shown.lines().last().unwrap().contains("2 warnings"),
+        "{shown}"
+    );
+
+    // The move would be refused, so it is not suggested yet.
+    health.move_blocked = true;
+    let shown = text(&health, &call("/w"), None, true);
+    assert!(shown.contains("Settle the other failed"), "{shown}");
+    assert!(!shown.contains("->"), "{shown}");
+
+    // An unfinished change comes first.
+    health.unfinished = true;
+    let shown = text(&health, &call("/w"), None, true);
+    assert!(!shown.contains("registrations run ajob"), "{shown}");
+}
+
+#[test]
 fn doctor_says_when_it_checked_nothing() {
     let last = |health: &Health| {
         let shown = text(health, &call("/w"), Some(80), true);

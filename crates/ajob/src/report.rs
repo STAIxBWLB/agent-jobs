@@ -6,6 +6,7 @@ use staix_cli_output::{
     stream_env, stream_width, terminal_text,
 };
 use std::{
+    collections::BTreeSet,
     io::{self, IsTerminal, Write, stderr, stdout},
     path::Path,
 };
@@ -181,7 +182,8 @@ fn row(
     columns: Option<usize>,
 ) -> Row {
     let next = |action: String| {
-        let open = !health.unfinished && !health.guard_blocks;
+        // Nothing else is installed until pinned registrations have moved.
+        let open = !health.unfinished && !health.guard_blocks && health.pinned.is_empty();
         open.then(|| call.command(&action, columns)).flatten()
     };
     let row = |marker, state, detail: &str, next| Row {
@@ -328,17 +330,35 @@ fn build(
         MarkerName::Unknown => 2,
         _ => 3,
     });
-    if !shared.is_empty() || !problems.is_empty() {
-        out.section(
-            "Attention",
-            Some(&(shared.len() + problems.len()).to_string()),
-        );
+    // One command moves all of these, so they share one line.
+    let versions: BTreeSet<_> = health.pinned.values().map(String::as_str).collect();
+    let pinned = !versions.is_empty() && !health.unfinished;
+    let listed = shared.len() + problems.len() + usize::from(pinned);
+    if listed > 0 {
+        out.section("Attention", Some(&listed.to_string()));
     }
     for (id, reason) in &shared {
         out.bullet(MarkerName::Fail, &format!("{id}: {reason}"), false);
         if health.unfinished
             && *id == "workspace"
             && let Some(command) = call.command("rollback", columns)
+        {
+            suggest(&mut out, &command, columns, ascii);
+        }
+    }
+    if pinned {
+        let versions: Vec<_> = versions.into_iter().collect();
+        let detail = format!(
+            "registrations run ajob {} only. {} to the Suite launcher",
+            versions.join(", "),
+            match health.move_blocked {
+                true => "Settle the other failed registrations, then move these",
+                false => "Move them",
+            }
+        );
+        out.bullet(MarkerName::Warn, &detail, false);
+        if !health.move_blocked
+            && let Some(command) = call.command("install", columns)
         {
             suggest(&mut out, &command, columns, ascii);
         }
@@ -392,7 +412,7 @@ fn build(
         let count = |marker| rows.iter().filter(|(_, _, r)| r.marker == marker).count() as i64;
         let counts = Counts {
             failed: shared.len() as i64 + count(MarkerName::Fail),
-            warnings: count(MarkerName::Warn),
+            warnings: count(MarkerName::Warn) + i64::from(pinned),
             unknown: count(MarkerName::Unknown),
             ok: count(MarkerName::Ok),
         };

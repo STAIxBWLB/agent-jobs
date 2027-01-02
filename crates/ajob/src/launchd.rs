@@ -30,9 +30,8 @@ struct Calendar {
     weekday: Option<u8>,
 }
 
-pub fn render(root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
-    let exe = std::env::current_exe()?;
-    let exe = exe
+pub fn render(program: &Path, root: &Path, job: Option<&Job>, live: bool) -> Result<Unit> {
+    let exe = program
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("unsupported executable path"))?;
     let workspace = root

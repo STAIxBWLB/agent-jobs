@@ -1,0 +1,23 @@
+[
+  {
+    "active": true,
+    "contents": "[Service]\nType=oneshot\nExecStart=:\"EXE\" --workspace \"ROOT\" --scheduler systemd exec -- explicit\n",
+    "declarationHash": "9aaef5d31739942280142769d0a4f2de203f4b6fa935920d953f40e56fd553cd",
+    "disabled": false,
+    "guard": false,
+    "id": "explicit",
+    "label": "ajob-HASH-explicit",
+    "owner": "ajob",
+    "timer": "[Timer]\nUnit=ajob-HASH-explicit.service\nOnCalendar=*-*-* 00:00:00\nOnActiveSec=1s\nOnUnitActiveSec=60s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+  },
+  {
+    "active": true,
+    "contents": "[Service]\nType=oneshot\nExecStart=:\"EXE\" --workspace \"ROOT\" --scheduler systemd tick\n",
+    "disabled": false,
+    "guard": true,
+    "id": "guard",
+    "label": "ajob-HASH-guard",
+    "owner": "ajob",
+    "timer": "[Timer]\nUnit=ajob-HASH-guard.service\nOnActiveSec=1s\nOnUnitActiveSec=60s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+  }
+]
