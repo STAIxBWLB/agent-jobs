@@ -103,6 +103,27 @@ pub fn render(program: &Path, root: &Path, job: Option<&Job>, live: bool) -> Res
     Ok(unit)
 }
 
+/// The object of a unit on the bus. Only ASCII letters and digits stand for
+/// themselves. A label never starts with a digit, which would be escaped too.
+fn object(unit: &str) -> String {
+    let mut path = String::from("/org/freedesktop/systemd1/unit/");
+    for byte in unit.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            path.push(byte.into());
+        } else {
+            path.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    path
+}
+
+/// Unix seconds from `busctl get-property`, such as `t 1800000000000000`. It is
+/// 0 without a calendar and the largest number while the timer does not wait.
+fn elapse(printed: &str) -> Option<u64> {
+    let at = printed.trim().strip_prefix("t ")?.parse::<u64>().ok()?;
+    (at != 0 && at != u64::MAX).then_some(at / 1_000_000)
+}
+
 pub struct Systemd;
 
 fn directory() -> Result<PathBuf> {
@@ -166,6 +187,29 @@ impl Host for Systemd {
         })
     }
 
+    fn next_fire(&self, unit: &Unit) -> Result<Option<u64>> {
+        // `systemctl show` formats the time for people, in the local zone.
+        let printed = host::read(
+            "busctl",
+            &[
+                "--user",
+                "get-property",
+                "org.freedesktop.systemd1",
+                &object(&format!("{}.timer", unit.label)),
+                "org.freedesktop.systemd1.Timer",
+                "NextElapseUSecRealtime",
+            ],
+        )
+        .with_context(|| format!("cannot ask systemd when {} fires", unit.id))?;
+        let at = elapse(&printed).with_context(|| {
+            format!(
+                "systemd names no next fire for {}. Its service may be running. Check doctor, then retry later.",
+                unit.id
+            )
+        })?;
+        Ok(Some(at))
+    }
+
     fn register(&self, unit: &Unit) -> Result<()> {
         let before = self.observe(unit)?;
         ensure!(
@@ -221,5 +265,23 @@ impl Host for Systemd {
         // Also reload when a previous attempt stopped just after file removal.
         host::call("systemctl", &["--user", "daemon-reload"], &[])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_fire_is_read_from_the_bus() {
+        assert_eq!(
+            object("ajob-0a-my_job.timer"),
+            "/org/freedesktop/systemd1/unit/ajob_2d0a_2dmy_5fjob_2etimer"
+        );
+        assert_eq!(elapse("t 1800000000999999\n"), Some(1_800_000_000));
+        let never = format!("t {}\n", u64::MAX);
+        for none in ["", "t 0\n", &never, "s \"1800000000\"\n", "1800000000"] {
+            assert_eq!(elapse(none), None, "{none:?}");
+        }
     }
 }

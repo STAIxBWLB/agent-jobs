@@ -32,6 +32,11 @@ case "$1" in
                 [ -f "host/${3%.timer}" ] || exit 4
                 exit 0 ;;
             daemon-reload) exit 0 ;;
+            get-property)
+                next=4102444800000000
+                [ ! -f next ] || read -r next < next
+                echo "t $next"
+                exit 0 ;;
             stop) label=${3%.timer}; op=remove ;;
             enable|disable)
                 [ "$3" = --now ]
@@ -88,7 +93,7 @@ pub(super) fn fixture() -> Fixture {
     for dir in ["bin", "host"] {
         fs::create_dir(f.root().join(dir)).unwrap();
     }
-    for name in ["launchctl", "systemctl"] {
+    for name in ["launchctl", "systemctl", "busctl"] {
         let script = f.root().join("bin").join(name);
         fs::write(&script, MANAGER).unwrap();
         fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();

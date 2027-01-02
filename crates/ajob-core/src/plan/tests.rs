@@ -477,6 +477,8 @@ struct MemoryHost {
     standalone: Cell<bool>,
     // Removing this registration takes a minute.
     slow: Cell<&'static str>,
+    // What the scheduler says about the next fire of every timer.
+    next: Cell<Option<u64>>,
 }
 
 impl Renderer for MemoryHost {
@@ -532,6 +534,12 @@ impl Host for MemoryHost {
             active: loaded,
             enabled: loaded,
         })
+    }
+    fn next_fire(&self, _: &Unit) -> Result<Option<u64>> {
+        match self.next.get() {
+            Some(0) => bail!("no next fire"),
+            next => Ok(next),
+        }
     }
     fn register(&self, u: &Unit) -> Result<()> {
         assert!(!self.units.borrow().contains_key(&u.id));
@@ -729,10 +737,12 @@ fn a_move_waits_for_runs_and_fires() {
         .unwrap()
     };
     let minute = now() / 60 * 60;
-    assert!(check_window(&job(minute + 60), now()).is_err());
-    assert!(check_window(&job(minute), minute + 29).is_err());
-    assert!(check_window(&job(minute), minute + 31).is_ok());
-    assert!(check_window(&job(minute + 600), now()).is_ok());
+    let unit = &ws.snapshot().unwrap().scheduler.units[0];
+    let check = |fire, since| check_window(&host, unit, &job(fire), since);
+    assert!(check(minute + 60, now()).is_err());
+    assert!(check(minute, minute + 29).is_err());
+    assert!(check(minute, minute + 31).is_ok());
+    assert!(check(minute + 600, now()).is_ok());
 
     let state = ws.snapshot().unwrap();
     let job = state.jobs.get("demo").unwrap();
@@ -878,6 +888,29 @@ fn only_the_zone_of_the_system_is_trusted() {
     assert!(!same("Seoul", seoul));
     assert!(!same("", seoul));
     assert!(!same("Asia/Seoul", None));
+}
+
+#[test]
+fn a_move_asks_the_scheduler_for_the_next_fire() {
+    let (_tmp, ws, host) = pinned_fixture();
+    // By the calendar of ajob no fire is near. The scheduler knows better.
+    let check = |action| {
+        for (next, expected) in [
+            (now() + 50, "by its timer. Retry later"),
+            (now() - 1, "by its timer. Retry later"),
+            (0, "no next fire"),
+        ] {
+            host.next.set(Some(next));
+            let error = confirmed(&ws, &host, action).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        host.next.set(Some(now() + 70));
+        confirmed(&ws, &host, action).unwrap();
+    };
+    check(Action::Install);
+    assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
+    check(Action::Rollback);
+    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
 }
 
 #[test]

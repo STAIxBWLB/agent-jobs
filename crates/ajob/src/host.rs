@@ -41,6 +41,20 @@ fn search_path() -> Option<OsString> {
 // Capture diagnostics without a blocking read on an inherited pipe. Host
 // command stdout is never parsed to decide whether launchd loaded a unit.
 pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
+    run(program, args, negative, Stdio::null())
+}
+
+/// The first 8 KiB that a command prints. Enough for one property.
+pub fn read(program: &str, args: &[&str]) -> Result<String> {
+    let (mut output, writer) = UnixStream::pair()?;
+    run(program, args, &[], OwnedFd::from(writer).into())?;
+    output.set_nonblocking(true)?;
+    let mut bytes = [0; 8192];
+    let n = output.read(&mut bytes).unwrap_or(0);
+    Ok(String::from_utf8_lossy(&bytes[..n]).into_owned())
+}
+
+fn run(program: &str, args: &[&str], negative: &[i32], stdout: Stdio) -> Result<bool> {
     let command = format!("{program} {}", args.join(" "));
     let (mut errors, writer) = UnixStream::pair()?;
     let path = search_path()
@@ -51,7 +65,7 @@ pub fn call(program: &str, args: &[&str], negative: &[i32]) -> Result<bool> {
         .env("PATH", path)
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(OwnedFd::from(writer))
         .spawn()
         .with_context(|| format!("cannot start {command}"))?;

@@ -322,6 +322,26 @@ fn live_registrations_move_and_roll_back_before_the_release() {
     let error = reject(elsewhere);
     assert!(error.contains("Retry without TZ"), "{error}");
 
+    // systemd knows when its timer fires, and ajob believes it.
+    if BACKEND == "systemd" {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
+        for (next, reason) in [
+            (now + 50_000_000, "fires within 60 seconds by its timer"),
+            (u64::MAX, "names no next fire for explicit"),
+        ] {
+            f.write("next", &format!("{next}\n"));
+            let error = reject(by(&new, &["install"]));
+            assert!(error.contains(reason), "{error}");
+        }
+        fs::remove_file(f.root().join("next")).unwrap();
+        let asked = f.read("trace");
+        let asked = asked.lines().last().unwrap();
+        let object = "org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ajob_2d";
+        assert!(asked.contains(object), "{asked}");
+        let property = "_2dexplicit_2etimer org.freedesktop.systemd1.Timer NextElapseUSecRealtime";
+        assert!(asked.ends_with(property), "{asked}");
+    }
+
     // The manager refuses the new guard, and then also the old one.
     f.write("fail", "");
     let plan = ok(by(&new, &["install"]));
