@@ -136,6 +136,11 @@ def move():
     apply("rollback", kept=kept)
     assert names(old)
     apply("install", kept=kept)
+    # systemd says itself that the fire is near.
+    time.sleep(max(0, due - 50 - time.time()))
+    refusal = run(*cli, "rollback", check=False)
+    reason = "fires within 60 seconds" + ("" if mac else " by its timer")
+    assert refusal.returncode and reason in refusal.stderr, refusal.stderr
     # The moved timer fires through the launcher.
     calendar()
     # A rollback so soon after a fire is refused. Wait until it is allowed.
