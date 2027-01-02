@@ -13,6 +13,9 @@ const RECOVERY: &str = ".ajob/recovery.json";
 // would be lost, or cut short just after it started.
 const FIRED: u64 = 30;
 const FIRES: u64 = 60;
+// The guard checks every 60 seconds, and a new one starts counting again. The
+// rest is for replacing it, which comes last.
+const CHECKS: u64 = 90;
 const MOVE_FIRST: &str = "registrations name one Suite version, run install without --id first";
 
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -209,9 +212,10 @@ fn standing<'a>(
 /// Refuse to replace the registration of this job while that could lose a fire.
 /// A run that fired after `since` may still wait for the workspace lock that
 /// this change holds.
-// ponytail: a rollback checks only when it starts, and nothing here watches the
-// jobs that were already replaced. A change that takes longer than FIRES can
-// lose a fire or a recovery. Shorten the lock if workspaces get that many jobs.
+// ponytail: a rollback, also one after a failure, checks at most when it starts.
+// If it ends more than FIRES after the change began, it can lose a fire, and if
+// it takes more than CHECKS - 60, a recovery. Shorten the lock if workspaces get
+// that many jobs.
 fn check_window(job: &Job, since: u64) -> Result<()> {
     ensure!(
         job.schedule
@@ -223,18 +227,41 @@ fn check_window(job: &Job, since: u64) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to restart the guard while that could cost a missed fire its last
+/// check before the next fire of the job replaces it.
+fn check_missed(job: &Job, state: &RunState, at: u64) -> Result<()> {
+    let schedule = &job.schedule;
+    if schedule.recovery_mode != Mode::MissedFire {
+        return Ok(());
+    }
+    let due = schedule
+        .fire(at)
+        .and_then(|fire| state.recovery_due(job, fire));
+    if let (Some(due), Ok(next)) = (due, schedule.next_runs(at, 1)) {
+        // A recovery that is not due before the next fire never runs.
+        ensure!(
+            due >= next[0] || due.max(at) + CHECKS <= next[0],
+            "{} missed a fire, and the guard has little time left to recover it. Retry later.",
+            job.id
+        );
+    }
+    Ok(())
+}
+
 /// What registering this job again does besides keeping its calendar.
 fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
-    let repeat = schedule.recovery_mode == Mode::Repeat;
-    match (schedule.run_at_load, repeat) {
-        (true, true) => Some("starts once when it is registered again, as at login"),
-        (true, false) => Some(
+    if schedule.recovery_mode != Mode::Repeat {
+        return schedule.run_at_load.then_some(
             "an uncovered fire starts when it is registered again, without the recovery interval",
+        );
+    }
+    match (schedule.run_at_load, schedule.recovery_interval_seconds > 0) {
+        (true, true) => Some(
+            "starts once when it is registered again, as at login, and its recovery interval starts again",
         ),
-        (false, true) if schedule.recovery_interval_seconds > 0 => {
-            Some("its recovery interval starts again when it is registered again")
-        }
-        _ => None,
+        (true, false) => Some("starts once when it is registered again, as at login"),
+        (false, true) => Some("its recovery interval starts again when it is registered again"),
+        (false, false) => None,
     }
 }
 
@@ -420,7 +447,7 @@ impl Workspace {
             history.push(change);
             self.save(RECOVERY, &history)?;
             let activation = self
-                .activate(&state, &mut history, renderer.host(), since)
+                .activate(renderer, &state, &mut history, since)
                 .and_then(|()| {
                     history.last_mut().unwrap().applied = true;
                     self.save(RECOVERY, &history)
@@ -599,11 +626,14 @@ impl Workspace {
         action: Action,
         since: u64,
     ) -> Result<()> {
+        // A run without its executable cannot record that it ended, so judge
+        // a copy. The stored receipts stay as they are.
+        let ledger = state.ledger.reconciled();
         for unit in &state.scheduler.units {
             let Some(job) = state.job_of(unit).filter(|_| unit.owner == Owner::Ajob) else {
                 continue;
             };
-            if let Some(row) = state.ledger.change_blocker(&job.id) {
+            if let Some(row) = ledger.change_blocker(&job.id) {
                 let guidance = row.missing_child_guidance().unwrap_or(
                     "Check the active run and job logs. Retry once the run has settled.",
                 );
@@ -613,7 +643,7 @@ impl Workspace {
             // that works.
             ensure!(
                 action == Action::Rollback
-                    || !state.ledger.interrupted(&job.id)
+                    || !ledger.interrupted(&job.id)
                     || !state
                         .registration(renderer, self.root(), Some(job))?
                         .works(),
@@ -622,6 +652,23 @@ impl Workspace {
             );
             if renderer.host().is_some() {
                 check_window(job, since)?;
+            }
+        }
+        self.check_guard(renderer, state)
+    }
+
+    /// Refuse to replace the guard now while that could cost a missed fire its
+    /// recovery. Without a working guard there is none to lose.
+    fn check_guard(&self, renderer: &impl Renderer, state: &Snapshot) -> Result<()> {
+        if renderer.host().is_none() || !state.registration(renderer, self.root(), None)?.works() {
+            return Ok(());
+        }
+        let states = self.states()?;
+        for unit in &state.scheduler.units {
+            let job = state.job_of(unit).filter(|_| unit.owner == Owner::Ajob);
+            if let Some(job) = job.filter(|job| state.hold(job).is_none()) {
+                let run = states.get(&job.id).cloned().unwrap_or_default();
+                check_missed(job, &run, now())?;
             }
         }
         Ok(())
@@ -640,6 +687,7 @@ impl Workspace {
     ) -> Result<bool> {
         let mut moves = BTreeMap::new();
         let mut units = Vec::new();
+        let mut moved = Vec::new();
         let mut differ = Vec::new();
         for unit in &state.scheduler.units {
             if unit.owner != Owner::Ajob {
@@ -662,6 +710,7 @@ impl Workspace {
                 Registration::Pinned(pinned) => {
                     moves.insert(unit.id.clone(), pinned.version);
                     units.push(renderer.render(self.root(), job)?);
+                    moved.extend(job);
                 }
             }
         }
@@ -689,6 +738,9 @@ impl Workspace {
         if blocked.is_some() {
             return Ok(true);
         }
+        for job in moved {
+            self.describe(job, plan)?;
+        }
         // The guard recovers what the jobs miss, so its turn is last.
         units.sort_by_key(|unit| unit.guard);
         plan.retire = units.iter().map(|unit| unit.label.clone()).collect();
@@ -696,6 +748,37 @@ impl Workspace {
         plan.moves = moves;
         plan.warn_restarts(state)?;
         Ok(true)
+    }
+
+    /// Check a selected job and add what its preview shows.
+    fn describe(&self, job: &Job, plan: &mut Plan) -> Result<()> {
+        let id = &job.id;
+        let mut names: Vec<_> = job.programs().flat_map(keys).collect();
+        if let Some(steps) = &job.steps {
+            for step in steps {
+                if let Some(skip) = &step.skip_unchanged {
+                    crate::runner::inputs::check_links(self.root(), &skip.paths)
+                        .with_context(|| format!("job {id}: step {}", step.id))?;
+                }
+            }
+            plan.steps
+                .insert(id.clone(), steps.iter().map(StepPlan::from).collect());
+            names.sort();
+            names.dedup();
+        }
+        plan.environment_keys.insert(id.clone(), names);
+        for (tool, needed) in [
+            ("dot", job.heavy == Some(true)),
+            ("asuite", job.programs().any(|p| !p.secret_env.is_empty())),
+        ] {
+            if needed && crate::child::tool_path(tool, true).is_err() {
+                plan.warnings
+                    .entry(id.clone())
+                    .or_default()
+                    .push(format!("{tool} not found in scheduler search paths"));
+            }
+        }
+        Ok(())
     }
 
     fn preview(
@@ -751,31 +834,7 @@ impl Workspace {
                         );
                         continue;
                     }
-                    let mut names: Vec<_> = job.programs().flat_map(keys).collect();
-                    if let Some(steps) = &job.steps {
-                        for step in steps {
-                            if let Some(skip) = &step.skip_unchanged {
-                                crate::runner::inputs::check_links(self.root(), &skip.paths)
-                                    .with_context(|| format!("job {id}: step {}", step.id))?;
-                            }
-                        }
-                        plan.steps
-                            .insert(id.clone(), steps.iter().map(StepPlan::from).collect());
-                        names.sort();
-                        names.dedup();
-                    }
-                    plan.environment_keys.insert(id.clone(), names);
-                    for (tool, needed) in [
-                        ("dot", job.heavy == Some(true)),
-                        ("asuite", job.programs().any(|p| !p.secret_env.is_empty())),
-                    ] {
-                        if needed && crate::child::tool_path(tool, true).is_err() {
-                            plan.warnings
-                                .entry(id.clone())
-                                .or_default()
-                                .push(format!("{tool} not found in scheduler search paths"));
-                        }
-                    }
+                    self.describe(job, plan)?;
                     plan.retire.extend(
                         prior
                             .iter()
@@ -799,11 +858,12 @@ impl Workspace {
 
     fn activate(
         &self,
+        renderer: &impl Renderer,
         state: &Snapshot,
         history: &mut [Change],
-        host: Option<&dyn Host>,
         since: u64,
     ) -> Result<()> {
+        let host = renderer.host();
         if let Some(host) = host {
             let i = history.len() - 1;
             let units = history[i].additions()?;
@@ -819,6 +879,11 @@ impl Workspace {
                 ensure!(ready, "registration changed for {}", unit.label);
                 if let Some(job) = old.and_then(|old| state.job_of(old)) {
                     check_window(job, since)?;
+                }
+                // The jobs before it took time. A refusal here leaves the old
+                // guard as it is.
+                if unit.guard && old.is_some() {
+                    self.check_guard(renderer, state)?;
                 }
                 live.attempted = index + 1;
                 self.save(RECOVERY, &history)?;
@@ -957,8 +1022,11 @@ impl Workspace {
                         || state.scheduler.units == retired.units)),
             "registrations changed, reconcile before rollback"
         );
+        // An interrupted change admits no run that could record the end of one.
+        let reconciled = (!change.applied).then(|| state.ledger.reconciled());
+        let ledger = reconciled.as_ref().unwrap_or(&state.ledger);
         for id in &change.selected {
-            if let Some(row) = state.ledger.change_blocker(id) {
+            if let Some(row) = ledger.change_blocker(id) {
                 let guidance = row.missing_child_guidance().unwrap_or(
                     "Check the active run and job logs. Retry rollback once the run has settled.",
                 );

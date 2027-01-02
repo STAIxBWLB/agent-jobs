@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PACKAGES: &str = "/pkgs/ajob/";
+const PACKAGES: &str = "/pkgs/ajob";
 
 /// The Suite home, if `exe` is laid out as an executable of a Suite package.
 fn home(exe: &Path) -> Option<&Path> {
@@ -55,7 +55,11 @@ pub fn pinned(contents: &str) -> Result<Vec<(PathBuf, String)>> {
     // The Suite home and the workspace can hold the same text.
     let versions: BTreeSet<&str> = contents
         .match_indices(PACKAGES)
-        .filter_map(|(at, _)| contents[at + PACKAGES.len()..].split_once('/'))
+        .filter_map(|(at, _)| {
+            contents[at + PACKAGES.len()..]
+                .strip_prefix('/')?
+                .split_once('/')
+        })
         .map(|(version, _)| version)
         .collect();
     // macOS reports the path that started the process, so those versions may

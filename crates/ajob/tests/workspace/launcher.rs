@@ -23,7 +23,11 @@ struct Suite(PathBuf);
 impl Suite {
     fn new(f: &Fixture) -> Self {
         // The home itself can contain the text that marks a package.
-        let home = f.root().canonicalize().unwrap().join("pkgs/ajob/x/suite");
+        let home = f
+            .root()
+            .canonicalize()
+            .unwrap()
+            .join("pkgs/ajob/x/pkgs/ajob");
         fs::create_dir_all(home.join("bin")).unwrap();
         fs::write(home.join("bin/ajob"), "").unwrap();
         Self(home)
@@ -150,8 +154,18 @@ fn registrations_of_0_5_0_work_and_move_to_the_launcher() {
         assert!(text.contains("registrations run ajob 0.5.0 only"), "{text}");
         assert_eq!(text.matches(" install").count(), 1, "{text}");
 
-        // Without its executable, the same command still moves the job.
+        // Without its executable, the same command still moves the job. That
+        // includes a run whose end nobody could record any more.
         fs::remove_file(&old).unwrap();
+        let gone = json!({"pid": 999_999_999, "start": "gone"});
+        f.put(
+            RECEIPTS,
+            json!({"explicit": [{
+                "requestId": "r", "runId": "r", "source": "calendar", "jobRevision": "r",
+                "admittedAt": 1, "startedAt": 1, "processOutcome": "running",
+                "verificationOutcome": "notRequested", "owner": gone, "child": gone
+            }]}),
+        );
         let status = ok(run(&["status"]));
         assert_eq!(
             status["drift"]["explicit"],
@@ -168,10 +182,14 @@ fn registrations_of_0_5_0_work_and_move_to_the_launcher() {
         );
         let warned = |plan: &Value| {
             let warnings = plan["warnings"]["explicit"].to_string();
-            assert!(warnings.contains("starts once when"), "{warnings}");
+            assert!(
+                warnings.contains("its recovery interval starts again"),
+                "{warnings}"
+            );
         };
         warned(&plan);
         assert!(names(&f, &suite.launcher()));
+        f.put(RECEIPTS, json!({}));
         let status = ok(run(&["status"]));
         assert!(status.get("pinned").is_none());
         assert_eq!(status["drift"], json!({}));

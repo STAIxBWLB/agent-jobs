@@ -61,6 +61,18 @@ impl RunState {
             .is_some_and(|last| at.saturating_sub(last) < interval)
     }
 
+    /// When the guard may run this fire, if it still has to.
+    pub(crate) fn recovery_due(&self, job: &Job, fire: u64) -> Option<u64> {
+        let settled = self.covers(fire)
+            || self.last_deferred_fire_at == Some(fire)
+            || (job.steps.is_some() && self.last_step_fire_at == Some(fire));
+        (!settled).then(|| {
+            self.last_run_at.map_or(0, |last| {
+                last.saturating_add(job.schedule.recovery_interval_seconds)
+            })
+        })
+    }
+
     pub fn covers(&self, fire: u64) -> bool {
         self.install_baseline_at.is_some_and(|at| at >= fire)
             || matches!((self.last_success_fire_at, self.last_success_at), (Some(f),Some(t)) if t >= f && f >= fire)
@@ -414,12 +426,10 @@ pub fn tick(
         let Some(fire) = job.schedule.fire(at) else {
             continue;
         };
-        if states.get(&job.id).is_some_and(|s| {
-            s.covers(fire)
-                || s.last_deferred_fire_at == Some(fire)
-                || (job.steps.is_some() && s.last_step_fire_at == Some(fire))
-                || s.recovery_waiting(at, job.schedule.recovery_interval_seconds)
-        }) {
+        if states
+            .get(&job.id)
+            .is_some_and(|s| s.recovery_due(job, fire).is_none_or(|due| due > at))
+        {
             continue;
         }
         ids.push(job.id.clone());
@@ -606,6 +616,15 @@ impl Ledger {
 
     pub fn interrupted(&self, id: &str) -> bool {
         self.rows(id).iter().any(|r| !r.settled())
+    }
+
+    /// A copy in which the runs whose processes are gone have ended.
+    pub fn reconciled(&self) -> Self {
+        let mut rows = self.0.clone();
+        for row in rows.values_mut().flatten() {
+            row.reconcile_owner();
+        }
+        Self(rows)
     }
 
     /// The scheduled receipt that describes a fire, as a reconciled copy.
