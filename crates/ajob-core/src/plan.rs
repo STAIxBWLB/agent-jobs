@@ -448,16 +448,19 @@ impl Workspace {
             let change = state.prepare(&plan, agent, self.read(STATE)?)?;
             history.push(change);
             self.save(RECOVERY, &history)?;
+            let in_time = || match plan.moves.is_empty() {
+                true => Ok(()),
+                false => check_time(since),
+            };
             let activation = self
                 .activate(&state, &mut history, renderer.host(), since)
                 .and_then(|()| {
+                    // A late move is never marked as complete, in case ajob stops here.
+                    in_time()?;
                     history.last_mut().unwrap().applied = true;
                     self.save(RECOVERY, &history)?;
-                    // The writes count too. A fire can wait for the lock until here.
-                    if !plan.moves.is_empty() {
-                        check_time(since)?;
-                    }
-                    Ok(())
+                    // This write counts too. A fire can wait for the lock until here.
+                    in_time()
                 });
             if let Err(error) = activation {
                 self.rollback(&mut history, renderer.host())

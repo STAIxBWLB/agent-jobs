@@ -255,7 +255,9 @@ fn full() -> (std::io::PipeReader, std::io::PipeWriter) {
 fn a_reader_that_stops_reading_does_not_hold_the_workspace() {
     use std::{io::Read, time::Duration};
     let f = standalone("/usr/bin/true");
+    let start = std::time::Instant::now();
     let plan = f.call(&["install"]);
+    let usual = start.elapsed();
     let install = [
         "install",
         "--confirm",
@@ -274,8 +276,8 @@ fn a_reader_that_stops_reading_does_not_hold_the_workspace() {
     ] {
         let (mut reader, writer) = full();
         let mut child = human(&f, args).stdout(writer).spawn().unwrap();
-        // Long enough for the command to reach its output.
-        std::thread::sleep(Duration::from_millis(700));
+        // Long enough for the command to reach its output, also on a busy machine.
+        std::thread::sleep(Duration::from_millis(700) + 10 * usual);
         // Fails when another process keeps the workspace for 2 seconds.
         let jobs = f.command(&["jobs"]).output().unwrap();
         // Still waiting, so the check above ran while nobody read.
