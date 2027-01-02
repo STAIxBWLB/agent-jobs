@@ -873,10 +873,11 @@ fn a_move_names_what_a_new_registration_restarts() {
         )
         .unwrap_or_default()
     };
-    assert!(warning("repeat", 60, true).contains("starts once"));
+    // Admission can still skip it, for example after an interrupted run.
+    assert!(warning("repeat", 60, true).contains("starts at most once"));
+    assert!(warning("repeat", 0, true).contains("starts at most once"));
     assert!(warning("repeat", 60, true).contains("interval starts again"));
     assert!(!warning("repeat", 0, true).contains("interval"));
-    assert!(warning("repeat", 0, true).contains("unless its last fire"));
     assert!(warning("repeat", 60, false).contains("interval starts again"));
     assert!(warning("missedFire", 60, true).contains("without the recovery interval"));
     assert_eq!(warning("missedFire", 60, false), "");
@@ -1046,10 +1047,11 @@ fn every_preview_names_the_jobs_that_it_registers_again() {
         assert_eq!(units, registered, "{at}");
         // An ajob outside the Suite cannot tell which version they name.
         let moves: Vec<_> = plan.moves.into_keys().collect();
-        assert!(
-            moves == registered || host.standalone.get(),
-            "{at}: {moves:?}"
-        );
+        if host.standalone.get() {
+            assert!(moves.is_empty(), "{at}: {moves:?}");
+        } else {
+            assert_eq!(moves, registered, "{at}");
+        }
         registered.retain(|id| id != "guard");
         assert_eq!(warned, registered, "{at}");
         warned.len()

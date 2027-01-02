@@ -151,7 +151,7 @@ ajob 0.4.0 and 0.5.0 registered the path of their own version, such as `<suite h
 
 Registering a job again has effects that the preview of a move and of its rollback warns about:
 
-- A `repeat` job with `runAtLoad` starts once, as at login, and its recovery interval starts from zero. Without a recovery interval, a job does not start if its last fire was deferred. A job with steps then also does not start if a timer already tried that fire, even if the run failed before its first step.
+- A `repeat` job with `runAtLoad` starts at most once, as at login, and its recovery interval starts from zero. It does not start if the run of its last fire was interrupted. Without a recovery interval, it also does not start if that fire was deferred or, for a job with steps, already tried.
 - A `missedFire` job with `runAtLoad` starts only if its last fire is not covered, but then without waiting for its recovery interval.
 - The recovery interval of any other `repeat` job also starts from zero, so its next interval start comes up to one interval later. Calendar fires are not affected.
 
