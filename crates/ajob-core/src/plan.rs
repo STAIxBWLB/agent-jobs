@@ -278,7 +278,7 @@ fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
             "starts once when it is registered again, as at login, and its recovery interval starts again",
         ),
         (true, false) => Some(
-            "starts once when it is registered again, as at login, unless its last fire was deferred or already ran its steps",
+            "starts once when it is registered again, as at login, unless its last fire was deferred or, for a job with steps, already tried",
         ),
         (false, true) => Some("its recovery interval starts again when it is registered again"),
         (false, false) => None,
