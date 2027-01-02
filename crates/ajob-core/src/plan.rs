@@ -53,6 +53,20 @@ pub struct Plan {
     pub carried_success: BTreeMap<String, u64>,
 }
 
+impl Plan {
+    /// Names what each moved job does when it is registered again.
+    fn warn_restarts(&mut self, state: &Snapshot) -> Result<()> {
+        for id in self.moves.keys().filter(|id| *id != "guard") {
+            let job = state.jobs.get(id).context("missing moved job")?;
+            if let Some(warning) = restart_warning(&job.schedule) {
+                let warnings = self.warnings.entry(id.clone()).or_default();
+                warnings.push(warning.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 // Project only displayable fields. Environment values, arguments and
 // secret references are still bound by the declaration hash.
 #[derive(Serialize)]
@@ -195,8 +209,9 @@ fn standing<'a>(
 /// Refuse to replace the registration of this job while that could lose a fire.
 /// A run that fired after `since` may still wait for the workspace lock that
 /// this change holds.
-// ponytail: a rollback checks only when it starts, so one that takes longer than
-// FIRES can lose a fire. Check each unit if workspaces get that many jobs.
+// ponytail: a rollback checks only when it starts, and nothing here watches the
+// jobs that were already replaced. A change that takes longer than FIRES can
+// lose a fire or a recovery. Shorten the lock if workspaces get that many jobs.
 fn check_window(job: &Job, since: u64) -> Result<()> {
     ensure!(
         job.schedule
@@ -206,6 +221,21 @@ fn check_window(job: &Job, since: u64) -> Result<()> {
         job.id
     );
     Ok(())
+}
+
+/// What registering this job again does besides keeping its calendar.
+fn restart_warning(schedule: &Schedule) -> Option<&'static str> {
+    let repeat = schedule.recovery_mode == Mode::Repeat;
+    match (schedule.run_at_load, repeat) {
+        (true, true) => Some("starts once when it is registered again, as at login"),
+        (true, false) => Some(
+            "an uncovered fire starts when it is registered again, without the recovery interval",
+        ),
+        (false, true) if schedule.recovery_interval_seconds > 0 => {
+            Some("its recovery interval starts again when it is registered again")
+        }
+        _ => None,
+    }
 }
 
 impl Live {
@@ -345,8 +375,10 @@ impl Workspace {
         confirm: Option<&str>,
         agent: bool,
     ) -> Result<Plan> {
+        // The caller has just taken the lock. Later fires wait for it.
+        let since = now();
         let mut history = self.history()?;
-        let (mut state, mut plan) = self.assess(renderer, action, ids, agent, &history)?;
+        let (mut state, mut plan) = self.assess(renderer, action, ids, agent, &history, since)?;
         let Some(confirm) = confirm else {
             return Ok(plan);
         };
@@ -373,7 +405,8 @@ impl Workspace {
         let _legacy = self.legacy_locks(&legacy_ids)?;
         if !legacy_ids.is_empty() {
             history = self.history()?;
-            let (fresh_state, fresh) = self.assess(renderer, action, ids, agent, &history)?;
+            let (fresh_state, fresh) =
+                self.assess(renderer, action, ids, agent, &history, since)?;
             ensure!(
                 fresh.fingerprint == plan.fingerprint,
                 "legacy evidence changed after preview, preview again"
@@ -387,7 +420,7 @@ impl Workspace {
             history.push(change);
             self.save(RECOVERY, &history)?;
             let activation = self
-                .activate(&state, &mut history, renderer.host())
+                .activate(&state, &mut history, renderer.host(), since)
                 .and_then(|()| {
                     history.last_mut().unwrap().applied = true;
                     self.save(RECOVERY, &history)
@@ -409,6 +442,7 @@ impl Workspace {
         ids: &[String],
         agent: bool,
         history: &[Change],
+        since: u64,
     ) -> Result<(Snapshot, Plan)> {
         let host = renderer.host();
         let backend = host.map(Host::backend);
@@ -458,19 +492,30 @@ impl Workspace {
                 let original = change.original()?;
                 let after: Scheduler = serde_json::from_str(&change.after)?;
                 for old in after.units.iter().filter_map(|u| original.replaced(u)) {
-                    let Some(pinned) = renderer.pinned(self.root(), state.job_of(old), old)? else {
+                    let pinned = renderer.pinned(self.root(), state.job_of(old), old)?;
+                    // An interrupted move always restores what it found.
+                    let Some(pinned) = pinned else {
+                        ensure!(
+                            !change.applied,
+                            "Rollback blocked. This ajob cannot check the registrations that it restores. Use the ajob that Agent Suite installed."
+                        );
                         continue;
                     };
-                    // An interrupted move always restores what it found.
+                    // The install makes the old version current, so a second
+                    // one has to bring this version back.
                     ensure!(
                         pinned.present || !change.applied,
-                        "Rollback blocked. It restores registrations that run ajob {version}, which is gone. Run: asuite install ajob --version {version}\nThen preview rollback again.",
-                        version = pinned.version
+                        "Rollback blocked. It restores registrations that run ajob {version}, which is gone. Run: asuite install ajob --version {version} && asuite install ajob --version {this}\nThen preview rollback again.",
+                        version = pinned.version,
+                        this = env!("CARGO_PKG_VERSION")
                     );
                     plan.moves.insert(old.id.clone(), pinned.version);
                 }
-                if change.applied && !plan.moves.is_empty() {
-                    self.check_moves(&state, host.is_some())?;
+                if !plan.moves.is_empty() {
+                    if change.applied {
+                        self.check_moves(renderer, &state, action, since)?;
+                    }
+                    plan.warn_restarts(&state)?;
                 }
                 if let (Some(host), Some(live)) = (host, &change.live) {
                     for unit in change.additions()?.into_iter().take(live.attempted) {
@@ -498,7 +543,7 @@ impl Workspace {
             self.check_recovery()?;
             self.preview(renderer, &state, ids, &mut plan)?;
             if !plan.moves.is_empty() {
-                self.check_moves(&state, host.is_some())?;
+                self.check_moves(renderer, &state, action, since)?;
             }
             if let Some(host) = host {
                 for unit in &plan.units {
@@ -547,7 +592,13 @@ impl Workspace {
 
     /// Moving replaces registrations in place. Refuse while that could stop a
     /// run or lose a fire. The guard may be running any of the jobs.
-    fn check_moves(&self, state: &Snapshot, live: bool) -> Result<()> {
+    fn check_moves(
+        &self,
+        renderer: &impl Renderer,
+        state: &Snapshot,
+        action: Action,
+        since: u64,
+    ) -> Result<()> {
         for unit in &state.scheduler.units {
             let Some(job) = state.job_of(unit).filter(|_| unit.owner == Owner::Ajob) else {
                 continue;
@@ -558,8 +609,19 @@ impl Workspace {
                 );
                 bail!("Change blocked for {}. {guidance}", job.id);
             }
-            if live {
-                check_window(job, now())?;
+            // Only a manual run settles the rest, and it needs a registration
+            // that works.
+            ensure!(
+                action == Action::Rollback
+                    || !state.ledger.interrupted(&job.id)
+                    || !state
+                        .registration(renderer, self.root(), Some(job))?
+                        .works(),
+                "Change blocked for {id}. An interrupted run is not settled. Check the job logs and run {id} once, then retry.",
+                id = job.id
+            );
+            if renderer.host().is_some() {
+                check_window(job, since)?;
             }
         }
         Ok(())
@@ -587,7 +649,11 @@ impl Workspace {
             let registration = if job.is_none() && !unit.guard {
                 Registration::Differs
             } else {
-                state.registration(renderer, self.root(), job)?
+                // A job that this scheduler cannot register differs. It must
+                // not stop a change that leaves it alone.
+                state
+                    .registration(renderer, self.root(), job)
+                    .unwrap_or(Registration::Differs)
             };
             match registration {
                 _ if job.is_some_and(|job| state.hold(job).is_some()) => differ.push(&*unit.id),
@@ -623,20 +689,12 @@ impl Workspace {
         if blocked.is_some() {
             return Ok(true);
         }
-        for id in &plan.selected {
-            let schedule = &state.jobs.get(id).context("missing moved job")?.schedule;
-            if schedule.run_at_load && schedule.recovery_mode != Mode::MissedFire {
-                plan.warnings
-                    .entry(id.clone())
-                    .or_default()
-                    .push("starts once when it is registered again, as at login".into());
-            }
-        }
         // The guard recovers what the jobs miss, so its turn is last.
         units.sort_by_key(|unit| unit.guard);
         plan.retire = units.iter().map(|unit| unit.label.clone()).collect();
         plan.units = units;
         plan.moves = moves;
+        plan.warn_restarts(state)?;
         Ok(true)
     }
 
@@ -744,10 +802,10 @@ impl Workspace {
         state: &Snapshot,
         history: &mut [Change],
         host: Option<&dyn Host>,
+        since: u64,
     ) -> Result<()> {
         if let Some(host) = host {
             let i = history.len() - 1;
-            let since = now();
             let units = history[i].additions()?;
             let original = history[i].original()?;
             for (index, unit) in units.iter().enumerate() {

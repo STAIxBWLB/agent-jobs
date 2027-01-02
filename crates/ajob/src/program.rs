@@ -3,7 +3,10 @@
 //! Agent Suite keeps each version in `<home>/pkgs/ajob/<version>/ajob` and
 //! removes old versions. Its launcher, `<home>/bin/ajob`, starts the current one.
 use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 const PACKAGES: &str = "/pkgs/ajob/";
 
@@ -49,14 +52,12 @@ pub fn pinned(contents: &str) -> Result<Vec<(PathBuf, String)>> {
     let (exe, Some(suite)) = running()? else {
         return Ok(vec![]);
     };
-    // The program comes before the workspace, which can hold the same text.
-    let Some(version) = contents
-        .split_once(PACKAGES)
-        .and_then(|(_, rest)| rest.split_once('/'))
+    // The Suite home and the workspace can hold the same text.
+    let versions: BTreeSet<&str> = contents
+        .match_indices(PACKAGES)
+        .filter_map(|(at, _)| contents[at + PACKAGES.len()..].split_once('/'))
         .map(|(version, _)| version)
-    else {
-        return Ok(vec![]);
-    };
+        .collect();
     // macOS reports the path that started the process, so those versions may
     // have written a path to the same home through a link.
     let mut homes = vec![suite];
@@ -66,10 +67,12 @@ pub fn pinned(contents: &str) -> Result<Vec<(PathBuf, String)>> {
             .map(Path::to_owned),
     );
     Ok(homes
-        .into_iter()
-        .map(|home| {
-            let exe = home.join("pkgs/ajob").join(version).join("ajob");
-            (exe, version.to_owned())
+        .iter()
+        .flat_map(|home| {
+            versions.iter().map(|version| {
+                let exe = home.join("pkgs/ajob").join(version).join("ajob");
+                (exe, (*version).to_owned())
+            })
         })
         .collect())
 }

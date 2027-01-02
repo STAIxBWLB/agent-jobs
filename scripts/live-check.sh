@@ -84,7 +84,10 @@ def apply(action, damaged=False, kept=None):
         assert {u["id"]: u["label"] for u in plan["units"]} == labels
         for unit in plan["units"]:
             for path in files(unit["label"]):
-                expected[path] = unit["timer" if path.suffix == ".timer" else "contents"].encode()
+                data = unit["timer" if path.suffix == ".timer" else "contents"].encode()
+                expected[path] = data
+                # A move that fails can leave the files of either plan.
+                owned.setdefault(path, set()).add(data)
     result = json.loads(run(*cli, action, "--confirm", plan["fingerprint"]).stdout)
     assert result["applied"]
     if action == "install":
@@ -99,6 +102,7 @@ def apply(action, damaged=False, kept=None):
         check_units(False)
         assert not (state / "scheduler.json").exists()
         expected.clear()
+        owned.clear()
         created.clear()
 
 
@@ -134,6 +138,11 @@ def move():
     apply("install", kept=kept)
     # The moved timer fires through the launcher.
     calendar()
+    # A rollback so soon after a fire is refused. Wait until it is allowed.
+    if time.time() < due + 25:
+        refusal = run(*cli, "rollback", check=False)
+        assert refusal.returncode and "Retry later" in refusal.stderr, refusal.stderr
+    time.sleep(max(0, due + 35 - time.time()))
     apply("rollback", kept=kept)
     cli[0] = old
     apply("rollback")
@@ -209,14 +218,14 @@ def diagnostics():
 
 def cleanup():
     # Never sweep the user's unit directory. Limit cleanup to the private
-    # workspace's labels and files that still match its confirmed plan.
+    # workspace's labels and files that still match one of its plans.
     for label in labels.values():
         paths = files(label)
         if not all(p in expected for p in paths):
             continue
         if label not in created and not any(p.exists() for p in paths):
             continue
-        if any(p.is_symlink() or (p.exists() and p.read_bytes() != expected[p]) for p in paths):
+        if any(p.is_symlink() or (p.exists() and p.read_bytes() not in owned[p]) for p in paths):
             continue
         if mac:
             run("launchctl", "bootout", f"{domain}/{label}", check=False)
@@ -244,6 +253,7 @@ with tempfile.TemporaryDirectory() as tmp:
     labels = {job: f"ai.staix.ajob.{job}.{digest}" if mac else f"ajob-{digest}-{job}"
               for job in ("probe", "guard")}
     expected = {}
+    owned = {}
     created = set()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)

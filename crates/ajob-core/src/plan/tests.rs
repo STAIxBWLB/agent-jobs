@@ -437,7 +437,7 @@ logs = {dir = "logs"}
         )
         .unwrap();
     let (state, mut plan) = workspace
-        .assess(&Simulated, Action::Install, &[], false, &[])
+        .assess(&Simulated, Action::Install, &[], false, &[], now())
         .unwrap();
     // Normalize the random workspace root in the base commit's fingerprint input.
     plan.fingerprint.clear();
@@ -723,12 +723,72 @@ fn a_move_waits_for_runs_and_fires() {
     let job = state.jobs.get("demo").unwrap();
     let row = crate::Receipt::new(job, crate::runner::Source::Manual).unwrap();
     ws.save(LEDGER, &BTreeMap::from([("demo", [row])])).unwrap();
-    let error = confirmed(&ws, &host, Action::Install).unwrap_err();
-    assert!(
-        error.to_string().starts_with("Change blocked for demo."),
-        "{error}"
-    );
-    assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+    let blocked = || {
+        let error = confirmed(&ws, &host, Action::Install).unwrap_err();
+        assert!(
+            error.to_string().starts_with("Change blocked for demo."),
+            "{error}"
+        );
+        assert_eq!(registrations(&ws, &host), ["pinned", "pinned"]);
+        error.to_string()
+    };
+    blocked();
+
+    // Both processes are gone, but the interruption still holds its fire.
+    let gone = crate::identity::Identity {
+        pid: std::process::id(),
+        start: "another process".into(),
+    };
+    let mut row = crate::Receipt::new(job, crate::runner::Source::Calendar).unwrap();
+    row.process_outcome = crate::runner::Outcome::Interrupted;
+    row.started_at = Some(1);
+    row.finished_at = Some(2);
+    (row.owner, row.child) = (Some(gone.clone()), Some(gone));
+    ws.save(LEDGER, &BTreeMap::from([("demo", [row])])).unwrap();
+    assert!(blocked().contains("run demo once"));
+    // The run that would settle it needs the executable.
+    host.gone.set(true);
+    confirmed(&ws, &host, Action::Install).unwrap();
+    assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
+    host.gone.set(false);
+    confirmed(&ws, &host, Action::Rollback).unwrap();
+
+    // A fire just before the lock counts, however long the change takes.
+    ws.write(LEDGER, b"{}").unwrap();
+    let state = ws.snapshot().unwrap();
+    let fire = state
+        .jobs
+        .get("demo")
+        .unwrap()
+        .schedule
+        .fire(now())
+        .unwrap();
+    let assess = |since| {
+        let history = ws.history().unwrap();
+        ws.assess(&host, Action::Install, &[], false, &history, since)
+    };
+    assert!(assess(now()).is_ok());
+    let error = assess(fire + 10).err().unwrap();
+    assert!(error.to_string().contains("Retry later"), "{error}");
+}
+
+#[test]
+fn a_move_names_what_a_new_registration_restarts() {
+    let warning = |mode, interval, load| {
+        restart_warning(
+            &serde_json::from_value(serde_json::json!({
+                "hour": 1, "minute": 2, "recoveryMode": mode,
+                "recoveryIntervalSeconds": interval, "runAtLoad": load
+            }))
+            .unwrap(),
+        )
+        .unwrap_or_default()
+    };
+    assert!(warning("repeat", 60, true).contains("starts once"));
+    assert!(warning("repeat", 60, false).contains("interval starts again"));
+    assert!(warning("missedFire", 60, true).contains("without the recovery interval"));
+    assert_eq!(warning("missedFire", 60, false), "");
+    assert_eq!(warning("repeat", 0, false), "");
 }
 
 #[test]
@@ -821,7 +881,8 @@ fn single_program_wire_compatibility() -> Result<()> {
     let jobs: Jobs = serde_json::from_str(include_str!("../../../../tests/fixtures/jobs.json"))?;
     fs::write(root.join(JOBS), toml::to_string(&jobs)?)?;
     let workspace = Workspace::lock(root)?;
-    let (snapshot, mut plan) = workspace.assess(&Simulated, Action::Install, &[], false, &[])?;
+    let (snapshot, mut plan) =
+        workspace.assess(&Simulated, Action::Install, &[], false, &[], now())?;
     assert_eq!(plan.selected, ["sample"]);
     // Keep the original fingerprint inputs and order. Only the temporary
     // workspace path varies, so compare the plan bytes with that digest removed.

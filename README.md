@@ -146,12 +146,20 @@ ajob 0.4.0 and 0.5.0 registered the path of their own version, such as `<suite h
 
 1. Preview `install` without `--id`. `moves` names each registration and the version it runs now. Other installs, starts and imports wait until the move is done. The move itself waits until every other difference that `doctor` reports for an ajob registration is settled.
 2. Confirm the fingerprint. ajob removes and registers each job in turn, then the guard. Run state and evidence stay as they are. If a step fails, the earlier registrations are restored. If ajob itself is stopped, runs are blocked and `doctor` prints `rollback`, which restores them.
-3. The move is refused while a run is open, and when a job fired less than 30 seconds ago or fires within 60 seconds. Retry it later. A job that fires every minute never has such a gap: roll it back with the version that installed it and install it again. A `repeat` job with `runAtLoad` starts once when it is registered again, and the preview warns about it. Rolling back a move checks the same conditions once, when it starts. It cannot stop halfway, so a rollback that takes longer than 60 seconds can miss a fire.
+3. The move is refused while a run is open, and when a job has a calendar fire in the last 30 seconds or the next 60. Retry it later. A job that fires every minute never has such a gap: roll it back with the version that installed it and install it again. If a run was interrupted and its processes are gone, run that job once to settle it. Rolling back a move checks open runs and the calendar once, when it starts, because it cannot stop halfway.
 4. Restart `ajob mcp` servers that still run an older version. They report the launcher as drift.
+
+Registering a job again has effects that the preview of a move and of its rollback warns about:
+
+- A `repeat` job with `runAtLoad` starts once, as at login.
+- A `missedFire` job with `runAtLoad` starts only if its last fire is not covered, but then without waiting for its recovery interval.
+- The recovery interval of a `repeat` job starts from zero, so its next interval start comes up to one interval later. Calendar fires are not affected.
+
+Timers wait while a move or its rollback runs. If that takes longer than 60 seconds, a rollback can miss a calendar fire, and a missed fire that still waits for the guard can be replaced by the next fire of the same job.
 
 Move the registrations before the next update. `asuite gc` keeps the current and the previous version and does not look at timers, so a second update lets it remove the version they name. Those jobs then no longer run, and `doctor` reports them as failed with the same command.
 
-To return to an older release, first preview and confirm `rollback` with the newer one, then change the version. Versions up to 0.5.0 report registrations of the launcher as drift. The rollback of a move restores registrations that name the old version, so it is refused if that version is gone. The refusal names the `asuite install` command that brings it back.
+To return to an older release, first preview and confirm `rollback` with the newer one, then change the version. Versions up to 0.5.0 report registrations of the launcher as drift. The rollback of a move restores registrations that name the old version, so it is refused if that version is gone. The refusal prints two `asuite install` commands. The first brings the old version back but also makes it current, and the second makes this version current again. Run them together: a timer that fires between them starts the old version, which refuses launcher registrations. Roll back with an ajob that Agent Suite installed, because another one cannot check what it would restore.
 
 ## Read the report
 

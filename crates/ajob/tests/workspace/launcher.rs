@@ -22,7 +22,8 @@ struct Suite(PathBuf);
 
 impl Suite {
     fn new(f: &Fixture) -> Self {
-        let home = f.root().canonicalize().unwrap().join("suite");
+        // The home itself can contain the text that marks a package.
+        let home = f.root().canonicalize().unwrap().join("pkgs/ajob/x/suite");
         fs::create_dir_all(home.join("bin")).unwrap();
         fs::write(home.join("bin/ajob"), "").unwrap();
         Self(home)
@@ -165,14 +166,31 @@ fn registrations_of_0_5_0_work_and_move_to_the_launcher() {
             plan["moves"],
             json!({"explicit": "0.5.0", "guard": "0.5.0"})
         );
+        let warned = |plan: &Value| {
+            let warnings = plan["warnings"]["explicit"].to_string();
+            assert!(warnings.contains("starts once when"), "{warnings}");
+        };
+        warned(&plan);
         assert!(names(&f, &suite.launcher()));
         let status = ok(run(&["status"]));
         assert!(status.get("pinned").is_none());
         assert_eq!(status["drift"], json!({}));
 
         let error = reject(run(&["rollback"]));
-        assert!(error.contains("asuite install ajob --version 0.5.0"));
+        // The first command makes the old version current, the second undoes that.
+        let this = env!("CARGO_PKG_VERSION");
+        assert!(
+            error.contains(&format!(
+                "Run: asuite install ajob --version 0.5.0 && asuite install ajob --version {this}\n"
+            )),
+            "{error}"
+        );
         suite.install("0.5.0", false);
+        // An ajob outside the Suite cannot check what it would restore.
+        let outside = cmd(&f, &["--scheduler", scheduler, "rollback"]);
+        let error = reject(with(Path::new(AJOB), &outside));
+        assert!(error.contains("cannot check the registrations"), "{error}");
+        warned(&ok(run(&["rollback"])));
         apply(run, "rollback");
         assert_eq!(f.json(SCHEDULER)["units"], before["units"]);
     }
@@ -210,6 +228,26 @@ fn other_differences_are_never_moved() {
         assert!(!passed && text.contains("Settle the other"), "{text}");
         assert_eq!(text.matches(" install").count(), 0, "{text}");
     }
+}
+
+#[test]
+fn a_registration_that_cannot_render_leaves_other_installs_alone() {
+    let (f, _suite, exe) = legacy(LEGACY[0].0, LEGACY[0].1);
+    f.put(SCHEDULER, json!({"units": []}));
+    let run = |args: &[&str]| {
+        with(
+            &exe,
+            &cmd(&f, &[&["--scheduler", "launchd"], args].concat()),
+        )
+    };
+    apply(run, "install");
+    let other = LEGACY_JOB
+        .trim_start_matches("schema = 2")
+        .replace("explicit", "other");
+    let edited = LEGACY_JOB.replace("hour = 0, minute = 0", "cron = \"0 0 * * *\"");
+    f.write(JOBS, &format!("{edited}{other}"));
+    let plan = ok(run(&["install", "--id", "other"]));
+    assert_eq!(plan["selected"], json!(["other"]));
 }
 
 #[test]
