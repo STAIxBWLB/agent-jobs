@@ -38,6 +38,9 @@ pub struct Workspace {
     _lock: File,
     #[cfg(test)]
     interrupt_after: std::cell::Cell<usize>,
+    // That write takes a minute instead.
+    #[cfg(test)]
+    stall: std::cell::Cell<bool>,
 }
 
 /// `Workspace::lock_within` ran out of time.
@@ -116,6 +119,8 @@ impl Workspace {
             _lock: lock,
             #[cfg(test)]
             interrupt_after: std::cell::Cell::new(0),
+            #[cfg(test)]
+            stall: std::cell::Cell::new(false),
         })
     }
 
@@ -158,7 +163,9 @@ impl Workspace {
         #[cfg(test)]
         if let Some(left) = self.interrupt_after.get().checked_sub(1) {
             self.interrupt_after.set(left);
-            if left == 0 {
+            if left == 0 && self.stall.get() {
+                runner::AHEAD.set(runner::AHEAD.get() + 60);
+            } else if left == 0 {
                 std::panic::panic_any(name.to_owned());
             }
         }

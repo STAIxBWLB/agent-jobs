@@ -907,6 +907,30 @@ fn a_move_that_takes_too_long_is_undone() {
 }
 
 #[test]
+fn a_move_counts_the_time_of_its_last_write() {
+    for write in 1.. {
+        let (_tmp, ws, host) = pinned_fixture();
+        let plan = ws.change(&host, Action::Install, &[], None, false).unwrap();
+        ws.stall.set(true);
+        ws.interrupt_after.set(write);
+        let confirm = Some(plan.fingerprint.as_str());
+        let result = ws.change(&host, Action::Install, &[], confirm, false);
+        let stalled = crate::runner::AHEAD.take() > 0;
+        assert_eq!(result.is_err(), stalled, "{write}");
+        if !stalled {
+            // The journal three times, the state, the inventory and the journal.
+            assert_eq!(write, 7);
+            assert_eq!(registrations(&ws, &host), ["synthetic", "synthetic"]);
+            break;
+        }
+        let error = format!("{:#}", result.err().unwrap());
+        assert!(error.contains("more than 60 seconds"), "{write}: {error}");
+        assert_eq!(registrations(&ws, &host), ["pinned", "pinned"], "{write}");
+        assert_eq!(ws.history().unwrap().len(), 1, "{write}");
+    }
+}
+
+#[test]
 fn every_preview_names_the_jobs_that_it_registers_again() {
     let (_tmp, ws, host) = pinned_with(|jobs| {
         let jobs = jobs.replace("minute = 3", "minute = 3, runAtLoad = true");

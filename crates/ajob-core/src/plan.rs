@@ -452,7 +452,12 @@ impl Workspace {
                 .activate(&state, &mut history, renderer.host(), since)
                 .and_then(|()| {
                     history.last_mut().unwrap().applied = true;
-                    self.save(RECOVERY, &history)
+                    self.save(RECOVERY, &history)?;
+                    // The writes count too. A fire can wait for the lock until here.
+                    if !plan.moves.is_empty() {
+                        check_time(since)?;
+                    }
+                    Ok(())
                 });
             if let Err(error) = activation {
                 self.rollback(&mut history, renderer.host())
@@ -878,9 +883,6 @@ impl Workspace {
                     "{} was not loaded",
                     unit.label
                 );
-            }
-            if !history[i].live.as_ref().unwrap().replaced.is_empty() {
-                check_time(since)?;
             }
         }
         let change = history.last().unwrap();

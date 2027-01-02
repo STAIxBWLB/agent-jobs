@@ -237,6 +237,59 @@ fn output_that_cannot_be_written_is_an_error() {
     }
 }
 
+/// A pipe that is full, so that the next write to it waits for its reader.
+fn full() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::{io::Write, os::fd::AsRawFd};
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    // SAFETY: the calls take no pointer, and the writer keeps the descriptor open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let set = |flags: i32| assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+    set(flags | libc::O_NONBLOCK);
+    while writer.write(b" ").is_ok() {}
+    set(flags);
+    (reader, writer)
+}
+
+#[test]
+fn a_reader_that_stops_reading_does_not_hold_the_workspace() {
+    use std::{io::Read, time::Duration};
+    let f = standalone("/usr/bin/true");
+    let plan = f.call(&["install"]);
+    let install = [
+        "install",
+        "--confirm",
+        plan["fingerprint"].as_str().unwrap(),
+    ];
+    for args in [
+        &install[..],
+        &["status"],
+        &["status", "--json"],
+        &["doctor"],
+        &["next", "explicit", "--after", "1800000000"],
+        &["run", "explicit"],
+        &["tick"],
+        &["jobs"],
+        &["rollback"],
+    ] {
+        let (mut reader, writer) = full();
+        let mut child = human(&f, args).stdout(writer).spawn().unwrap();
+        // Long enough for the command to reach its output.
+        std::thread::sleep(Duration::from_millis(700));
+        // Fails when another process keeps the workspace for 2 seconds.
+        let jobs = f.command(&["jobs"]).output().unwrap();
+        // Still waiting, so the check above ran while nobody read.
+        assert!(child.try_wait().unwrap().is_none(), "{args:?} has ended");
+        let mut result = Vec::new();
+        reader.read_to_end(&mut result).unwrap();
+        // The guard has not run yet, which `doctor` reports as a failure.
+        let code = i32::from(args == ["doctor"]);
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{args:?}");
+        assert!(!text(&result).trim().is_empty(), "{args:?}");
+        assert!(jobs.status.success(), "{args:?}: {}", text(&jobs.stderr));
+    }
+}
+
 #[test]
 fn a_stdout_open_only_for_reading_is_an_error() {
     let f = standalone("/usr/bin/true");
